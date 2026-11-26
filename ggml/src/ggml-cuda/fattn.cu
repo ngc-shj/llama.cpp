@@ -591,7 +591,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const ggml_tensor * table = dst->src[6], * idx = dst->src[7];
         const bool ok = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && dst->src[3] && !dst->src[5] &&
             Q->ne[0] == V->ne[0] && (Q->ne[0] == 64 || Q->ne[0] == 128) && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
-            table->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I32 && table->nb[0] == sizeof(float) && idx->nb[0] == sizeof(int32_t);
+            idx->type == GGML_TYPE_I32 && idx->nb[0] == sizeof(int32_t) &&
+            (ggml_get_op_params_i32(dst, 5) == 2 ? table->type == GGML_TYPE_F16 : table->type == GGML_TYPE_F32) &&
+            table->nb[0] == ggml_type_size(table->type);
         return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 

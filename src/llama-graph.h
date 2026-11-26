@@ -820,6 +820,10 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // with by_pos the flash attention computes the distances: self_rel_pos is I32 [n_kv + n_batch/n_stream, n_stream],
+    // the positions of the cells (INT32_MAX for the empty) followed by those of the tokens
+    bool by_pos = false;
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1109,6 +1113,7 @@ struct llm_graph_context {
     mutable ggml_tensor * fa_bias_table = nullptr;
     mutable ggml_tensor * s_slot_rev    = nullptr; // the rollback slot order {K-1, ..., 0}, once per graph
     mutable ggml_tensor * fa_bias_idx   = nullptr;
+    mutable bool          fa_bias_by_pos = false;
 
     const llama_hparams & hparams;
     const llama_cparams & cparams;

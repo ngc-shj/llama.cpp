@@ -538,14 +538,26 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
             if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
                 break;
             }
-            const float   * tb = bias.table + int64_t(j_vram)*bias.table_stride;
-            const int32_t * ix = bias.idx   + int64_t(j_vram)*bias.idx_stride;
+            const char    * tb = bias.table + int64_t(j_vram)*bias.table_stride;
+            const int32_t * ix = bias.n_kv > 0 ? bias.idx : bias.idx + int64_t(j_vram)*bias.idx_stride;
+            const int32_t qpos = bias.n_kv > 0 ? bias.idx[bias.n_kv + j_vram] : 0;
 #pragma unroll
             for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
                 const int i = i0 + threadIdx.x;
                 const int k = k_VKQ_0 + i;
-                tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ?
-                    __float2half(__half2float(mask_h[int64_t(j_vram)*stride_mask + k]) + tb[ix[k]]) : __float2half(-INFINITY);
+                if (i >= i_sup) {
+                    tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(-INFINITY);
+                    continue;
+                }
+                float b;
+                if (bias.n_kv > 0) {
+                    // an empty key holds INT32_MAX: qpos - INT32_MAX is negative and does not overflow
+                    const unsigned d = unsigned(qpos - ix[k]);
+                    b = __half2float(((const half *) tb)[min(d, unsigned(bias.n_bins - 1))]);
+                } else {
+                    b = ((const float *) tb)[ix[k]];
+                }
+                tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(__half2float(mask_h[int64_t(j_vram)*stride_mask + k]) + b);
             }
         }
         return;
@@ -1985,7 +1997,7 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
         const char * bias_table, const char * bias_idx,
-        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1) {
+        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv) {
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     const char * GGML_CUDA_RESTRICT Q              = Q_ptr;
@@ -2111,10 +2123,12 @@ static __global__ void flash_attn_ext_f16(
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
         fattn_bias bias;
         if (bias_table) {
-            bias.table        = (const float *) (bias_table + bias_tb_nb1*zt_Q + bias_tb_nb2*(int64_t(sequence)*ne01.z));
-            bias.idx          = (const int32_t *) (bias_idx + bias_ix_nb1*(int64_t(sequence)*ne01.z));
-            bias.table_stride = bias_tb_nb2/sizeof(float);
+            bias.table        = bias_table + bias_tb_nb1*zt_Q + bias_tb_nb2*(int64_t(sequence)*ne01.z);
+            bias.idx          = (const int32_t *) (bias_idx + bias_ix_nb1*(bias_n_kv > 0 ? int64_t(sequence) : int64_t(sequence)*ne01.z));
+            bias.table_stride = bias_tb_nb2;
             bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
+            bias.n_kv         = bias_n_kv;
+            bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
         }
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
@@ -2172,10 +2186,12 @@ static __global__ void flash_attn_ext_f16(
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
     fattn_bias bias;
     if (bias_table) {
-        bias.table        = (const float *) (bias_table + bias_tb_nb1*zt_Q + bias_tb_nb2*(int64_t(sequence)*ne01.z));
-        bias.idx          = (const int32_t *) (bias_idx + bias_ix_nb1*(int64_t(sequence)*ne01.z));
-        bias.table_stride = bias_tb_nb2/sizeof(float);
+        bias.table        = bias_table + bias_tb_nb1*zt_Q + bias_tb_nb2*(int64_t(sequence)*ne01.z);
+        bias.idx          = (const int32_t *) (bias_idx + bias_ix_nb1*(bias_n_kv > 0 ? int64_t(sequence) : int64_t(sequence)*ne01.z));
+        bias.table_stride = bias_tb_nb2;
         bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
+        bias.n_kv         = bias_n_kv;
+        bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
     }
 
     if (use_sparse) {

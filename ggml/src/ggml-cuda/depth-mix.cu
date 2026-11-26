@@ -62,8 +62,10 @@ static __global__ void depth_mix_f32(
     __syncthreads();
     const float rs = rsqrtf(red[0]/n + eps);
     for (int i = tid; i < n; i += DEPTH_MIX_THREADS) {
-        xn[i]     = x[i]*rs;
-        xn_out[i] = xn[i];
+        xn[i] = x[i]*rs;
+        if (xn_out) {
+            xn_out[i] = xn[i];
+        }
     }
     }
     __syncthreads();
@@ -170,9 +172,14 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx,
     const int n_t = (int) out->ne[2];
     GGML_ASSERT(!nout || n_t == 1);
 
+    // the norm read by nothing after the mix may share memory with out (the allocator frees it at the concat):
+    // the blocks of the other tokens would write it over their outputs, so it is not written then
+    const char * norm_lo = (const char *) norm->data, * out_lo = (const char *) out->data;
+    const bool write_norm = norm_lo + ggml_nbytes(norm) <= out_lo || out_lo + ggml_nbytes(out) <= norm_lo;
+
     const size_t smem = (2*n + 32 + (nb + 1)*nq)*sizeof(float);
     depth_mix_f32<<<n_t, DEPTH_MIX_THREADS, smem, ctx.stream()>>>(
-        (const float *) x->data, eps, (float *) norm->data, nullptr,
+        (const float *) x->data, eps, write_norm ? (float *) norm->data : nullptr, nullptr,
         x->nb[2], norm->nb[2], 0,
         (const char *) stack->data, stack->nb[1], stack->nb[2], nb,
         (const char *) q->data, q->nb[1], 0, nq, // q is shared by the tokens

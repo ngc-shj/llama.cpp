@@ -472,9 +472,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
         const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
-        const int64_t n_kv     = rel_pos->ne[0];
+        const int64_t n_kv     = inp->by_pos ? rel_pos->ne[0] - n_tokens/rel_pos->ne[1] : rel_pos->ne[0];
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_build_forward_expand(gf, sinks); // before the table: its projection, sub and cast run as one kernel
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
         ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias ? rel_bias : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
@@ -484,9 +485,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // prefill with flash attention: the kernel gathers the bias by distance itself, no [n_kv, n_tokens, n_head] mask;
         // a few tokens take the small mask and the vector kernels
         ggml_tensor * kq_b = nullptr;
-        if (cparams.flash_attn && n_tokens > 16) {
-            fa_bias_table = table;
-            fa_bias_idx   = rel_pos;
+        if (inp->by_pos) {
+            // the last bin is the one past the extent
+            GGML_ASSERT(table->ne[0] == int64_t(is_swa ? inp->extent_swa : inp->extent) + 1);
+            // F16: the kernel rounds mask + bias to F16 anyway, and the mask is 0 or -inf
+            fa_bias_table  = ggml_cast(ctx0, table, GGML_TYPE_F16);
+            fa_bias_idx    = rel_pos;
+            fa_bias_by_pos = true;
         } else {
             table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
 
@@ -507,6 +512,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, kq_b, sinks, qk_clip*qk_clip/sqrtf(n_embd_head), il);
         fa_bias_table = fa_bias_idx = nullptr;
+        fa_bias_by_pos = false;
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, g_raw));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);

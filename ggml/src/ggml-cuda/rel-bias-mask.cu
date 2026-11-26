@@ -45,3 +45,82 @@ void ggml_cuda_op_rel_bias_mask(ggml_backend_cuda_context & ctx,
         (char *) out->data, out->nb[1], out->nb[2], out->nb[3],
         n_kv, n_t, n_head, n_s);
 }
+
+#define REL_BIAS_TABLE_N_REL 16
+#define REL_BIAS_TABLE_COLS  32
+
+// one thread per bin with its w column in registers, a block of columns (head, token) with r and the sink in shared memory
+static __global__ void rel_bias_table_f16(
+        const float * __restrict__ w,
+        const char * __restrict__ r, const int64_t r_nb1, const int64_t r_nb2,
+        const char * __restrict__ sinks, const int64_t s_nb1, const int64_t s_nb2,
+        half * __restrict__ out, const int n_bins, const int n_head, const int64_t n_cols) {
+    constexpr int NR = REL_BIAS_TABLE_N_REL;
+    __shared__ float rs[REL_BIAS_TABLE_COLS][NR + 1];
+
+    const int64_t col0 = int64_t(blockIdx.y)*REL_BIAS_TABLE_COLS;
+    for (int e = threadIdx.x; e < REL_BIAS_TABLE_COLS*(NR + 1); e += blockDim.x) {
+        const int     jc  = e / (NR + 1);
+        const int     c   = e % (NR + 1);
+        const int64_t col = col0 + jc;
+        float v = 0.0f;
+        if (col < n_cols) {
+            const int     h = col % n_head;
+            const int64_t t = col / n_head;
+            v = c < NR ? ((const float *) (r + h*r_nb1 + t*r_nb2))[c] : *(const float *) (sinks + h*s_nb1 + t*s_nb2);
+        }
+        rs[jc][c] = v;
+    }
+    __syncthreads();
+
+    const int bin = blockIdx.x*blockDim.x + threadIdx.x;
+    if (bin >= n_bins) {
+        return;
+    }
+    float wr[NR];
+#pragma unroll
+    for (int c = 0; c < NR; ++c) {
+        wr[c] = w[int64_t(bin)*NR + c];
+    }
+    for (int jc = 0; jc < REL_BIAS_TABLE_COLS && col0 + jc < n_cols; ++jc) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int c = 0; c < NR; ++c) {
+            dot += wr[c]*rs[jc][c];
+        }
+        out[(col0 + jc)*n_bins + bin] = __float2half(dot - rs[jc][NR]);
+    }
+}
+
+void ggml_cuda_op_rel_bias_table_f16(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * sinks, ggml_tensor * out) {
+    GGML_ASSERT(w->ne[0] == REL_BIAS_TABLE_N_REL && ggml_is_contiguous(w) && r->nb[0] == sizeof(float));
+    GGML_ASSERT(out->type == GGML_TYPE_F16 && ggml_is_contiguous(out));
+    const int     n_bins = (int) w->ne[1];
+    const int     n_head = (int) r->ne[1];
+    const int64_t n_cols = r->ne[1]*r->ne[2];
+    // the output may lie over r or the sinks (dead after the sub in the graph order): the blocks read copies then
+    auto overlaps = [out](const ggml_tensor * t, size_t span) {
+        const char * a = (const char *) t->data, * o = (const char *) out->data;
+        return a < o + ggml_nbytes(out) && o < a + span;
+    };
+    const char * r_data = (const char *) r->data, * s_data = (const char *) sinks->data;
+    const size_t r_span = ggml_nbytes(r), s_span = ggml_nbytes(sinks);
+    ggml_cuda_pool_alloc<char> r_copy(ctx.pool()), s_copy(ctx.pool());
+    if (overlaps(r, r_span)) {
+        r_copy.alloc(r_span);
+        CUDA_CHECK(cudaMemcpyAsync(r_copy.get(), r_data, r_span, cudaMemcpyDeviceToDevice, ctx.stream()));
+        r_data = r_copy.get();
+    }
+    if (overlaps(sinks, s_span)) {
+        s_copy.alloc(s_span);
+        CUDA_CHECK(cudaMemcpyAsync(s_copy.get(), s_data, s_span, cudaMemcpyDeviceToDevice, ctx.stream()));
+        s_data = s_copy.get();
+    }
+
+    const dim3 blocks((n_bins + 127)/128, (n_cols + REL_BIAS_TABLE_COLS - 1)/REL_BIAS_TABLE_COLS, 1);
+    rel_bias_table_f16<<<blocks, 128, 0, ctx.stream()>>>(
+        (const float *) w->data, r_data, r->nb[1], r->nb[2],
+        s_data, sinks->nb[1], sinks->nb[2],
+        (half *) out->data, n_bins, n_head, n_cols);
+}

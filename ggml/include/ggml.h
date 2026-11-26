@@ -2301,6 +2301,15 @@ extern "C" {
             struct ggml_tensor * table,
             struct ggml_tensor * indices);
 
+    // The same bias, with the indices computed from positions: positions is I32 [n_kv + n_queries, n_stream],
+    // the positions of the keys followed by those of the queries of each stream (INT32_MAX for an empty key).
+    // The index is the distance pos_query - pos_key when it is in [0, table->ne[0] - 1), table->ne[0] - 1 otherwise.
+    // The table is F16 here: the kernels round mask + bias to F16, so with a 0/-inf mask the result is the same.
+    GGML_API void ggml_flash_attn_ext_add_positional_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * positions);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

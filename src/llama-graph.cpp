@@ -1447,7 +1447,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (self_rel_pos->buffer) {
-        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+        if (by_pos) {
+            attn_ctx->get_base()->set_input_relative_kv_pos(self_rel_pos, ubatch);
+        } else {
+            attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1461,7 +1465,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (self_rel_pos_swa->buffer) {
-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        if (by_pos) {
+            attn_ctx->get_swa()->set_input_relative_kv_pos(self_rel_pos_swa, ubatch);
+        } else {
+            attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        }
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1497,8 +1505,14 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    res &= by_pos == (cparams.flash_attn && params.ubatch.n_tokens > 16);
+    if (by_pos) {
+        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos->ne[1];
+        res &= self_rel_pos->ne[0]*self_rel_pos->ne[1] == attn_ctx->get_base()->get_n_kv()*self_rel_pos->ne[1] + params.ubatch.n_tokens;
+    } else {
+        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1507,8 +1521,13 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    if (by_pos) {
+        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos_swa->ne[1];
+        res &= self_rel_pos_swa->ne[0]*self_rel_pos_swa->ne[1] == attn_ctx->get_swa()->get_n_kv()*self_rel_pos_swa->ne[1] + params.ubatch.n_tokens;
+    } else {
+        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+        res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3197,7 +3216,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (fa_bias_table) {
-            ggml_flash_attn_ext_add_indexed_bias(cur, fa_bias_table, fa_bias_idx);
+            if (fa_bias_by_pos) {
+                ggml_flash_attn_ext_add_positional_bias(cur, fa_bias_table, fa_bias_idx);
+            } else {
+                ggml_flash_attn_ext_add_indexed_bias(cur, fa_bias_table, fa_bias_idx);
+            }
         }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
@@ -4443,11 +4466,20 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+    // prefill with flash attention: positions only, the distance matrix would be n_kv x n_tokens
+    inp->by_pos = cparams.flash_attn && ubatch.n_tokens > 16;
+    if (inp->by_pos) {
+        const int64_t n_stream = inp->get_attn()->self_attn_mask.raw->ne[3];
+        GGML_ASSERT(inp->get_attn()->self_attn_mask_swa.raw->ne[3] == n_stream && ubatch.n_tokens % n_stream == 0);
+        inp->self_rel_pos     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + ubatch.n_tokens/n_stream, n_stream);
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv()  + ubatch.n_tokens/n_stream, n_stream);
+    } else {
+        inp->self_rel_pos     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(),  ubatch.n_tokens);
+    }
     ggml_set_input(inp->self_rel_pos);
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
