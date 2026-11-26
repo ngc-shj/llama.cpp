@@ -1,0 +1,436 @@
+#include "moe-tiled.cuh"
+#include <type_traits>
+#include "mmid.cuh"
+
+// NVFP4 expert weights in tiles (GGML_TENSOR_FLAG_NVFP4_TILED, repacked by the model at load):
+//   per expert, per tile of 256 rows, per stage of 32 k: [256 rows][2 sub-blocks][8 B] quants, then [256 rows][2] scales
+//   (a stage is 4608 bytes, contiguous: the rows a block reads together are adjacent in memory)
+// with GGML_TENSOR_FLAG_NVFP4_TILED_GLU the rows of a gate_up weight [gate; up] are interleaved by 8 within each 16:
+//   tile rt, row r: group r/16, w = r%16 -> logical row (w < 8 ? 0 : n_ff) + rt*128 + (r/16)*8 + w%8
+// so a 16-row MMA tile holds the gate and the up rows of the same 8 outputs.
+
+static constexpr int MT_ROWS  = 256;   // rows per tile
+static constexpr int MT_K     = 32;    // k per stage
+static constexpr int MT_STAGE = MT_ROWS*18;
+
+static __device__ __forceinline__ int mt_logical_row(const int p, const bool glu, const int n_ff) {
+    if (!glu) {
+        return p;
+    }
+    const int rt = p / MT_ROWS, r = p % MT_ROWS, w = r % 16;
+    return (w < 8 ? 0 : n_ff) + rt*(MT_ROWS/2) + (r/16)*8 + w % 8;
+}
+
+static __device__ __forceinline__ float mt_situ(const float g, const float u, const float b, const float lb) {
+    const float act = (tanhf(g*__frcp_rn(b))*b) * (1.0f/(1.0f + expf(-g)));
+    return act * (tanhf(u*__frcp_rn(lb))*lb);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// prefill: tiles of 256 rows x 128 columns (one expert each, columns sorted by expert), FP16 MMA
+
+static constexpr int MG_BN = 128, MG_NT = 256;
+static constexpr int MG_SA = MT_K + 8; // padded shared row, halves
+
+static __device__ __forceinline__ void mg_ldsm_x4(uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3, const void * p) {
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+static __device__ __forceinline__ void mg_mma(uint32_t & d0, uint32_t & d1, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(d0), "+r"(d1) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+static __device__ __forceinline__ void mg_cp16(void * s, const void * g) {
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(s);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a), "l"(g));
+}
+static __device__ __forceinline__ void mg_commit() { asm volatile("cp.async.commit_group;"); }
+static __device__ __forceinline__ void mg_wait0()  { asm volatile("cp.async.wait_group 0;"); }
+
+// 4 nibbles (one per byte) -> 4 halves of 2*e2m1 (the high byte from a table, the low byte zero)
+static __device__ __forceinline__ void mg_e2m1x4(const uint32_t x, uint32_t & h01, uint32_t & h23) {
+    const uint32_t m   = x & 0x07070707u;
+    const uint32_t sel = __byte_perm(m | (m >> 4), 0, 0x0020);
+    const uint32_t hb  = __byte_perm(0x42403C00u, 0x4A484644u, sel) | ((x & 0x08080808u) << 4);
+    h01 = __byte_perm(hb, 0, 0x1404);
+    h23 = __byte_perm(hb, 0, 0x3424);
+}
+
+// the weights are scaled by 2^-8 in F16 (exact) so that a k16 x 2 sum in F16 cannot overflow; undone in F32
+template <bool glu, bool situ>
+static __global__ void __launch_bounds__(MG_NT, 1) moe_tiled_gemm(
+        const uint8_t * __restrict__ W, const int64_t w_nb2, const int K,
+        const __half * __restrict__ X, const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, const int32_t * __restrict__ ids_dst,
+        const float * __restrict__ escale, float * __restrict__ dst, const int64_t dst_nb1, const int n_ff,
+        const float b, const float lb) {
+    extern __shared__ __align__(16) __half mg_smem[];
+    __half (*As)[MT_ROWS][MG_SA] = (__half (*)[MT_ROWS][MG_SA]) mg_smem;
+    __half (*Bs)[MG_BN][MG_SA]   = (__half (*)[MG_BN][MG_SA]) (mg_smem + 2*MT_ROWS*MG_SA);
+
+    const ggml_cuda_mm_id_tile_spec ts = tiles[blockIdx.y];
+    if (ts.col_low >= ts.col_high) {
+        return;
+    }
+    const int e = ts.expert, col_low = ts.col_low, ncols = ts.col_high - ts.col_low;
+    const int rt = blockIdx.x, n0 = rt*MT_ROWS;
+    const int S  = K / MT_K;
+
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int wm = warp / 2, wn = warp % 2;
+    const int xt = tid / 2, xh = tid % 2;
+
+    const uint8_t * Wt = W + e*w_nb2 + (size_t) rt*S*MT_STAGE;
+    const __half  * Xc = X + (size_t) col_low*K;
+
+    uint32_t wq[2][2][2]; uint8_t wsc[2][2];
+    auto fetch_w = [&](const int set, const int st) {
+        const uint8_t * tile = Wt + (size_t) st*MT_STAGE;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int idx = u*MG_NT + tid, wr = idx / 2, wsb = idx % 2;
+            const uint2 q2 = *(const uint2 *) (tile + (wr*2 + wsb)*8);
+            wq[set][u][0] = q2.x; wq[set][u][1] = q2.y;
+            wsc[set][u] = tile[MT_ROWS*16 + wr*2 + wsb];
+        }
+    };
+    auto store_w = [&](const int set, const int buf) {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int idx = u*MG_NT + tid, wr = idx / 2, wsb = idx % 2;
+            const __half2 s2 = __float2half2_rn(ggml_cuda_ue4m3_to_fp32(wsc[set][u]) * (1.0f/256.0f));
+            uint32_t v[8];
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                uint32_t a0, a1, c0, c1;
+                mg_e2m1x4(wq[set][u][w] & 0x0F0F0F0Fu, a0, a1);
+                mg_e2m1x4((wq[set][u][w] >> 4) & 0x0F0F0F0Fu, c0, c1);
+                const __half2 ha = __hmul2(*(const __half2 *) &a0, s2), hb = __hmul2(*(const __half2 *) &a1, s2);
+                const __half2 hc = __hmul2(*(const __half2 *) &c0, s2), hd = __hmul2(*(const __half2 *) &c1, s2);
+                v[2*w + 0] = *(const uint32_t *) &ha; v[2*w + 1] = *(const uint32_t *) &hb;
+                v[4 + 2*w + 0] = *(const uint32_t *) &hc; v[4 + 2*w + 1] = *(const uint32_t *) &hd;
+            }
+            uint4 * d = (uint4 *) &As[buf][wr][wsb*16];
+            d[0] = make_uint4(v[0], v[1], v[2], v[3]);
+            d[1] = make_uint4(v[4], v[5], v[6], v[7]);
+        }
+    };
+    // column groups of 32 past the columns of the tile are neither loaded nor multiplied
+    auto load_x = [&](const int buf, const int st) {
+        if ((xt & ~31) >= ncols) {
+            return;
+        }
+        const __half * src = Xc + (size_t) xt*K + st*MT_K + xh*16;
+        mg_cp16(&Bs[buf][xt][xh*16 + 0], src + 0);
+        mg_cp16(&Bs[buf][xt][xh*16 + 8], src + 8);
+    };
+
+    float acc[4][8][4] = {};
+
+    fetch_w(0, 0);
+    load_x(0, 0);
+    mg_commit();
+    if (S > 1) {
+        fetch_w(1, 1);
+    }
+    store_w(0, 0);
+    mg_wait0();
+    __syncthreads();
+
+    auto stage = [&](auto pc, const int st) {
+        constexpr int P = decltype(pc)::value;
+        const int  buf  = st % 2;
+        const bool more = st + 1 < S;
+        if (more) {
+            load_x(buf ^ 1, st + 1);
+            mg_commit();
+        }
+        if (st + 2 < S) {
+            fetch_w(P, st + 2);
+        }
+#pragma unroll
+        for (int nh = 0; nh < 2; ++nh) {
+            if (wn*64 + nh*32 >= ncols) {
+                continue;
+            }
+            uint32_t d[4][4][2] = {};
+#pragma unroll
+            for (int kk = 0; kk < MT_K; kk += 16) {
+                uint32_t a[4][4], bf[4][2];
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    mg_ldsm_x4(a[mi][0], a[mi][1], a[mi][2], a[mi][3], &As[buf][wm*64 + mi*16 + (lane % 16)][kk + (lane / 16)*8]);
+                }
+#pragma unroll
+                for (int nj = 0; nj < 2; ++nj) {
+                    mg_ldsm_x4(bf[2*nj][0], bf[2*nj][1], bf[2*nj + 1][0], bf[2*nj + 1][1],
+                        &Bs[buf][wn*64 + nh*32 + nj*16 + (lane / 16)*8 + (lane % 8)][kk + ((lane / 8) % 2)*8]);
+                }
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        mg_mma(d[mi][ni][0], d[mi][ni][1], a[mi][0], a[mi][1], a[mi][2], a[mi][3], bf[ni][0], bf[ni][1]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const float2 f0 = __half22float2(*(const __half2 *) &d[mi][ni][0]);
+                    const float2 f1 = __half22float2(*(const __half2 *) &d[mi][ni][1]);
+                    float * c4 = acc[mi][4*nh + ni];
+                    c4[0] += f0.x; c4[1] += f0.y; c4[2] += f1.x; c4[3] += f1.y;
+                }
+            }
+        }
+        if (more) {
+            store_w(1 - P, buf ^ 1);
+            mg_wait0();
+        }
+        __syncthreads();
+    };
+    for (int st = 0; st < S; st += 2) {
+        stage(std::integral_constant<int, 0>{}, st);
+        stage(std::integral_constant<int, 1>{}, st + 1);
+    }
+
+    // accumulator rows are weight rows (g and g + 8 of each 16), columns are the sorted columns of this tile
+    const float sc = 256.0f * (escale ? escale[e] : 1.0f);
+    const int g = lane / 4, t4 = lane % 4;
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int t = wn*64 + ni*8 + 2*t4 + c;
+            if (t >= ncols) {
+                continue;
+            }
+            float * o = (float *) ((char *) dst + (int64_t) ids_dst[col_low + t]*dst_nb1);
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int p = n0 + wm*64 + mi*16 + g;
+                const float v0 = acc[mi][ni][c]*sc, v1 = acc[mi][ni][2 + c]*sc;
+                if constexpr (situ) {
+                    // rows p and p + 8 are the gate and the up row of one output
+                    o[rt*(MT_ROWS/2) + (wm*4 + mi)*8 + g] = mt_situ(v0, v1, b, lb);
+                } else {
+                    o[mt_logical_row(p,     glu, n_ff)] = v0;
+                    o[mt_logical_row(p + 8, glu, n_ff)] = v1;
+                }
+            }
+        }
+    }
+}
+
+// tiles from the first column of each expert, ceil(n_e/MG_BN) per expert: the helper cuts at multiples of MG_BN over all
+// columns, so an expert across a seam gets an extra partial tile; one thread per expert
+static __global__ void moe_tiled_retile(const ggml_cuda_mm_id_tile_spec * __restrict__ seam, const int n_seam,
+        ggml_cuda_mm_id_tile_spec * __restrict__ out, const int n_out) {
+    extern __shared__ int mt_count[];
+    const int e = threadIdx.x;
+    int lo = INT_MAX, hi = 0;
+    for (int i = 0; i < n_seam; ++i) {
+        const ggml_cuda_mm_id_tile_spec t = seam[i];
+        if (t.expert == e && t.col_high > t.col_low) {
+            lo = min(lo, t.col_low);
+            hi = max(hi, t.col_high);
+        }
+    }
+    const int n = hi > lo ? (hi - lo + MG_BN - 1)/MG_BN : 0;
+    mt_count[e] = n;
+    __syncthreads();
+    int off = 0;
+    for (int j = 0; j < e; ++j) {
+        off += mt_count[j];
+    }
+    for (int j = 0; j < n; ++j) {
+        out[off + j] = { e, lo + j*MG_BN, min(hi, lo + (j + 1)*MG_BN), 0 };
+    }
+    if (e == blockDim.x - 1) {
+        for (int j = off + n; j < n_out; ++j) {
+            out[j] = { 0, 0, 0, 0 };
+        }
+    }
+}
+
+// the src1 columns of the sorted order in F16, one block per column
+static __global__ void moe_tiled_gather_f16(const char * __restrict__ src1, const int64_t nb11, const int32_t * __restrict__ ids_src1,
+        __half * __restrict__ X, const int K, const int n) {
+    const int c = blockIdx.x;
+    const float * x = c < n ? (const float *) (src1 + (int64_t) ids_src1[c]*nb11) : nullptr;
+    __half * y = X + (size_t) c*K;
+    for (int k = 2*threadIdx.x; k < K; k += 2*blockDim.x) {
+        const float2 v = x ? *(const float2 *) (x + k) : make_float2(0.0f, 0.0f);
+        *(__half2 *) (y + k) = __floats2half2_rn(v.x, v.y);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// few columns (decode, verification): one block per 64 rows and (token, slot), the K range in 4 groups of stages,
+// F32 throughout, the groups summed in a fixed order
+
+static constexpr int MV_ROWS = 64, MV_KG = 4;
+
+template <bool glu, bool situ>
+static __global__ void __launch_bounds__(MV_ROWS*MV_KG) moe_tiled_gemv(
+        const uint8_t * __restrict__ W, const int64_t w_nb2, const int K,
+        const char * __restrict__ src1, const int64_t nb11, const int64_t nb12, const int ne11,
+        const int32_t * __restrict__ ids, const int si1, const int n_used,
+        const float * __restrict__ escale, float * __restrict__ dst, const int64_t dst_nb1, const int n_ff,
+        const float b, const float lb) {
+    extern __shared__ __half2 mv_x2[];   // x/16 in F16 (exact scaling): a sum of 16 products in F16 cannot overflow
+    __shared__ float red[MV_KG][MV_ROWS];
+
+    const int pair = blockIdx.y, it = pair / n_used, iex = pair % n_used;
+    const int e    = ids[it*si1 + iex];
+    // with ne11 == 1 nb11 need not be a column stride: address the token by nb12
+    const float * x = (const float *) (src1 + it*nb12 + (iex % ne11)*nb11);
+    for (int k = 2*threadIdx.x; k < K; k += 2*blockDim.x) {
+        mv_x2[k/2] = __floats2half2_rn(x[k]*0.0625f, x[k + 1]*0.0625f);
+    }
+    __syncthreads();
+
+    const int rl = threadIdx.x % MV_ROWS, kg = threadIdx.x / MV_ROWS;
+    const int p  = blockIdx.x*MV_ROWS + rl, rt = p / MT_ROWS, r = p % MT_ROWS;
+    const int S  = K / MT_K;
+    const uint8_t * Wt = W + e*w_nb2 + (size_t) rt*S*MT_STAGE;
+
+    float sum = 0.0f;
+    // several stages in flight per thread: the loads of the unrolled iterations issue before their math
+#pragma unroll 4
+    for (int st = kg; st < S; st += MV_KG) {
+        const uint8_t * tile = Wt + (size_t) st*MT_STAGE;
+        const uint4    q  = __ldg((const uint4 *) (tile + r*16));
+        const uint16_t sc = __ldg((const unsigned short *) (tile + MT_ROWS*16 + r*2));
+        const uint32_t qw[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int sb = 0; sb < 2; ++sb) {
+            // values j (low nibbles) and j + 8 (high nibbles) of the 8 bytes of this sub-block, 2*e2m1 as halves
+            const __half2 * xs = mv_x2 + (st*MT_K + sb*16)/2;
+            __half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                uint32_t l01, l23, h01, h23;
+                mg_e2m1x4(qw[2*sb + w] & 0x0F0F0F0Fu, l01, l23);
+                mg_e2m1x4((qw[2*sb + w] >> 4) & 0x0F0F0F0Fu, h01, h23);
+                acc = __hfma2(*(const __half2 *) &l01, xs[2*w + 0], acc);
+                acc = __hfma2(*(const __half2 *) &l23, xs[2*w + 1], acc);
+                acc = __hfma2(*(const __half2 *) &h01, xs[4 + 2*w + 0], acc);
+                acc = __hfma2(*(const __half2 *) &h23, xs[4 + 2*w + 1], acc);
+            }
+            const float2 a = __half22float2(acc);
+            sum += (a.x + a.y)*ggml_cuda_ue4m3_to_fp32((uint8_t) (sc >> (8*sb)));
+        }
+    }
+    red[kg][rl] = sum;
+    __syncthreads();
+    if (kg != 0) {
+        return;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int g = 0; g < MV_KG; ++g) {
+        acc += red[g][rl];
+    }
+    const float v = acc * (16.0f * (escale ? escale[e] : 1.0f));
+    float * o = (float *) ((char *) dst + (int64_t) (it*n_used + iex)*dst_nb1);
+    if constexpr (situ) {
+        // the first MV_ROWS threads hold the rows, 16-row groups within a warp: the up row of a gate row is 8 lanes on
+        const int w = rl % 16;
+        const float up = __shfl_down_sync(0xffffffff, v, 8);
+        if (w < 8) {
+            o[rt*(MT_ROWS/2) + (r/16)*8 + w] = mt_situ(v, up, b, lb);
+        }
+    } else {
+        o[mt_logical_row(p, glu, n_ff)] = v;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+bool ggml_cuda_mmid_tiled(const ggml_tensor * src0) {
+    return src0->type == GGML_TYPE_NVFP4 && (src0->flags & GGML_TENSOR_FLAG_NVFP4_TILED);
+}
+
+void ggml_cuda_mul_mat_id_tiled(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * escale, const bool situ, const float b, const float lb) {
+    GGML_ASSERT(ggml_cuda_mmid_tiled(src0));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && src1->ne[3] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(dst->nb[2] == dst->ne[1]*dst->nb[1]);
+
+    const bool glu   = (src0->flags & GGML_TENSOR_FLAG_NVFP4_TILED_GLU) != 0;
+    const int  K     = (int) src0->ne[0];
+    const int  N     = (int) src0->ne[1];
+    const int  n_ff  = N / 2;
+    const int  n_exp = (int) src0->ne[2];
+    const int  n_used  = (int) ids->ne[0];
+    const int  n_tok   = (int) ids->ne[1];
+    const int  n_pairs = n_used*n_tok;
+    GGML_ASSERT(K % (2*MT_K) == 0 && N % MT_ROWS == 0 && (!situ || glu));
+    GGML_ASSERT(dst->ne[0] == (situ ? n_ff : N) && dst->ne[1] == n_used && dst->ne[2] == n_tok);
+
+    const int si1  = (int) (ids->nb[1] / sizeof(int32_t));
+    const int ne11 = (int) src1->ne[1];
+    const float * es = escale ? (const float *) escale->data : nullptr;
+    cudaStream_t stream = ctx.stream();
+
+    if (n_tok <= 16) {
+        // the blocks read src1 while others write dst: a dst placed over the dead src1 (as the fused graphs allow) reads a copy
+        const char * src1_d = (const char *) src1->data;
+        ggml_cuda_pool_alloc<char> src1_copy(ctx.pool());
+        {
+            const char * d0 = (const char *) dst->data;
+            const size_t n1 = ggml_nbytes(src1), nd = ggml_nbytes(dst);
+            if (d0 < src1_d + n1 && src1_d < d0 + nd) {
+                src1_copy.alloc(n1);
+                CUDA_CHECK(cudaMemcpyAsync(src1_copy.get(), src1_d, n1, cudaMemcpyDeviceToDevice, stream));
+                src1_d = src1_copy.get();
+            }
+        }
+        const dim3 grid(N / MV_ROWS, n_pairs);
+        const size_t smem = K*sizeof(__half);
+#define MV(G, SI) moe_tiled_gemv<G, SI><<<grid, MV_ROWS*MV_KG, smem, stream>>>((const uint8_t *) src0->data, src0->nb[2], K, \
+            src1_d, src1->nb[1], src1->nb[2], ne11, (const int32_t *) ids->data, si1, n_used, es, (float *) dst->data, dst->nb[1], n_ff, b, lb)
+        if (situ)     { MV(true, true); }
+        else if (glu) { MV(true, false); }
+        else          { MV(false, false); }
+#undef MV
+        return;
+    }
+
+    // columns sorted by expert, in tiles of MG_BN; the helper addresses src1 columns as it*sis1 + iex % ne11 in units of nb11,
+    // so a single-column src1 gets nb11 = nb12
+    const int64_t nb11 = ne11 == 1 ? src1->nb[2] : src1->nb[1];
+    GGML_ASSERT(src1->nb[2] % nb11 == 0);
+    const int sis1_g = (int) (src1->nb[2] / nb11);
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_pairs);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_pairs);
+    const int ntj = (n_pairs + MG_BN - 1)/MG_BN + n_exp;
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        n_exp, n_tok, n_used, ne11, MG_BN, si1, sis1_g, /*write_inverse =*/ false, stream);
+
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
+    GGML_ASSERT(n_exp <= 1024);
+    moe_tiled_retile<<<1, n_exp, n_exp*sizeof(int), stream>>>(tile_spec.get(), ntj, tiles.get(), ntj);
+
+    // the sorted columns in F16, padded by a tile for the unconditional loads of the last one
+    ggml_cuda_pool_alloc<__half> X(ctx.pool(), (size_t) (n_pairs + MG_BN)*K);
+    moe_tiled_gather_f16<<<n_pairs + MG_BN, 256, 0, stream>>>((const char *) src1->data, nb11, ids_src1.get(), X.get(), K, n_pairs);
+
+    const size_t smem = (2*MT_ROWS*MG_SA + 2*MG_BN*MG_SA)*sizeof(__half);
+    const dim3 grid(N / MT_ROWS, ntj);
+#define MG(G, SI) do { \
+        static bool attr = false; \
+        if (!attr) { CUDA_CHECK(cudaFuncSetAttribute(moe_tiled_gemm<G, SI>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)); attr = true; } \
+        moe_tiled_gemm<G, SI><<<grid, MG_NT, smem, stream>>>((const uint8_t *) src0->data, src0->nb[2], K, X.get(), tiles.get(), \
+            ids_dst.get(), es, (float *) dst->data, dst->nb[1], n_ff, b, lb); \
+    } while (0)
+    if (situ)     { MG(true, true); }
+    else if (glu) { MG(true, false); }
+    else          { MG(false, false); }
+#undef MG
+}

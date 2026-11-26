@@ -41,6 +41,7 @@
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
+#include "ggml-cuda/moe-tiled.cuh"
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
@@ -2765,6 +2766,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+    if (ggml_cuda_mmid_tiled(dst->src[0])) {
+        return false;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -2805,6 +2809,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
+
+    if (ggml_cuda_mmid_tiled(src0)) {
+        ggml_cuda_mul_mat_id_tiled(ctx, src0, src1, ids, dst, nullptr, false, 0.0f, 0.0f);
+        return;
+    }
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
@@ -5294,26 +5303,51 @@ static bool ggml_cuda_match_situ_noscale(const ggml_cgraph * cgraph, int i, ggml
 
 // sub(table, sinks) -> cont(permute) -> get_rows(idx) -> cont(permute) -> add(mask) -> cpy(F16), views between
 // (a per-head attention mask with a relative-position bias gathered from a per-query table)
+// mul_mat_id at i -> reshape [-> repeat] -> get_rows(ids) -> mul: the per-expert weight scale (one token has no repeat);
+// returns the index of the mul, or -1
+static int ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml_tensor *& scale) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    int j = i + 1;
+    if (j + 2 >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RESHAPE) {
+        return -1;
+    }
+    const ggml_tensor * r = cgraph->nodes[j++];
+    const ggml_tensor * src = r;
+    if (cgraph->nodes[j]->op == GGML_OP_REPEAT && cgraph->nodes[j]->src[0] == r) {
+        src = cgraph->nodes[j++];
+    }
+    if (j + 1 >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * g = cgraph->nodes[j];
+    const ggml_tensor * m = cgraph->nodes[j + 1];
+    scale = r->src[0];
+    if (g->op != GGML_OP_GET_ROWS || g->src[0] != src || g->src[1] != mm->src[2] || m->op != GGML_OP_MUL ||
+            !((m->src[0] == mm && m->src[1] == g) || (m->src[0] == g && m->src[1] == mm)) ||
+            m->type != GGML_TYPE_F32 || !ggml_are_same_shape(m, mm) || !scale || scale->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(scale) || ggml_nelements(scale) != mm->src[0]->ne[2]) {
+        return -1;
+    }
+    return j + 1;
+}
+
 // the gate_up MUL_MAT_ID of a situ MoE through its expert scale and the activation, one fused MMQ:
 //   mul_mat_id(gate_up) -> reshape, repeat, get_rows, mul (expert scale) -> situ (ggml_cuda_match_situ_noscale)
 // the gate and up halves of the stacked weight are the gate and up weights of the fused gate/up/GLU MMQ
 static bool ggml_cuda_try_mmid_situ(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int & last) {
-    if (i + 4 >= cgraph->n_nodes) {
-        return false;
-    }
-    const ggml_tensor * mm = cgraph->nodes[i], * mul = cgraph->nodes[i + 4];
+    const ggml_tensor * mm = cgraph->nodes[i];
     const ggml_tensor * x = mm->src[0], * y = mm->src[1], * ids = mm->src[2];
     if (mm->op != GGML_OP_MUL_MAT_ID || x->type != GGML_TYPE_NVFP4 || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
-            cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE || cgraph->nodes[i + 2]->op != GGML_OP_REPEAT ||
-            cgraph->nodes[i + 3]->op != GGML_OP_GET_ROWS || mul->op != GGML_OP_MUL || x->ne[1] % 2 != 0 ||
-            !ggml_node_has_n_uses(cgraph, i, 1) || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            x->ne[1] % 2 != 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
         return false;
     }
-    const ggml_tensor * scale = ggml_cuda_get_mul_mat_id_scale(cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], mul, mm);
-    if (!scale) {
+    const ggml_tensor * scale = nullptr;
+    const int i_mul = ggml_cuda_mmid_scale_mul(cgraph, i, scale);
+    if (i_mul < 0 || (cgraph->nodes[i_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
-    int j = i + 5;
+    const ggml_tensor * mul = cgraph->nodes[i_mul];
+    int j = i_mul + 1;
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
         ++j;
     }
@@ -5328,6 +5362,16 @@ static bool ggml_cuda_try_mmid_situ(ggml_backend_cuda_context * cuda_ctx, const 
             sm.out->ne[1] != mm->ne[1] || sm.out->ne[2] != mm->ne[2] || sm.lb <= 0.0f || sm.b <= 0.0f) {
         return false;
     }
+    if (ggml_cuda_mmid_tiled(x)) {
+        if (!(x->flags & GGML_TENSOR_FLAG_NVFP4_TILED_GLU)) {
+            return false;
+        }
+        // the inputs are gathered and the ids sorted before the tiles run, so the output may lie over them
+        ggml_cuda_mul_mat_id_tiled(*cuda_ctx, x, y, ids, sm.out, scale, true, sm.b, sm.lb);
+        last = sm.last;
+        return true;
+    }
+
     // the inputs are quantized and the ids sorted before the tiles run, so the output may lie over them
     const int     device = ggml_cuda_get_device();
     const int     cc     = ggml_cuda_info().devices[device].cc;
@@ -5585,6 +5629,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // tiled NVFP4 experts: only the tiled kernels read them
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_mmid_tiled(node->src[0])) {
+        int last;
+        if (ggml_cuda_try_mmid_situ(cuda_ctx, cgraph, i, last)) {
+            return last - i;
+        }
+        // the per-expert weight scale
+        const ggml_tensor * scale = nullptr;
+        const int i_mul = ggml_node_has_n_uses(cgraph, i, 1) && node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 ?
+            ggml_cuda_mmid_scale_mul(cgraph, i, scale) : -1;
+        if (i_mul >= 0 && !(cgraph->nodes[i_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            ggml_cuda_mul_mat_id_tiled(*cuda_ctx, node->src[0], node->src[1], node->src[2], cgraph->nodes[i_mul], scale, false, 0.0f, 0.0f);
+            return i_mul - i;
+        }
+        return 0;
+    }
 
     if (node->op == GGML_OP_MUL_MAT) {
         ggml_cuda_rel_bias_mask_match m;

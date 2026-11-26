@@ -157,7 +157,49 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+// NVFP4 experts [K, N, E] into the tiles of GGML_TENSOR_FLAG_NVFP4_TILED (blocks of 64 values: 4 scale bytes, 32 quant bytes)
+static void inkling2_tile_nvfp4(const uint8_t * src, uint8_t * dst, const int64_t K, const int64_t N, const int64_t E, const bool glu) {
+    const int64_t S = K/32, row_bytes = K/64*36;
+    for (int64_t e = 0; e < E; ++e) {
+        for (int64_t rt = 0; rt < N/256; ++rt) {
+            for (int64_t s = 0; s < S; ++s) {
+                uint8_t * tile = dst + ((e*(N/256) + rt)*S + s)*4608;
+                for (int64_t r = 0; r < 256; ++r) {
+                    const int64_t w   = r % 16;
+                    const int64_t row = glu ? (w < 8 ? 0 : N/2) + rt*128 + (r/16)*8 + w % 8 : rt*256 + r;
+                    const uint8_t * blk = src + (e*N + row)*row_bytes + (s/2)*36;
+                    const int64_t sub = (s % 2)*2;
+                    memcpy(tile + r*16, blk + 4 + sub*8, 16);
+                    tile[4096 + r*2 + 0] = blk[sub + 0];
+                    tile[4096 + r*2 + 1] = blk[sub + 1];
+                }
+            }
+        }
+    }
+}
+
 void llama_model_inkling2::post_load_tensors() {
+    // the NVFP4 experts on a CUDA device in tiles for its MoE kernels; LLAMA_INKLING_NO_TILE keeps the ggml layout
+    if (!getenv("LLAMA_INKLING_NO_TILE")) {
+        std::vector<uint8_t> src, dst;
+        for (int il = 0; il < n_layer_phys(); ++il) {
+            for (ggml_tensor * t : { layers[il].ffn_gate_up_exps, layers[il].ffn_down_exps }) {
+                if (!t || t->type != GGML_TYPE_NVFP4 || !t->buffer || ggml_backend_buffer_is_host(t->buffer) ||
+                        strncmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)), "CUDA", 4) != 0 ||
+                        t->ne[0] % 64 != 0 || t->ne[1] % 256 != 0 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
+                    continue;
+                }
+                const bool glu = t == layers[il].ffn_gate_up_exps;
+                src.resize(ggml_nbytes(t));
+                dst.resize(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, src.data(), 0, src.size());
+                inkling2_tile_nvfp4(src.data(), dst.data(), t->ne[0], t->ne[1], t->ne[2], glu);
+                ggml_backend_tensor_set(t, dst.data(), 0, dst.size());
+                t->flags |= GGML_TENSOR_FLAG_NVFP4_TILED | (glu ? GGML_TENSOR_FLAG_NVFP4_TILED_GLU : 0);
+            }
+        }
+    }
+
     for (int il = 0; il < n_layer_phys(); ++il) {
         const auto & layer = layers[il];
         if (ggml_tensor * t = stack_rows({layer.wq, layer.attn_rel, layer.wqkv_gate}, format("blk.%d.attn_q_rel_gate.weight", il))) {

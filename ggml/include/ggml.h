@@ -499,6 +499,13 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        // NVFP4 [K, N, n_expert] weights repacked by the model into tiles of 256 rows x 32 k, 4608 contiguous bytes each:
+        // [256 rows][2 sub-blocks][8 B] quants then [256 rows][2] scales, tiles ordered by expert, row tile, k;
+        // only the CUDA backend reads them
+        GGML_TENSOR_FLAG_NVFP4_TILED     = 32,
+        // ...and the rows of a [gate; up] weight interleaved by 8 within each 16 (tile t, row r, w = r % 16:
+        // logical row (w < 8 ? 0 : N/2) + t*128 + (r/16)*8 + w % 8)
+        GGML_TENSOR_FLAG_NVFP4_TILED_GLU = 64,
     };
 
     enum ggml_tri_type {
