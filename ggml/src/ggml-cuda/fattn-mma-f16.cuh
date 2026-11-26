@@ -550,6 +550,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(-INFINITY);
                     continue;
                 }
+                // the mask: from the positions (the window and the future keys, empty keys hold INT32_MAX), or the mask tensor
+                float m;
+                if (bias.n_swa >= 0) {
+                    const int dd = qpos - ix[k];
+                    m = dd < 0 || (bias.n_swa > 0 && dd >= bias.n_swa) ? -INFINITY : 0.0f;
+                } else {
+                    m = __half2float(mask_h[int64_t(j_vram)*stride_mask + k]);
+                }
                 float b;
                 if (bias.n_kv > 0) {
                     // an empty key holds INT32_MAX: qpos - INT32_MAX is negative and does not overflow
@@ -558,7 +566,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                 } else {
                     b = ((const float *) tb)[ix[k]];
                 }
-                tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(__half2float(mask_h[int64_t(j_vram)*stride_mask + k]) + b);
+                tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(m + b);
             }
         }
         return;
@@ -1998,7 +2006,7 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
         const char * bias_table, const char * bias_idx,
-        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv) {
+        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv, const int32_t bias_pos_mask) {
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     const char * GGML_CUDA_RESTRICT Q              = Q_ptr;
@@ -2130,6 +2138,7 @@ static __global__ void flash_attn_ext_f16(
             bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
             bias.n_kv         = bias_n_kv;
             bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
+            bias.n_swa        = bias_pos_mask ? bias.idx[bias_n_kv + ne01.z] : -1;
         }
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
@@ -2193,6 +2202,7 @@ static __global__ void flash_attn_ext_f16(
         bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
         bias.n_kv         = bias_n_kv;
         bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
+        bias.n_swa        = bias_pos_mask ? bias.idx[bias_n_kv + ne01.z] : -1;
     }
 
     if (use_sparse) {

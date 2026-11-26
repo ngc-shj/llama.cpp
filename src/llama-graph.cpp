@@ -1442,13 +1442,13 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
-    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer && !pos_mask) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
     if (self_rel_pos->buffer) {
         if (by_pos) {
-            attn_ctx->get_base()->set_input_relative_kv_pos(self_rel_pos, ubatch);
+            attn_ctx->get_base()->set_input_relative_kv_pos(self_rel_pos, ubatch, pos_mask ? 0 : -1);
         } else {
             attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
         }
@@ -1460,13 +1460,14 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
-    if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
+    if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer && !pos_mask) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
     if (self_rel_pos_swa->buffer) {
         if (by_pos) {
-            attn_ctx->get_swa()->set_input_relative_kv_pos(self_rel_pos_swa, ubatch);
+            // the window of the SWA layers is their bias extent (build_inp_mem_hybrid_iswa_rel is given n_swa)
+            attn_ctx->get_swa()->set_input_relative_kv_pos(self_rel_pos_swa, ubatch, pos_mask ? (int32_t) extent_swa : -1);
         } else {
             attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
         }
@@ -1506,9 +1507,10 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
 
     res &= by_pos == (cparams.flash_attn && params.ubatch.n_tokens > 16);
+    const int64_t tail = pos_mask ? 1 : 0;
     if (by_pos) {
-        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos->ne[1];
-        res &= self_rel_pos->ne[0]*self_rel_pos->ne[1] == attn_ctx->get_base()->get_n_kv()*self_rel_pos->ne[1] + params.ubatch.n_tokens;
+        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos->ne[1] + tail;
+        res &= self_rel_pos->ne[0]*self_rel_pos->ne[1] == (attn_ctx->get_base()->get_n_kv() + tail)*self_rel_pos->ne[1] + params.ubatch.n_tokens;
     } else {
         res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
         res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
@@ -1522,8 +1524,8 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
     if (by_pos) {
-        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos_swa->ne[1];
-        res &= self_rel_pos_swa->ne[0]*self_rel_pos_swa->ne[1] == attn_ctx->get_swa()->get_n_kv()*self_rel_pos_swa->ne[1] + params.ubatch.n_tokens;
+        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos_swa->ne[1] + tail;
+        res &= self_rel_pos_swa->ne[0]*self_rel_pos_swa->ne[1] == (attn_ctx->get_swa()->get_n_kv() + tail)*self_rel_pos_swa->ne[1] + params.ubatch.n_tokens;
     } else {
         res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
         res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
@@ -4468,11 +4470,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     // prefill with flash attention: positions only, the distance matrix would be n_kv x n_tokens
     inp->by_pos = cparams.flash_attn && ubatch.n_tokens > 16;
+    // several sequences in one stream (a unified cache) need the mask to keep them apart
+    inp->pos_mask = inp->by_pos && !(cparams.kv_unified && cparams.n_seq_max > 1);
     if (inp->by_pos) {
         const int64_t n_stream = inp->get_attn()->self_attn_mask.raw->ne[3];
+        const int64_t tail     = inp->pos_mask ? 1 : 0;
         GGML_ASSERT(inp->get_attn()->self_attn_mask_swa.raw->ne[3] == n_stream && ubatch.n_tokens % n_stream == 0);
-        inp->self_rel_pos     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + ubatch.n_tokens/n_stream, n_stream);
-        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv()  + ubatch.n_tokens/n_stream, n_stream);
+        inp->self_rel_pos     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + ubatch.n_tokens/n_stream + tail, n_stream);
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv()  + ubatch.n_tokens/n_stream + tail, n_stream);
     } else {
         inp->self_rel_pos     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
         inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(),  ubatch.n_tokens);

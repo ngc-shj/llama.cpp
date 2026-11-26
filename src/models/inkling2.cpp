@@ -514,7 +514,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
         const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
-        const int64_t n_kv     = inp->by_pos ? rel_pos->ne[0] - n_tokens/rel_pos->ne[1] : rel_pos->ne[0];
+        const int64_t n_kv     = inp->by_pos ? rel_pos->ne[0] - n_tokens/rel_pos->ne[1] - (inp->pos_mask ? 1 : 0) : rel_pos->ne[0];
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
         ggml_build_forward_expand(gf, sinks); // before the table: its projection, sub and cast run as one kernel

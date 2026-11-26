@@ -6886,7 +6886,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+#ifdef _WIN32
+            const bool always_capture = false;
+#else
+            // capture even when the properties keep changing (prefill: n_kv grows every ubatch): under WSL2 a direct launch
+            // costs ~50 us of host time and starves the GPU on small nodes, a recorded one a few us; GGML_CUDA_GRAPH_WARMUP
+            // keeps the warmup of upstream
+            static const bool always_capture = getenv("GGML_CUDA_GRAPH_WARMUP") == nullptr;
+#endif
+            if (always_capture) {
+                graph->warmup_complete = true;
+                use_cuda_graph = true;
+                cuda_graph_update_required = properties_changed || graph->instances.empty();
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;

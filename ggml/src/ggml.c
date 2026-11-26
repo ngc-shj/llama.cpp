@@ -5588,7 +5588,10 @@ void ggml_flash_attn_ext_add_positional_bias(
     GGML_ASSERT(table->type == GGML_TYPE_F16 && ggml_is_contiguous(table));
     GGML_ASSERT(table->ne[1] == q->ne[2] && table->ne[0] > 0 && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1);
     GGML_ASSERT(positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && ggml_is_matrix(positions));
-    GGML_ASSERT(positions->ne[0] == mask->ne[0] + q->ne[1] && positions->ne[1] == q->ne[3]);
+    // one more value per stream: the mask comes from the positions too (causal, empty cells, and a sliding window of that
+    // many positions when it is not 0), the mask tensor is not read
+    GGML_ASSERT((positions->ne[0] == mask->ne[0] + q->ne[1] || positions->ne[0] == mask->ne[0] + q->ne[1] + 1) && positions->ne[1] == q->ne[3]);
+    ggml_set_op_params_i32(a, 6, positions->ne[0] == mask->ne[0] + q->ne[1] + 1);
 }
 
 // ggml_flash_attn_back

@@ -814,8 +814,8 @@ static __global__ void flash_attn_tile(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
         const char * bias_table, const char * bias_idx,
-        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv) {
-    GGML_UNUSED(bias_table); GGML_UNUSED(bias_idx); GGML_UNUSED(bias_tb_nb1); GGML_UNUSED(bias_tb_nb2); GGML_UNUSED(bias_ix_nb1); GGML_UNUSED(bias_n_kv);
+        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv, const int32_t bias_pos_mask) {
+    GGML_UNUSED(bias_table); GGML_UNUSED(bias_idx); GGML_UNUSED(bias_tb_nb1); GGML_UNUSED(bias_tb_nb2); GGML_UNUSED(bias_ix_nb1); GGML_UNUSED(bias_n_kv); GGML_UNUSED(bias_pos_mask);
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
     const char * GGML_CUDA_RESTRICT K        = K_ptr;

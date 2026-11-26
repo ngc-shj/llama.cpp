@@ -42,7 +42,7 @@ typedef void (* fattn_kernel_t)(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
         const char * bias_table, const char * bias_idx,
-        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv);
+        const int64_t bias_tb_nb1, const int64_t bias_tb_nb2, const int64_t bias_ix_nb1, const int32_t bias_n_kv, const int32_t bias_pos_mask);
 
 // the indexed bias of FLASH_ATTN_EXT (ggml_flash_attn_ext_add_indexed_bias) for one (sequence, head):
 // table[idx[q*idx_stride + k] + q*table_stride] is added to the mask of query row q and key k
@@ -53,6 +53,7 @@ struct fattn_bias {
     int64_t         idx_stride   = 0;       // indices per query
     int32_t         n_kv         = 0;       // > 0: idx holds the key then the query positions of the sequence
     int32_t         n_bins       = 0;
+    int32_t         n_swa        = -1;      // >= 0: the mask from the positions (causal, empty, window of n_swa if > 0)
 };
 
 typedef float (*vec_dot_KQ_t)(
@@ -787,6 +788,41 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// KV_max of flash_attn_mask_to_KV_max from the positions: one past the last FATTN_KQ_STRIDE tile with a key at or before
+// the last query of the Q tile (empty keys hold INT32_MAX)
+template <int ncols1>
+static __global__ void flash_attn_pos_to_KV_max(const int32_t * __restrict__ pos, const int64_t pos_nb1, const int n_kv, const int n_q,
+        int * __restrict__ KV_max) {
+    const int jt = blockIdx.x, sequence = blockIdx.y;
+    pos = (const int32_t *) ((const char *) pos + sequence*pos_nb1);
+    int qmax = INT_MIN;
+    for (int j = jt*ncols1; j < min(n_q, (jt + 1)*ncols1); ++j) {
+        qmax = max(qmax, pos[n_kv + j]);
+    }
+    int kmax = -1;
+    for (int k = threadIdx.x; k < n_kv; k += blockDim.x) {
+        if (pos[k] <= qmax) {
+            kmax = k;
+        }
+    }
+    __shared__ int red[32];
+#pragma unroll
+    for (int o = WARP_SIZE/2; o > 0; o >>= 1) {
+        kmax = max(kmax, __shfl_xor_sync(0xffffffff, kmax, o));
+    }
+    if (threadIdx.x % WARP_SIZE == 0) {
+        red[threadIdx.x / WARP_SIZE] = kmax;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < int(blockDim.x / WARP_SIZE); ++w) {
+            kmax = max(kmax, red[w]);
+        }
+        kmax = max(kmax, red[0]);
+        KV_max[sequence*gridDim.x + jt] = kmax < 0 ? 0 : (kmax/FATTN_KQ_STRIDE + 1)*FATTN_KQ_STRIDE;
+    }
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
@@ -1183,8 +1219,16 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+    // the positional bias may take its mask from the positions: the mask tensor holds nothing then
+    const bool pos_mask = KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 && ggml_get_op_params_i32(KQV, 6) != 0;
     const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
-    if (scan_mask) {
+    if (scan_mask && pos_mask) {
+        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        KV_max.alloc(blocks_num_KV_max.x*blocks_num_KV_max.y);
+        flash_attn_pos_to_KV_max<ncols1><<<blocks_num_KV_max, 128, 0, main_stream>>>(
+            (const int32_t *) KQV->src[7]->data, KQV->src[7]->nb[1], int(mask->ne[0]), int(Q->ne[1]), KV_max.ptr);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1340,7 +1384,8 @@ void launch_fattn(
         mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
         KQV->src[6] ? (const char *) KQV->src[6]->data : nullptr, KQV->src[7] ? (const char *) KQV->src[7]->data : nullptr,
         KQV->src[6] ? KQV->src[6]->nb[1] : 0, KQV->src[6] ? KQV->src[6]->nb[2] : 0, KQV->src[7] ? KQV->src[7]->nb[1] : 0,
-        KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 ? int32_t(KQV->src[3]->ne[0]) : 0
+        KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 ? int32_t(KQV->src[3]->ne[0]) : 0,
+        pos_mask ? 1 : 0
     );
     CUDA_CHECK(cudaGetLastError());
 

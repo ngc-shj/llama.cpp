@@ -823,6 +823,9 @@ public:
     // with by_pos the flash attention computes the distances: self_rel_pos is I32 [n_kv + n_batch/n_stream, n_stream],
     // the positions of the cells (INT32_MAX for the empty) followed by those of the tokens
     bool by_pos = false;
+    // ...and the flash attention takes the mask from the positions as well (each stream holds one sequence): the KQ masks
+    // are not filled, the positions end with the window (0 for the full-attention layers)
+    bool pos_mask = false;
 
     const uint32_t extent;
     const uint32_t extent_swa;

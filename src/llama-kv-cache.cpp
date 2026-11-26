@@ -2021,11 +2021,12 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
-void llama_kv_cache::set_input_relative_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+// tail >= 0: one more value per stream after the positions (ggml_flash_attn_ext_add_positional_bias reads it as the window)
+void llama_kv_cache::set_input_relative_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t tail) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_stream = dst->ne[1];
     const int64_t n_q      = ubatch->n_tokens/n_stream;
-    const int64_t n_kv     = dst->ne[0] - n_q;
+    const int64_t n_kv     = dst->ne[0] - n_q - (tail >= 0 ? 1 : 0);
     std::vector<int32_t> data(dst->ne[0]*n_stream);
     for (int64_t s = 0; s < n_stream; ++s) {
         int32_t * row = data.data() + s*dst->ne[0];
@@ -2035,6 +2036,9 @@ void llama_kv_cache::set_input_relative_kv_pos(ggml_tensor * dst, const llama_ub
         }
         for (int64_t i = 0; i < n_q; ++i) {
             row[n_kv + i] = ubatch->pos[s*n_q + i];
+        }
+        if (tail >= 0) {
+            row[n_kv + n_q] = tail;
         }
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
@@ -3147,8 +3151,8 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
     kv->set_input_relative_pos(dst, ubatch, extent);
 }
 
-void llama_kv_cache_context::set_input_relative_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
-    kv->set_input_relative_kv_pos(dst, ubatch);
+void llama_kv_cache_context::set_input_relative_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t tail) const {
+    kv->set_input_relative_kv_pos(dst, ubatch, tail);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
