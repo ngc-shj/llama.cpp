@@ -191,51 +191,59 @@ static __global__ void gated_control_down_reduce_f32(const float * __restrict__ 
     h[e] = sum;
 }
 
-// a block is 128 channels x 16 tokens, one thread per channel; the rank in chunks of 32 through shared memory
-static constexpr int GATED_MIX_CH = 128, GATED_MIX_TOK = 16, GATED_MIX_RC = 32;
+// a block is 256 channels x 32 tokens, one channel per thread: per rank step a thread reads its forget and gain weights
+// (float4 over 4 ranks, the next 4 in flight) and the 32 h values (8 LDS.128, broadcast), then 64 FMAs
+static constexpr int GATED_MIX_NT = 256, GATED_MIX_CH = GATED_MIX_NT, GATED_MIX_TOK = 32;
 
-static __global__ void __launch_bounds__(GATED_MIX_CH) gated_control_mix_tok_f32(
+static __global__ void __launch_bounds__(GATED_MIX_NT) gated_control_mix_tok_f32(
         const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ h,
         const char * __restrict__ forget, const int64_t forget_nb1,
         const char * __restrict__ gain,   const int64_t gain_nb1,
         float * __restrict__ out, const int n, const int rank, const int64_t n_t) {
-    extern __shared__ float hs[]; // [GATED_MIX_TOK][rank]
-    __shared__ float wfs[GATED_MIX_RC][GATED_MIX_CH + 1];
-    __shared__ float wgs[GATED_MIX_RC][GATED_MIX_CH + 1];
+    extern __shared__ __align__(16) float hs[]; // [rank][GATED_MIX_TOK]
 
     const int     tid = threadIdx.x;
-    const int     e0  = blockIdx.x*GATED_MIX_CH;
-    const int     e   = e0 + tid;
+    const int     c   = blockIdx.x*GATED_MIX_CH + tid;
     const int64_t t0  = int64_t(blockIdx.y)*GATED_MIX_TOK;
 
-    for (int i = tid; i < GATED_MIX_TOK*rank; i += GATED_MIX_CH) {
-        const int64_t t = t0 + i / rank;
-        hs[i] = t < n_t ? h[t*rank + i % rank] : 0.0f;
+    for (int i = tid; i < GATED_MIX_TOK*rank; i += GATED_MIX_NT) {
+        const int     r = i / GATED_MIX_TOK, tt = i % GATED_MIX_TOK;
+        const int64_t t = t0 + tt;
+        hs[i] = t < n_t ? h[t*rank + r] : 0.0f;
     }
+    __syncthreads();
+
+    const bool ok = c < n;
+    const float * wf = (const float *) (forget + (ok ? c : 0)*forget_nb1);
+    const float * wg = (const float *) (gain   + (ok ? c : 0)*gain_nb1);
 
     float f[GATED_MIX_TOK] = {}, g[GATED_MIX_TOK] = {};
-    for (int r0 = 0; r0 < rank; r0 += GATED_MIX_RC) {
-        __syncthreads();
-        for (int i = tid; i < GATED_MIX_CH*GATED_MIX_RC; i += GATED_MIX_CH) {
-            const int c = i / GATED_MIX_RC, r = i % GATED_MIX_RC;
-            const bool ok = e0 + c < n;
-            wfs[r][c] = ok ? ((const float *) (forget + (e0 + c)*forget_nb1))[r0 + r] : 0.0f;
-            wgs[r][c] = ok ? ((const float *) (gain   + (e0 + c)*gain_nb1))[r0 + r]   : 0.0f;
+    // the weights of the next 4 ranks are read before the FMAs of these
+    float4 na = __ldg((const float4 *) wf), nb = __ldg((const float4 *) wg);
+    for (int r0 = 0; r0 < rank; r0 += 4) {
+        const float4 a = na, b = nb;
+        if (r0 + 4 < rank) {
+            na = __ldg((const float4 *) (wf + r0 + 4));
+            nb = __ldg((const float4 *) (wg + r0 + 4));
         }
-        __syncthreads();
-#pragma unroll 8
-        for (int r = 0; r < GATED_MIX_RC; ++r) {
-            const float wf = wfs[r][tid], wg = wgs[r][tid];
+        const float fa[4] = { a.x, a.y, a.z, a.w }, gb[4] = { b.x, b.y, b.z, b.w };
 #pragma unroll
-            for (int tt = 0; tt < GATED_MIX_TOK; ++tt) {
-                const float hr = hs[tt*rank + r0 + r];
-                f[tt] += wf*hr;
-                g[tt] += wg*hr;
+        for (int rr = 0; rr < 4; ++rr) {
+            const float4 * h4 = (const float4 *) (hs + (r0 + rr)*GATED_MIX_TOK);
+#pragma unroll
+            for (int q = 0; q < GATED_MIX_TOK/4; ++q) {
+                const float4 v = h4[q];
+                const float hv[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    f[4*q + k] += fa[rr]*hv[k];
+                    g[4*q + k] += gb[rr]*hv[k];
+                }
             }
         }
     }
 
-    if (e >= n) {
+    if (!ok) {
         return;
     }
 #pragma unroll
@@ -244,8 +252,8 @@ static __global__ void __launch_bounds__(GATED_MIX_CH) gated_control_mix_tok_f32
         if (t >= n_t) {
             break;
         }
-        const float c = cur[t*n + e], m = msg[t*n + e];
-        out[t*n + e] = c - tanhf(f[tt])*c + tanhf(g[tt])*m;
+        const float cv = cur[t*n + c], mv = msg[t*n + c];
+        out[t*n + c] = cv - tanhf(f[tt])*cv + tanhf(g[tt])*mv;
     }
 }
 
@@ -270,7 +278,7 @@ static void ggml_cuda_op_gated_control_tok(ggml_backend_cuda_context & ctx,
     gated_control_down_reduce_f32<<<(ne + 255)/256, 256, 0, stream>>>(part.get(), h, ne, n_split);
 
     gated_control_mix_tok_f32<<<dim3((n + GATED_MIX_CH - 1)/GATED_MIX_CH, (n_t + GATED_MIX_TOK - 1)/GATED_MIX_TOK),
-            GATED_MIX_CH, GATED_MIX_TOK*rank*sizeof(float), stream>>>(
+            GATED_MIX_NT, GATED_MIX_TOK*rank*sizeof(float), stream>>>(
         cur, msg, h, (const char *) forget->data, forget->nb[1], (const char *) gain->data, gain->nb[1], out, n, rank, n_t);
 }
 
@@ -285,7 +293,7 @@ void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(msg) && ggml_is_contiguous(h) && ggml_is_contiguous(out));
     GGML_ASSERT(down->ne[0] == 2*n && forget->ne[0] == rank && gain->ne[0] == rank && forget->ne[1] == n && gain->ne[1] == n);
 
-    if (n_t > 64 && n % 32 == 0 && rank <= 64 && rank % GATED_MIX_RC == 0 && down->nb[0] == sizeof(float) &&
+    if (n_t > 64 && n % 32 == 0 && rank <= 64 && rank % 4 == 0 && forget->nb[1] % 16 == 0 && gain->nb[1] % 16 == 0 && down->nb[0] == sizeof(float) &&
             forget->nb[0] == sizeof(float) && gain->nb[0] == sizeof(float)) {
         ggml_cuda_op_gated_control_tok(ctx, (const float *) cur->data, (const float *) msg->data, eps, down, (float *) h->data,
             forget, gain, (float *) out->data, n, rank, n_t);
