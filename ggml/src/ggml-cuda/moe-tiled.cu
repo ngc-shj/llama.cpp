@@ -33,6 +33,11 @@ static constexpr int MG_BN = 128;
 // BM rows per block, 2 warps per 64 rows: BM 128 gives 4 warps and two blocks per SM, whose decode and MMA phases overlap
 template <int BM> static constexpr __host__ __device__ int mg_nt() { return BM/64*2*32; }
 static constexpr int MG_SA = MT_K + 8; // padded shared row, halves
+// the activation rows are MT_K halves (64 bytes) without padding, their 16-byte chunks swizzled by row pair: the cp.async
+// of a warp writes 8 rows of 64 bytes and an ldmatrix reads 8 rows of one chunk, both without bank conflicts
+static __device__ __forceinline__ int mg_bsw(const int row, const int chunk) {
+    return row*MT_K + 8*(chunk ^ ((row >> 1) & 3));
+}
 
 static __device__ __forceinline__ void mg_ldsm_x4(uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3, const void * p) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
@@ -70,7 +75,7 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
     extern __shared__ __align__(16) __half mg_smem[];
     constexpr int NT = mg_nt<BM>();
     __half (*As)[BM][MG_SA]    = (__half (*)[BM][MG_SA]) mg_smem;
-    __half (*Bs)[MG_BN][MG_SA] = (__half (*)[MG_BN][MG_SA]) (mg_smem + 2*BM*MG_SA);
+    __half * Bs0 = mg_smem + 2*BM*MG_SA; // 2 buffers of MG_BN rows of MT_K halves
 
     const ggml_cuda_mm_id_tile_spec ts = tiles[blockIdx.y];
     if (ts.col_low >= ts.col_high) {
@@ -102,7 +107,10 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int idx = u*NT + tid, wr = idx / 2, wsb = idx % 2;
-            const __half2 s2 = __float2half2_rn(ggml_cuda_ue4m3_to_fp32(wsc[set][u]) * (1.0f/256.0f));
+            // ue4m3 x is e4m3(x)/2: the bits x << 7 are e4m3(x)*2^-8 in F16, subnormals included, and halving is exact
+            const uint32_t sb = (wsc[set][u] & 0x7F) == 0x7F ? 0u : uint32_t(wsc[set][u]);
+            const uint32_t sh = (sb << 7) | (sb << 23);
+            const __half2 s2 = __hmul2(*(const __half2 *) &sh, __float2half2_rn(0.5f));
             uint32_t v[8];
 #pragma unroll
             for (int w = 0; w < 2; ++w) {
@@ -121,15 +129,15 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
     };
     // column groups of 32 past the columns of the tile are neither loaded nor multiplied
     auto load_x = [&](const int buf, const int st) {
+        // a thread per 16-byte chunk: a warp reads 8 rows of 64 contiguous bytes
 #pragma unroll
-        for (int u = 0; u < 256/NT; ++u) {
-            const int idx = u*NT + tid, xt = idx / 2, xh = idx % 2;
+        for (int u = 0; u < 4*MG_BN/NT; ++u) {
+            const int idx = u*NT + tid, xt = idx / 4, ch = idx % 4;
             if ((xt & ~31) >= ncols) {
                 continue;
             }
-            const __half * src = (x_rows ? X + (size_t) x_rows[col_low + min(xt, ncols - 1)]*K : Xc + (size_t) xt*K) + st*MT_K + xh*16;
-            mg_cp16(&Bs[buf][xt][xh*16 + 0], src + 0);
-            mg_cp16(&Bs[buf][xt][xh*16 + 8], src + 8);
+            const __half * src = (x_rows ? X + (size_t) x_rows[col_low + min(xt, ncols - 1)]*K : Xc + (size_t) xt*K) + st*MT_K + ch*8;
+            mg_cp16(Bs0 + buf*MG_BN*MT_K + mg_bsw(xt, ch), src);
         }
     };
 
@@ -158,7 +166,8 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
         }
 #pragma unroll
         for (int nh = 0; nh < 2; ++nh) {
-            if (wn*64 + nh*32 >= ncols) {
+            // the column groups of 32 alternate between the two warps of a row block: both have work in partial tiles
+            if ((2*nh + wn)*32 >= ncols) {
                 continue;
             }
             uint32_t d[4][4][2] = {};
@@ -172,7 +181,7 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
 #pragma unroll
                 for (int nj = 0; nj < 2; ++nj) {
                     mg_ldsm_x4(bf[2*nj][0], bf[2*nj][1], bf[2*nj + 1][0], bf[2*nj + 1][1],
-                        &Bs[buf][wn*64 + nh*32 + nj*16 + (lane / 16)*8 + (lane % 8)][kk + ((lane / 8) % 2)*8]);
+                        Bs0 + buf*MG_BN*MT_K + mg_bsw((2*nh + wn)*32 + nj*16 + (lane / 16)*8 + (lane % 8), kk/8 + (lane / 8) % 2));
                 }
 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
@@ -211,7 +220,7 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
     for (int ni = 0; ni < 8; ++ni) {
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
-            const int t = wn*64 + ni*8 + 2*t4 + c;
+            const int t = (2*(ni/4) + wn)*32 + (ni%4)*8 + 2*t4 + c;
             if (t >= ncols) {
                 continue;
             }
@@ -440,7 +449,7 @@ void ggml_cuda_mul_mat_id_tiled(ggml_backend_cuda_context & ctx, const ggml_tens
     // 128 rows per block: two blocks per SM overlap their decode and MMA phases (256 rows: one block per SM, 17% slower;
     // 64 rows: twice the activation reads, 40% slower)
     constexpr int bm = 128;
-    const size_t smem = (2*bm*MG_SA + 2*MG_BN*MG_SA)*sizeof(__half);
+    const size_t smem = (2*bm*MG_SA + 2*MG_BN*MT_K)*sizeof(__half);
     const dim3 grid(N / bm, ntj);
 #define MG(B, G, SI) do { \
         static bool attr = false; \
@@ -510,7 +519,7 @@ void ggml_cuda_moe_tiled_block(ggml_backend_cuda_context & ctx,
     CUDA_CHECK(cudaMemsetAsync(H.get() + (size_t) n_pairs*n_ff, 0, (size_t) MG_BN*n_ff*sizeof(__half), stream));
 
     constexpr int bm = 128;
-    const size_t smem = (2*bm*MG_SA + 2*MG_BN*MG_SA)*sizeof(__half);
+    const size_t smem = (2*bm*MG_SA + 2*MG_BN*MT_K)*sizeof(__half);
     static bool attr = false;
     if (!attr) {
         CUDA_CHECK(cudaFuncSetAttribute(moe_tiled_gemm<bm, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
