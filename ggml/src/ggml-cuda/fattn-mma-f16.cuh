@@ -531,16 +531,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const int32_t * const __restrict__ indices, const fattn_bias bias) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     if constexpr (ncols1 >= 16) {
-        if (bias.seg && bias.q_contig && i_sup >= nbatch_fa) {
+        if (nbatch_fa == FATTN_BIAS_SEG_KEYS && bias.k0tab && bias.q_contig && i_sup >= nbatch_fa) {
             // contiguous keys: each row of the bias is a contiguous band of its table row, copied without a gather;
             // the softmax reads it backwards (the distance falls with the key). K0 goes behind the rows, INT32_MIN if not
             int * hdr = (int *) (tile_mask + ncols1*FATTN_BIAS_SEG_STRIDE);
-            const int K0 = bias.idx[k_VKQ_0];
-            bool ok = K0 != INT32_MAX;
-            for (int i = threadIdx.y*warp_size + threadIdx.x; i < nbatch_fa; i += nwarps*warp_size) {
-                ok = ok && bias.idx[k_VKQ_0 + i] == K0 + i;
-            }
-            if (__syncthreads_and(ok)) {
+            const int K0 = bias.k0tab[k_VKQ_0/FATTN_BIAS_SEG_KEYS];
+            if (K0 != INT32_MIN) {
                 if (threadIdx.x == 0 && threadIdx.y == 0) {
                     hdr[0] = K0;
                 }
@@ -920,7 +916,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     } else { // not Turing mma or T_B_KQ::I > 8
-        const int seg_K0 = bias.seg && bias.q_contig && k_VKQ_sup >= nbatch_fa ?
+        const int seg_K0 = nbatch_fa == FATTN_BIAS_SEG_KEYS && bias.k0tab && bias.q_contig && k_VKQ_sup >= nbatch_fa ?
             *(const int *) (tile_mask + ncols1*FATTN_BIAS_SEG_STRIDE) : INT32_MIN;
         if (seg_K0 != INT32_MIN) {
 #pragma unroll
@@ -2211,6 +2207,7 @@ static __global__ void flash_attn_ext_f16(
             bias.n_swa        = (bias_pos_mask & 3) ? bias.idx[bias_n_kv + ne01.z] : -1;
             bias.tmap         = (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
             bias.seg          = (bias_pos_mask & 4) != 0;
+            bias.k0tab        = bias.seg && (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03*(1 + ne11/FATTN_KQ_STRIDE) + int64_t(sequence)*(ne11/FATTN_BIAS_SEG_KEYS) : nullptr;
         }
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
@@ -2277,6 +2274,7 @@ static __global__ void flash_attn_ext_f16(
         bias.n_swa        = (bias_pos_mask & 3) ? bias.idx[bias_n_kv + ne01.z] : -1;
         bias.tmap         = (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
         bias.seg          = (bias_pos_mask & 4) != 0;
+        bias.k0tab        = bias.seg && (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03*(1 + ne11/FATTN_KQ_STRIDE) + int64_t(sequence)*(ne11/FATTN_BIAS_SEG_KEYS) : nullptr;
     }
 
     if (use_sparse) {

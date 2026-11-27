@@ -56,6 +56,7 @@ struct fattn_bias {
     int32_t         n_swa        = -1;      // >= 0: the mask from the positions (causal, empty, window of n_swa if > 0)
     const int     * tmap         = nullptr; // the FATTN_KQ_STRIDE blocks of K/V with a visible key, in order (pos mask)
     bool            seg          = false;   // the table rows are 16-byte aligned with >= FATTN_BIAS_SEG_LOAD bins
+    const int     * k0tab        = nullptr; // per FATTN_BIAS_SEG_KEYS keys: the first position if they are consecutive, else INT32_MIN
     // per query tile, set by the kernel: its positions are q0 + j
     int32_t         q0           = 0;
     bool            q_contig     = false;
@@ -63,6 +64,7 @@ struct fattn_bias {
 
 // keys at positions K0 + i and queries at q0 + j: row j of the bias needs the bins of one band, D - 63 .. D with
 // D = q0 + j - K0, read as FATTN_BIAS_SEG_LOAD bins from a multiple of 8 into rows of FATTN_BIAS_SEG_STRIDE halves
+#define FATTN_BIAS_SEG_KEYS   64
 #define FATTN_BIAS_SEG_LOAD   72
 #define FATTN_BIAS_SEG_STRIDE 80
 static __device__ __forceinline__ int fattn_bias_seg_base(const int D, const int nbatch_fa, const int n_bins) {
@@ -867,6 +869,22 @@ static __global__ void flash_attn_pos_to_tiles(const int32_t * __restrict__ pos,
             vis[b] = any;
         }
     }
+    // the first block of each sequence: per FATTN_BIAS_SEG_KEYS keys, the position of the first if they are consecutive
+    if (jt == 0) {
+        int * k0tab = KV_max + gridDim.x*gridDim.y*(1 + n_blk) + int64_t(sequence)*(n_kv/FATTN_BIAS_SEG_KEYS);
+        for (int b = warp; b < n_kv/FATTN_BIAS_SEG_KEYS; b += n_warps) {
+            const int k0 = pos[b*FATTN_BIAS_SEG_KEYS];
+            bool ok = k0 != INT32_MAX;
+#pragma unroll
+            for (int k = lane; k < FATTN_BIAS_SEG_KEYS; k += WARP_SIZE) {
+                ok = ok && pos[b*FATTN_BIAS_SEG_KEYS + k] == k0 + k;
+            }
+            ok = __all_sync(0xffffffff, ok);
+            if (lane == 0) {
+                k0tab[b] = ok ? k0 : INT32_MIN;
+            }
+        }
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         const int t = sequence*gridDim.x + jt;
@@ -1297,7 +1315,7 @@ void launch_fattn(
     if (pos_tiles) {
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const int  n_blk = n_kv_cols / FATTN_KQ_STRIDE;
-        KV_max.alloc(size_t(blocks_num_KV_max.x*blocks_num_KV_max.y)*(1 + n_blk));
+        KV_max.alloc(size_t(blocks_num_KV_max.x*blocks_num_KV_max.y)*(1 + n_blk) + size_t(Q->ne[3])*(n_kv_cols/FATTN_BIAS_SEG_KEYS));
         flash_attn_pos_to_tiles<ncols1><<<blocks_num_KV_max, 256, n_blk*sizeof(int), main_stream>>>(
             (const int32_t *) KQV->src[7]->data, KQV->src[7]->nb[1], int(mask->ne[0]), int(Q->ne[1]), KV_max.ptr, n_blk);
         CUDA_CHECK(cudaGetLastError());
