@@ -2579,23 +2579,42 @@ static __global__ void __launch_bounds__(256) mul_mat_f32_skinny(
     const int k_end = min(K, k_beg + k_split);
     y = (float *) ((char *) y + int64_t(blockIdx.y)*N*y_nb1);
 
-    for (int k0 = k_beg; k0 < k_end; k0 += KC) {
-        // W chunk: RT rows x 32 k, transposed so that a thread reads its rows together
-        for (int e = tid; e < RT*KC; e += 256) {
-            const int r = e / KC, k = e % KC;
-            ws[k][r] = r < M ? ggml_cuda_cast<float>(*(const w_t *) ((const char *) w + r*w_nb1 + (k0 + k)*sizeof(w_t))) : 0.0f;
+    // the next chunk is read into registers while this one is multiplied: W chunk RT rows x 32 k (transposed into shared
+    // memory so that a thread reads its rows together), v chunk 64 columns x 32 k as float4 along k
+    constexpr int NWL = RT*KC/256, NXL = NC*KC/4/256;
+    static_assert(RT*KC % 256 == 0 && NC*KC/4 % 256 == 0, "bad chunk");
+    float wl[NWL]; float4 xl[NXL];
+    auto load = [&](const int k0) {
+#pragma unroll
+        for (int u = 0; u < NWL; ++u) {
+            const int e = u*256 + tid, r = e / KC, k = e % KC;
+            wl[u] = r < M ? ggml_cuda_cast<float>(*(const w_t *) ((const char *) w + r*w_nb1 + (k0 + k)*sizeof(w_t))) : 0.0f;
         }
-        // v chunk: 64 columns x 32 k, as float4 along k
-        for (int e = tid; e < NC*KC/4; e += 256) {
-            const int     c = e / (KC/4), k = (e % (KC/4))*4;
+#pragma unroll
+        for (int u = 0; u < NXL; ++u) {
+            const int     e = u*256 + tid, c = e / (KC/4), k = (e % (KC/4))*4;
             const int64_t n = n0 + c;
-            float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (n < N) {
-                x = *(const float4 *) ((const char *) v + n*v_nb1 + (k0 + k)*sizeof(float));
-            }
-            vs[k + 0][c] = x.x; vs[k + 1][c] = x.y; vs[k + 2][c] = x.z; vs[k + 3][c] = x.w;
+            xl[u] = n < N ? *(const float4 *) ((const char *) v + n*v_nb1 + (k0 + k)*sizeof(float)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    if (k_beg < k_end) {
+        load(k_beg);
+    }
+    for (int k0 = k_beg; k0 < k_end; k0 += KC) {
+#pragma unroll
+        for (int u = 0; u < NWL; ++u) {
+            const int e = u*256 + tid;
+            ws[e % KC][e / KC] = wl[u];
+        }
+#pragma unroll
+        for (int u = 0; u < NXL; ++u) {
+            const int e = u*256 + tid, c = e / (KC/4), k = (e % (KC/4))*4;
+            vs[k + 0][c] = xl[u].x; vs[k + 1][c] = xl[u].y; vs[k + 2][c] = xl[u].z; vs[k + 3][c] = xl[u].w;
         }
         __syncthreads();
+        if (k0 + KC < k_end) {
+            load(k0 + KC);
+        }
 #pragma unroll
         for (int k = 0; k < KC; ++k) {
             const float4 x = *(const float4 *) &vs[k][c0];
