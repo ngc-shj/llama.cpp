@@ -115,25 +115,45 @@ static __global__ void __launch_bounds__(256) gated_control_down_tok_f32(
     float acc[RPT][4] = {};
     float sqt = 0.0f; // the sum of squares of token t0 + tid over the slice (tid < NC)
 
-    for (int k0 = k_beg; k0 < k_end; k0 += KC) {
-        for (int e = tid; e < RT*KC; e += 256) {
-            const int r = e / KC, k = e % KC;
-            ws[k][r] = r < rank ? ((const float *) (down + r*down_nb1))[k0 + k] : 0.0f;
+    // the next chunk is read into registers while this one is multiplied
+    constexpr int NWL = RT*KC/256, NXL = NC*KC/4/256;
+    static_assert(RT*KC % 256 == 0 && NC*KC/4 % 256 == 0, "bad chunk");
+    float wl[NWL]; float4 xl[NXL];
+    auto load = [&](const int k0) {
+#pragma unroll
+        for (int u = 0; u < NWL; ++u) {
+            const int e = u*256 + tid, r = e / KC, k = e % KC;
+            wl[u] = r < rank ? ((const float *) (down + r*down_nb1))[k0 + k] : 0.0f;
         }
         // a chunk lies in one half: n is a multiple of KC
         const bool    is_msg = k0 >= n;
         const float * src    = is_msg ? msg : cur;
         const int     kk     = is_msg ? k0 - n : k0;
-        for (int e = tid; e < NC*KC/4; e += 256) {
-            const int     c = e / (KC/4), k = (e % (KC/4))*4;
+#pragma unroll
+        for (int u = 0; u < NXL; ++u) {
+            const int     e = u*256 + tid, c = e / (KC/4), k = (e % (KC/4))*4;
             const int64_t t = t0 + c;
-            float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (t < n_t) {
-                x = *(const float4 *) (src + t*n + kk + k);
-            }
-            vs[k + 0][c] = x.x; vs[k + 1][c] = x.y; vs[k + 2][c] = x.z; vs[k + 3][c] = x.w;
+            xl[u] = t < n_t ? *(const float4 *) (src + t*n + kk + k) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    if (k_beg < k_end) {
+        load(k_beg);
+    }
+    for (int k0 = k_beg; k0 < k_end; k0 += KC) {
+#pragma unroll
+        for (int u = 0; u < NWL; ++u) {
+            const int e = u*256 + tid;
+            ws[e % KC][e / KC] = wl[u];
+        }
+#pragma unroll
+        for (int u = 0; u < NXL; ++u) {
+            const int e = u*256 + tid, c = e / (KC/4), k = (e % (KC/4))*4;
+            vs[k + 0][c] = xl[u].x; vs[k + 1][c] = xl[u].y; vs[k + 2][c] = xl[u].z; vs[k + 3][c] = xl[u].w;
         }
         __syncthreads();
+        if (k0 + KC < k_end) {
+            load(k0 + KC);
+        }
         if (tid < NC) {
 #pragma unroll
             for (int k = 0; k < KC; ++k) {
