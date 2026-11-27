@@ -69,9 +69,12 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
         const uint8_t * __restrict__ W, const int64_t w_nb2, const int K,
         const __half * __restrict__ X, const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, const int32_t * __restrict__ ids_dst,
         const float * __restrict__ escale, float * __restrict__ dst, const int64_t dst_nb1, const int n_ff,
-        const float b, const float lb, const int32_t * __restrict__ x_rows, __half * __restrict__ out16) {
+        const float b, const float lb, const int32_t * __restrict__ x_rows, __half * __restrict__ out16,
+        const float * __restrict__ red_w, const float * __restrict__ red_s, const int red_n) {
     // x_rows: the X row of each sorted column (X then holds each token once), else X has a row per sorted column;
-    // out16: the situ output in F16, a row of n_ff per sorted column (the input of a down projection on the same tiles)
+    // out16: the situ output in F16, a row of n_ff per sorted column (the input of a down projection on the same tiles);
+    // red_w: the weighted sum over the red_n slots of each token instead of a row per slot: the output row r of a column
+    // is added, times red_w[r] (and red_s[r]), into row r / red_n of dst, zeroed before (it stays in L2)
     extern __shared__ __align__(16) __half mg_smem[];
     constexpr int NT = mg_nt<BM>();
     __half (*As)[BM][MG_SA]    = (__half (*)[BM][MG_SA]) mg_smem;
@@ -224,7 +227,9 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
             if (t >= ncols) {
                 continue;
             }
-            float  * o   = out16 ? nullptr : (float *) ((char *) dst + (int64_t) ids_dst[col_low + t]*dst_nb1);
+            const int r  = ids_dst[col_low + t];
+            const float rm = red_w ? red_w[r]*(red_s ? red_s[r] : 1.0f) : 1.0f;
+            float  * o   = out16 ? nullptr : (float *) ((char *) dst + (int64_t) (red_w ? r / red_n : r)*dst_nb1);
             __half * o16 = out16 ? out16 + (int64_t) (col_low + t)*n_ff : nullptr;
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
@@ -239,6 +244,9 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
                     } else {
                         o[q] = y;
                     }
+                } else if (red_w) {
+                    atomicAdd(&o[mt_logical_row(p,     glu, n_ff)], v0*rm);
+                    atomicAdd(&o[mt_logical_row(p + 8, glu, n_ff)], v1*rm);
                 } else {
                     o[mt_logical_row(p,     glu, n_ff)] = v0;
                     o[mt_logical_row(p + 8, glu, n_ff)] = v1;
@@ -455,7 +463,7 @@ void ggml_cuda_mul_mat_id_tiled(ggml_backend_cuda_context & ctx, const ggml_tens
         static bool attr = false; \
         if (!attr) { CUDA_CHECK(cudaFuncSetAttribute(moe_tiled_gemm<B, G, SI>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)); attr = true; } \
         moe_tiled_gemm<B, G, SI><<<grid, mg_nt<B>(), smem, stream>>>((const uint8_t *) src0->data, src0->nb[2], K, X.get(), tiles.get(), \
-            ids_dst.get(), es, (float *) dst->data, dst->nb[1], n_ff, b, lb, nullptr, nullptr); \
+            ids_dst.get(), es, (float *) dst->data, dst->nb[1], n_ff, b, lb, nullptr, nullptr, nullptr, nullptr, 0); \
     } while (0)
     if (situ)     { MG(bm, true, true); }
     else if (glu) { MG(bm, true, false); }
@@ -475,7 +483,8 @@ static __global__ void moe_tiled_rows_f16(const char * __restrict__ src1, const 
 
 void ggml_cuda_moe_tiled_block(ggml_backend_cuda_context & ctx,
         const ggml_tensor * gu, const ggml_tensor * y, const ggml_tensor * ids, const ggml_tensor * gu_scale, float b, float lb,
-        const ggml_tensor * dn, const ggml_tensor * dn_scale, ggml_tensor * dst) {
+        const ggml_tensor * dn, const ggml_tensor * dn_scale, ggml_tensor * dst,
+        const ggml_tensor * red_s, const ggml_tensor * red_w, ggml_tensor * red_dst) {
     GGML_ASSERT(ggml_cuda_mmid_tiled(gu) && (gu->flags & GGML_TENSOR_FLAG_NVFP4_TILED_GLU) && ggml_cuda_mmid_tiled(dn) &&
                 !(dn->flags & GGML_TENSOR_FLAG_NVFP4_TILED_GLU));
     GGML_ASSERT(y->type == GGML_TYPE_F32 && y->nb[0] == sizeof(float) && dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
@@ -528,8 +537,16 @@ void ggml_cuda_moe_tiled_block(ggml_backend_cuda_context & ctx,
     }
     moe_tiled_gemm<bm, true, true><<<dim3(N1 / bm, ntj), mg_nt<bm>(), smem, stream>>>((const uint8_t *) gu->data, gu->nb[2], K1,
         Y.get(), tiles.get(), ids_dst.get(), gu_scale ? (const float *) gu_scale->data : nullptr, nullptr, 0, n_ff, b, lb,
-        ids_src1.get(), H.get());
+        ids_src1.get(), H.get(), nullptr, nullptr, 0);
+    if (red_dst) {
+        // the weighted sum of the slots: the down tiles add into the rows of the tokens. Zeroed only now: the output may
+        // lie over the inputs of the block (dead after it in the graph), which the first projection has read by then
+        GGML_ASSERT(red_dst->type == GGML_TYPE_F32 && ggml_is_contiguous(red_dst) && red_dst->ne[0] == N2 && ggml_nrows(red_dst) == n_tok);
+        GGML_ASSERT(red_w && ggml_is_contiguous(red_w) && ggml_nelements(red_w) == n_pairs && (!red_s || ggml_nelements(red_s) == n_pairs));
+        CUDA_CHECK(cudaMemsetAsync(red_dst->data, 0, ggml_nbytes(red_dst), stream));
+    }
     moe_tiled_gemm<bm, false, false><<<dim3(N2 / bm, ntj), mg_nt<bm>(), smem, stream>>>((const uint8_t *) dn->data, dn->nb[2], K2,
-        H.get(), tiles.get(), ids_dst.get(), dn_scale ? (const float *) dn_scale->data : nullptr, (float *) dst->data, dst->nb[1], N2 / 2, 0.0f, 0.0f,
-        nullptr, nullptr);
+        H.get(), tiles.get(), ids_dst.get(), dn_scale ? (const float *) dn_scale->data : nullptr,
+        (float *) (red_dst ? red_dst->data : dst->data), red_dst ? red_dst->nb[1] : dst->nb[1], N2 / 2, 0.0f, 0.0f,
+        nullptr, nullptr, red_dst ? (const float *) red_w->data : nullptr, red_dst && red_s ? (const float *) red_s->data : nullptr, n_used);
 }

@@ -5379,6 +5379,22 @@ static bool ggml_cuda_try_mmid_situ(ggml_backend_cuda_context * cuda_ctx, const 
                     ggml_node_has_n_uses(cgraph, sm.last, 1) && ggml_node_has_n_uses(cgraph, k, 1)) {
                 const int k_mul = ggml_cuda_mmid_scale_mul(cgraph, k, dscale);
                 if (k_mul >= 0 && !(cgraph->nodes[k_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    // the weighted sum over the slots right after: the down tiles add into the token rows (no slot rows)
+                    int j2 = k_mul + 1;
+                    while (j2 < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j2])) {
+                        ++j2;
+                    }
+                    ggml_cuda_moe_weighted_reduction_match rm;
+                    if (j2 < cgraph->n_nodes && ggml_node_has_n_uses(cgraph, k_mul, 1) &&
+                            ggml_cuda_match_moe_weighted_reduction(cgraph, j2, rm) && rm.experts == cgraph->nodes[k_mul]) {
+                        const int out_idx = j2 + rm.node_count - 1;
+                        if (ggml_cuda_check_fusion_memory_ranges(cgraph, j2, rm.node_count, &out_idx, 1)) {
+                            ggml_cuda_moe_tiled_block(*cuda_ctx, x, y, ids, scale, sm.b, sm.lb, dm->src[0], dscale, cgraph->nodes[k_mul],
+                                rm.expert_scale, rm.weights, rm.dst);
+                            last = out_idx;
+                            return true;
+                        }
+                    }
                     ggml_cuda_moe_tiled_block(*cuda_ctx, x, y, ids, scale, sm.b, sm.lb, dm->src[0], dscale, cgraph->nodes[k_mul]);
                     last = k_mul;
                     return true;
