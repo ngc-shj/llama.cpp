@@ -1487,6 +1487,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // With multi-stage loading the K/V block order is rotated, see flash_attn_ext_f16.
     // Then K/V blocks >= iter_k wrap around to 0 and the fully masked K/V blocks >= kb0_max are skipped.
     const int iter_k   = (ne11 + nbatch_fa - 1) / nbatch_fa;
+    // with a tile list the K/V blocks are logical: block kb is block R*tmap[kb/R] + kb%R of K/V
+    static_assert(FATTN_KQ_STRIDE % nbatch_fa == 0, "bad nbatch_fa");
+    const auto kbp = [&](const int kb) {
+        constexpr int R = FATTN_KQ_STRIDE/nbatch_fa;
+        return bias.tmap ? R*bias.tmap[kb/R] + kb%R : kb;
+    };
     const int nkb_pre  = max(0, min(kb0_stop, kb0_max) - kb0_start);
     const int nkb_post = max(0, min(kb0_stop - iter_k, kb0_max));
     const int nkb      = max(1, nkb_pre + nkb_post);
@@ -1501,10 +1507,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr int  k_VKQ_sup    = nbatch_fa;
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, bias);
+                (mask_h, tile_mask, stride_mask, kbp(kb0)*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, bias);
         }
         flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-            (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
+            (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kbp(kb0)*nbatch_fa, k_VKQ_sup, indices);
     }
 
     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
@@ -1519,7 +1525,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0_next, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0_next), k_VKQ_sup);
             kb0 = kb0_next;
         }
         constexpr bool last_iter = true;
@@ -1529,7 +1535,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
             (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0), k_VKQ_sup);
     } else if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
         for (; kb0 < kb0_stop-1; ++kb0) {
@@ -1540,16 +1546,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0 + 1), k_VKQ_sup);
         }
         constexpr bool last_iter = true;
-        const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+        const     int  k_VKQ_sup = ne11 - kbp(kb0)*nbatch_fa;
         flash_attn_ext_f16_iter
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
             (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0), k_VKQ_sup);
     } else {
         constexpr bool oob_check = false;
         for (; kb0 < kb0_stop-1; ++kb0) {
@@ -1560,7 +1566,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0 + 1), k_VKQ_sup);
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1569,7 +1575,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
             (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0), k_VKQ_sup);
     }
 
     // With multi-stage loading there is no __syncthreads at the end of the iter,
@@ -2139,6 +2145,7 @@ static __global__ void flash_attn_ext_f16(
             bias.n_kv         = bias_n_kv;
             bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
             bias.n_swa        = bias_pos_mask ? bias.idx[bias_n_kv + ne01.z] : -1;
+            bias.tmap         = bias_pos_mask == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
         }
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
@@ -2203,6 +2210,7 @@ static __global__ void flash_attn_ext_f16(
         bias.n_kv         = bias_n_kv;
         bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
         bias.n_swa        = bias_pos_mask ? bias.idx[bias_n_kv + ne01.z] : -1;
+        bias.tmap         = bias_pos_mask == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
     }
 
     if (use_sparse) {

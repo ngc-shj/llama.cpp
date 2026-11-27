@@ -54,6 +54,7 @@ struct fattn_bias {
     int32_t         n_kv         = 0;       // > 0: idx holds the key then the query positions of the sequence
     int32_t         n_bins       = 0;
     int32_t         n_swa        = -1;      // >= 0: the mask from the positions (causal, empty, window of n_swa if > 0)
+    const int     * tmap         = nullptr; // the FATTN_KQ_STRIDE blocks of K/V with a visible key, in order (pos mask)
 };
 
 typedef float (*vec_dot_KQ_t)(
@@ -823,6 +824,59 @@ static __global__ void flash_attn_pos_to_KV_max(const int32_t * __restrict__ pos
     }
 }
 
+// the list of flash_attn_pos_to_KV_max: for query tile jt the FATTN_KQ_STRIDE blocks of keys visible to one of its queries
+// at least (at or before the last query, and in the window of the first one when it is > 0; empty keys hold INT32_MAX),
+// then the others; KV_max[t] the number of visible ones times FATTN_KQ_STRIDE, the lists of n_blk entries after the
+// gridDim.x*gridDim.y lengths
+template <int ncols1>
+static __global__ void flash_attn_pos_to_tiles(const int32_t * __restrict__ pos, const int64_t pos_nb1, const int n_kv, const int n_q,
+        int * __restrict__ KV_max, const int n_blk) {
+    extern __shared__ int vis[];
+    const int jt = blockIdx.x, sequence = blockIdx.y;
+    pos = (const int32_t *) ((const char *) pos + sequence*pos_nb1);
+    const int n_swa = pos[n_kv + n_q];
+    int qmin = INT_MAX, qmax = INT_MIN;
+    for (int j = jt*ncols1; j < min(n_q, (jt + 1)*ncols1); ++j) {
+        qmin = min(qmin, pos[n_kv + j]);
+        qmax = max(qmax, pos[n_kv + j]);
+    }
+    // keys after qmin - n_swa, without overflow
+    const int64_t klo = n_swa > 0 ? int64_t(qmin) - n_swa + 1 : INT64_MIN;
+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE, n_warps = blockDim.x / WARP_SIZE;
+    for (int b = warp; b < n_blk; b += n_warps) {
+        bool any = false;
+#pragma unroll
+        for (int k = lane; k < FATTN_KQ_STRIDE; k += WARP_SIZE) {
+            const int kp = pos[b*FATTN_KQ_STRIDE + k];
+            any |= kp <= qmax && kp >= klo;
+        }
+        any = __any_sync(0xffffffff, any);
+        if (lane == 0) {
+            vis[b] = any;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int t = sequence*gridDim.x + jt;
+        int * list = KV_max + gridDim.x*gridDim.y + int64_t(t)*n_blk;
+        // the masked blocks after the visible ones: a block past the length (a fully masked one the kernel runs anyway)
+        // maps to a real block
+        int n = 0;
+        for (int b = 0; b < n_blk; ++b) {
+            if (vis[b]) {
+                list[n++] = b;
+            }
+        }
+        int m = n;
+        for (int b = 0; b < n_blk; ++b) {
+            if (!vis[b]) {
+                list[m++] = b;
+            }
+        }
+        KV_max[t] = n*FATTN_KQ_STRIDE;
+    }
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
@@ -1222,11 +1276,15 @@ void launch_fattn(
     // the positional bias may take its mask from the positions: the mask tensor holds nothing then
     const bool pos_mask = KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 && ggml_get_op_params_i32(KQV, 6) != 0;
     const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
-    if (scan_mask && pos_mask) {
+    // with the mask from the positions each query tile gets the list of the K/V blocks it sees (the window of a SWA layer
+    // is a fraction of its cache, and the cells of a ring are not in position order): KV_max holds the length of the list
+    const bool pos_tiles = pos_mask && !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0;
+    if (pos_tiles) {
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
-        KV_max.alloc(blocks_num_KV_max.x*blocks_num_KV_max.y);
-        flash_attn_pos_to_KV_max<ncols1><<<blocks_num_KV_max, 128, 0, main_stream>>>(
-            (const int32_t *) KQV->src[7]->data, KQV->src[7]->nb[1], int(mask->ne[0]), int(Q->ne[1]), KV_max.ptr);
+        const int  n_blk = n_kv_cols / FATTN_KQ_STRIDE;
+        KV_max.alloc(size_t(blocks_num_KV_max.x*blocks_num_KV_max.y)*(1 + n_blk));
+        flash_attn_pos_to_tiles<ncols1><<<blocks_num_KV_max, 256, n_blk*sizeof(int), main_stream>>>(
+            (const int32_t *) KQV->src[7]->data, KQV->src[7]->nb[1], int(mask->ne[0]), int(Q->ne[1]), KV_max.ptr, n_blk);
         CUDA_CHECK(cudaGetLastError());
     } else if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1385,7 +1443,7 @@ void launch_fattn(
         KQV->src[6] ? (const char *) KQV->src[6]->data : nullptr, KQV->src[7] ? (const char *) KQV->src[7]->data : nullptr,
         KQV->src[6] ? KQV->src[6]->nb[1] : 0, KQV->src[6] ? KQV->src[6]->nb[2] : 0, KQV->src[7] ? KQV->src[7]->nb[1] : 0,
         KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 ? int32_t(KQV->src[3]->ne[0]) : 0,
-        pos_mask ? 1 : 0
+        pos_mask ? (pos_tiles ? 2 : 1) : 0
     );
     CUDA_CHECK(cudaGetLastError());
 
