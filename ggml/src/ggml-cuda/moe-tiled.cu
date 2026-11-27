@@ -130,17 +130,24 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
             d[1] = make_uint4(v[4], v[5], v[6], v[7]);
         }
     };
-    // column groups of 32 past the columns of the tile are neither loaded nor multiplied
-    auto load_x = [&](const int buf, const int st) {
-        // a thread per 16-byte chunk: a warp reads 8 rows of 64 contiguous bytes
+    // column groups of 32 past the columns of the tile are neither loaded nor multiplied; a thread per 16-byte chunk (a
+    // warp reads 8 rows of 64 contiguous bytes), its source rows looked up once (the stages only add st*MT_K)
+    constexpr int NXU = 4*MG_BN/NT;
+    const __half * Xb = x_rows ? X : Xc;
+    int xoff[NXU]; // element offset of the chunk in Xb, -1: past the columns
 #pragma unroll
-        for (int u = 0; u < 4*MG_BN/NT; ++u) {
-            const int idx = u*NT + tid, xt = idx / 4, ch = idx % 4;
-            if ((xt & ~31) >= ncols) {
+    for (int u = 0; u < NXU; ++u) {
+        const int idx = u*NT + tid, xt = idx / 4, ch = idx % 4;
+        xoff[u] = (xt & ~31) >= ncols ? -1 : (x_rows ? x_rows[col_low + min(xt, ncols - 1)] : xt)*K + ch*8;
+    }
+    auto load_x = [&](const int buf, const int st) {
+#pragma unroll
+        for (int u = 0; u < NXU; ++u) {
+            if (xoff[u] < 0) {
                 continue;
             }
-            const __half * src = (x_rows ? X + (size_t) x_rows[col_low + min(xt, ncols - 1)]*K : Xc + (size_t) xt*K) + st*MT_K + ch*8;
-            mg_cp16(Bs0 + buf*MG_BN*MT_K + mg_bsw(xt, ch), src);
+            const int idx = u*NT + tid;
+            mg_cp16(Bs0 + buf*MG_BN*MT_K + mg_bsw(idx / 4, idx % 4), Xb + xoff[u] + st*MT_K);
         }
     };
 
