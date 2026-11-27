@@ -5366,6 +5366,25 @@ static bool ggml_cuda_try_mmid_situ(ggml_backend_cuda_context * cuda_ctx, const 
         if (!(x->flags & GGML_TENSOR_FLAG_NVFP4_TILED_GLU)) {
             return false;
         }
+        // the down projection right after, reading only the situ output: the whole block at once
+        int k = sm.last + 1;
+        while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+            ++k;
+        }
+        if (k < cgraph->n_nodes && ids->ne[1] > 16) {
+            const ggml_tensor * dm = cgraph->nodes[k];
+            const ggml_tensor * dscale = nullptr;
+            if (dm->op == GGML_OP_MUL_MAT_ID && ggml_cuda_mmid_tiled(dm->src[0]) && !(dm->src[0]->flags & GGML_TENSOR_FLAG_NVFP4_TILED_GLU) &&
+                    dm->src[1] == sm.out && dm->src[2] == ids && dm->src[0]->ne[0] == x->ne[1]/2 && dm->type == GGML_TYPE_F32 &&
+                    ggml_node_has_n_uses(cgraph, sm.last, 1) && ggml_node_has_n_uses(cgraph, k, 1)) {
+                const int k_mul = ggml_cuda_mmid_scale_mul(cgraph, k, dscale);
+                if (k_mul >= 0 && !(cgraph->nodes[k_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    ggml_cuda_moe_tiled_block(*cuda_ctx, x, y, ids, scale, sm.b, sm.lb, dm->src[0], dscale, cgraph->nodes[k_mul]);
+                    last = k_mul;
+                    return true;
+                }
+            }
+        }
         // the inputs are gathered and the ids sorted before the tiles run, so the output may lie over them
         ggml_cuda_mul_mat_id_tiled(*cuda_ctx, x, y, ids, sm.out, scale, true, sm.b, sm.lb);
         last = sm.last;

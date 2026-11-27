@@ -440,11 +440,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     {
         const auto & m = static_cast<const llama_model_inkling2 &>(model);
 
-        // rows [offs, offs + n) of a stacked product, [n, n_tokens]; one token is a contiguous view, a few tokens
-        // stay a strided view where the consumers take one (q, r, k, v), the gate and a prefill batch get a copy
+        // rows [offs, offs + n) of a stacked product, [n, n_tokens]; one token is a contiguous view, otherwise the rows
+        // stay a strided view where the consumers take one (q, r, k, v), the gate gets a copy
         auto rows = [&](ggml_tensor * prod, int64_t offs, int64_t n, bool keep_view = true) {
             ggml_tensor * v = ggml_view_2d(ctx0, prod, n, n_tokens, prod->nb[1], offs*ggml_element_size(prod));
-            return (keep_view && n_tokens <= 16) || ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
+            return keep_view || ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
         };
         // [a, b, n_tokens] of a [a*b, n_tokens] view, without a copy
         auto heads = [&](ggml_tensor * t, int64_t a, int64_t b) {

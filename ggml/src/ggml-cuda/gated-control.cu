@@ -87,34 +87,19 @@ static __global__ void gated_control_mix_f32(
 
 // many tokens (a prefill batch): the per-token kernels above would normalize both inputs once per output of the down
 // projection, and give the mix one warp per output; instead
-//   the norms once per token,
-//   the down projection as a matmul over blocks of tokens with the inputs normalized on load, K split for enough blocks,
+//   the down projection as a matmul over blocks of tokens on the raw inputs, K split within each half, with the sums of
+//   squares of the halves gathered on the way so the reduction applies the two norms,
 //   the mix over tiles of channels x tokens, the forget and gain rows staged through shared memory
 
-static __global__ void gated_control_rms_f32(const float * __restrict__ cur, const float * __restrict__ msg, const float eps,
-        float * __restrict__ rs, const int n) {
-    __shared__ float red[32];
-    cur += (int64_t) blockIdx.x*n;
-    msg += (int64_t) blockIdx.x*n;
-    float sc = 0.0f, sm = 0.0f;
-    for (int i = threadIdx.x; i < n; i += GATED_CONTROL_THREADS) {
-        sc += cur[i]*cur[i];
-        sm += msg[i]*msg[i];
-    }
-    sc = block_reduce_sum<GATED_CONTROL_THREADS>(sc, red);
-    sm = block_reduce_sum<GATED_CONTROL_THREADS>(sm, red);
-    if (threadIdx.x == 0) {
-        rs[2*blockIdx.x + 0] = rsqrtf(sc/n + eps);
-        rs[2*blockIdx.x + 1] = rsqrtf(sm/n + eps);
-    }
-}
-
-// part[s][t][r] = sum over the K slice s of down[r, k]*x[k, t], x = [cur*rs_cur; msg*rs_msg]; RT >= rank rows
+// part[s][t][r] = sum over the K slice s of down[r, k]*x[k, t], x = [cur; msg] unnormalized, and sq[s][t] the sum of the
+// squares of the slice: the norms of the two halves are applied by the reduction (the rms pass over the inputs is gone).
+// Slices 0 .. n_half - 1 cover cur, the rest msg, k_split each; RT >= rank rows
 template <int RT>
 static __global__ void __launch_bounds__(256) gated_control_down_tok_f32(
         const char * __restrict__ down, const int64_t down_nb1,
-        const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ rs,
-        float * __restrict__ part, const int n, const int rank, const int64_t n_t, const int k_split) {
+        const float * __restrict__ cur, const float * __restrict__ msg,
+        float * __restrict__ part, float * __restrict__ sq, const int n, const int rank, const int64_t n_t, const int k_split,
+        const int n_half) {
     constexpr int KC = 32, NC = 64, RPT = RT/16;
     __shared__ float ws[KC][RT + 4];
     __shared__ float vs[KC][NC + 4];
@@ -123,11 +108,12 @@ static __global__ void __launch_bounds__(256) gated_control_down_tok_f32(
     const int     r0  = (tid / 16)*RPT;
     const int     c0  = (tid % 16)*4;
     const int64_t t0  = int64_t(blockIdx.x)*NC;
-    const int     K   = 2*n;
-    const int k_beg = blockIdx.y*k_split;
-    const int k_end = min(K, k_beg + k_split);
+    const int s_idx = blockIdx.y;
+    const int k_beg = s_idx < n_half ? s_idx*k_split : n + (s_idx - n_half)*k_split;
+    const int k_end = min(s_idx < n_half ? n : 2*n, k_beg + k_split);
 
     float acc[RPT][4] = {};
+    float sqt = 0.0f; // the sum of squares of token t0 + tid over the slice (tid < NC)
 
     for (int k0 = k_beg; k0 < k_end; k0 += KC) {
         for (int e = tid; e < RT*KC; e += 256) {
@@ -143,13 +129,17 @@ static __global__ void __launch_bounds__(256) gated_control_down_tok_f32(
             const int64_t t = t0 + c;
             float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (t < n_t) {
-                const float s = rs[2*t + is_msg];
                 x = *(const float4 *) (src + t*n + kk + k);
-                x.x *= s; x.y *= s; x.z *= s; x.w *= s;
             }
             vs[k + 0][c] = x.x; vs[k + 1][c] = x.y; vs[k + 2][c] = x.z; vs[k + 3][c] = x.w;
         }
         __syncthreads();
+        if (tid < NC) {
+#pragma unroll
+            for (int k = 0; k < KC; ++k) {
+                sqt += vs[k][tid]*vs[k][tid];
+            }
+        }
 #pragma unroll
         for (int k = 0; k < KC; ++k) {
             const float4 x = *(const float4 *) &vs[k][c0];
@@ -162,6 +152,9 @@ static __global__ void __launch_bounds__(256) gated_control_down_tok_f32(
         __syncthreads();
     }
 
+    if (tid < NC && t0 + tid < n_t) {
+        sq[int64_t(s_idx)*n_t + t0 + tid] = sqt;
+    }
     part += int64_t(blockIdx.y)*n_t*rank;
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -178,17 +171,25 @@ static __global__ void __launch_bounds__(256) gated_control_down_tok_f32(
     }
 }
 
-static __global__ void gated_control_down_reduce_f32(const float * __restrict__ part, float * __restrict__ h,
-        const int64_t ne, const int n_split) {
+// h[t][r] = rs_cur(t)*(sum over the cur slices) + rs_msg(t)*(sum over the msg slices), rs = rsqrt(mean square + eps)
+static __global__ void gated_control_down_reduce_f32(const float * __restrict__ part, const float * __restrict__ sq,
+        float * __restrict__ h, const int64_t n_t, const int rank, const int n_half, const int n, const float eps) {
     const int64_t e = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
-    if (e >= ne) {
+    if (e >= n_t*rank) {
         return;
     }
-    float sum = 0.0f;
-    for (int s = 0; s < n_split; ++s) {
-        sum += part[s*ne + e];
+    const int64_t t  = e / rank;
+    const int64_t ne = n_t*rank;
+    float pc = 0.0f, pm = 0.0f, sc = 0.0f, sm = 0.0f;
+    for (int s = 0; s < n_half; ++s) {
+        pc += part[s*ne + e];
+        sc += sq[s*n_t + t];
     }
-    h[e] = sum;
+    for (int s = n_half; s < 2*n_half; ++s) {
+        pm += part[s*ne + e];
+        sm += sq[s*n_t + t];
+    }
+    h[e] = rsqrtf(sc/n + eps)*pc + rsqrtf(sm/n + eps)*pm;
 }
 
 // a block is 256 channels x 32 tokens, one channel per thread: per rank step a thread reads its forget and gain weights
@@ -262,20 +263,18 @@ static void ggml_cuda_op_gated_control_tok(ggml_backend_cuda_context & ctx,
         const ggml_tensor * forget, const ggml_tensor * gain, float * out, const int n, const int rank, const int64_t n_t) {
     cudaStream_t stream = ctx.stream();
 
-    ggml_cuda_pool_alloc<float> rs(ctx.pool(), 2*n_t);
-    gated_control_rms_f32<<<n_t, GATED_CONTROL_THREADS, 0, stream>>>(cur, msg, eps, rs.get(), n);
-
+    // K split into slices of whole chunks within each half, enough blocks for the SMs
     const int64_t n_col_blocks = (n_t + 63)/64;
     const int     n_sm         = ggml_cuda_info().devices[ctx.device].nsm;
-    const int     K            = 2*n;
-    int n_split = (int) std::min<int64_t>(K/32, std::max<int64_t>(1, (2*n_sm + n_col_blocks - 1)/n_col_blocks));
-    const int k_split = ((K/32 + n_split - 1)/n_split)*32;
-    n_split = (K + k_split - 1)/k_split;
-    ggml_cuda_pool_alloc<float> part(ctx.pool(), int64_t(n_split)*n_t*rank);
-    gated_control_down_tok_f32<64><<<dim3(n_col_blocks, n_split), 256, 0, stream>>>(
-        (const char *) down->data, down->nb[1], cur, msg, rs.get(), part.get(), n, rank, n_t, k_split);
+    int n_half = (int) std::min<int64_t>(n/32, std::max<int64_t>(1, (n_sm + n_col_blocks - 1)/n_col_blocks));
+    const int k_split = ((n/32 + n_half - 1)/n_half)*32;
+    n_half = (n + k_split - 1)/k_split;
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), int64_t(2*n_half)*n_t*rank);
+    ggml_cuda_pool_alloc<float> sq(ctx.pool(), int64_t(2*n_half)*n_t);
+    gated_control_down_tok_f32<64><<<dim3(n_col_blocks, 2*n_half), 256, 0, stream>>>(
+        (const char *) down->data, down->nb[1], cur, msg, part.get(), sq.get(), n, rank, n_t, k_split, n_half);
     const int64_t ne = n_t*rank;
-    gated_control_down_reduce_f32<<<(ne + 255)/256, 256, 0, stream>>>(part.get(), h, ne, n_split);
+    gated_control_down_reduce_f32<<<(ne + 255)/256, 256, 0, stream>>>(part.get(), sq.get(), h, n_t, rank, n_half, n, eps);
 
     gated_control_mix_tok_f32<<<dim3((n + GATED_MIX_CH - 1)/GATED_MIX_CH, (n_t + GATED_MIX_TOK - 1)/GATED_MIX_TOK),
             GATED_MIX_NT, GATED_MIX_TOK*rank*sizeof(float), stream>>>(
