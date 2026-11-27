@@ -193,13 +193,13 @@ static __global__ void gated_control_down_reduce_f32(const float * __restrict__ 
 }
 
 // a block is 256 channels x 32 tokens, one channel per thread: per rank step a thread reads its forget and gain weights
-// (float4 over 4 ranks, the next 4 in flight) and the 32 h values (8 LDS.128, broadcast), then 64 FMAs
+// from the transposed copies [rank][n] (adjacent threads, adjacent channels: coalesced; the rows of the weights were
+// 256 bytes apart per thread), the next 4 ranks in flight, and the 32 h values (8 LDS.128, broadcast), then 64 FMAs
 static constexpr int GATED_MIX_NT = 256, GATED_MIX_CH = GATED_MIX_NT, GATED_MIX_TOK = 32;
 
 static __global__ void __launch_bounds__(GATED_MIX_NT) gated_control_mix_tok_f32(
         const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ h,
-        const char * __restrict__ forget, const int64_t forget_nb1,
-        const char * __restrict__ gain,   const int64_t gain_nb1,
+        const float * __restrict__ forget_t, const float * __restrict__ gain_t,
         float * __restrict__ out, const int n, const int rank, const int64_t n_t) {
     extern __shared__ __align__(16) float hs[]; // [rank][GATED_MIX_TOK]
 
@@ -215,19 +215,31 @@ static __global__ void __launch_bounds__(GATED_MIX_NT) gated_control_mix_tok_f32
     __syncthreads();
 
     const bool ok = c < n;
-    const float * wf = (const float *) (forget + (ok ? c : 0)*forget_nb1);
-    const float * wg = (const float *) (gain   + (ok ? c : 0)*gain_nb1);
+    const float * wf = forget_t + (ok ? c : 0);
+    const float * wg = gain_t   + (ok ? c : 0);
 
     float f[GATED_MIX_TOK] = {}, g[GATED_MIX_TOK] = {};
     // the weights of the next 4 ranks are read before the FMAs of these
-    float4 na = __ldg((const float4 *) wf), nb = __ldg((const float4 *) wg);
+    float na[4], nb[4];
+#pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        na[rr] = __ldg(wf + int64_t(rr)*n);
+        nb[rr] = __ldg(wg + int64_t(rr)*n);
+    }
     for (int r0 = 0; r0 < rank; r0 += 4) {
-        const float4 a = na, b = nb;
-        if (r0 + 4 < rank) {
-            na = __ldg((const float4 *) (wf + r0 + 4));
-            nb = __ldg((const float4 *) (wg + r0 + 4));
+        float fa[4], gb[4];
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            fa[rr] = na[rr];
+            gb[rr] = nb[rr];
         }
-        const float fa[4] = { a.x, a.y, a.z, a.w }, gb[4] = { b.x, b.y, b.z, b.w };
+        if (r0 + 4 < rank) {
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                na[rr] = __ldg(wf + int64_t(r0 + 4 + rr)*n);
+                nb[rr] = __ldg(wg + int64_t(r0 + 4 + rr)*n);
+            }
+        }
 #pragma unroll
         for (int rr = 0; rr < 4; ++rr) {
             const float4 * h4 = (const float4 *) (hs + (r0 + rr)*GATED_MIX_TOK);
@@ -258,6 +270,24 @@ static __global__ void __launch_bounds__(GATED_MIX_NT) gated_control_mix_tok_f32
     }
 }
 
+// w [n][rank] (rows of nb1 bytes) -> wt [rank][n]
+static __global__ void gated_control_transpose_f32(const char * __restrict__ w, const int64_t nb1, float * __restrict__ wt,
+        const int n, const int rank) {
+    __shared__ float tile[32][33];
+    const int c0 = blockIdx.x*32, r0 = blockIdx.y*32;
+    for (int i = threadIdx.y; i < 32; i += blockDim.y) {
+        const int c = c0 + i, r = r0 + threadIdx.x;
+        tile[i][threadIdx.x] = c < n && r < rank ? ((const float *) (w + c*nb1))[r] : 0.0f;
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < 32; i += blockDim.y) {
+        const int r = r0 + i, c = c0 + threadIdx.x;
+        if (r < rank && c < n) {
+            wt[int64_t(r)*n + c] = tile[threadIdx.x][i];
+        }
+    }
+}
+
 static void ggml_cuda_op_gated_control_tok(ggml_backend_cuda_context & ctx,
         const float * cur, const float * msg, float eps, const ggml_tensor * down, float * h,
         const ggml_tensor * forget, const ggml_tensor * gain, float * out, const int n, const int rank, const int64_t n_t) {
@@ -276,9 +306,14 @@ static void ggml_cuda_op_gated_control_tok(ggml_backend_cuda_context & ctx,
     const int64_t ne = n_t*rank;
     gated_control_down_reduce_f32<<<(ne + 255)/256, 256, 0, stream>>>(part.get(), sq.get(), h, n_t, rank, n_half, n, eps);
 
+    GGML_ASSERT(rank % 4 == 0);
+    ggml_cuda_pool_alloc<float> forget_t(ctx.pool(), int64_t(rank)*n), gain_t(ctx.pool(), int64_t(rank)*n);
+    const dim3 tgrid((n + 31)/32, (rank + 31)/32);
+    gated_control_transpose_f32<<<tgrid, dim3(32, 8), 0, stream>>>((const char *) forget->data, forget->nb[1], forget_t.get(), n, rank);
+    gated_control_transpose_f32<<<tgrid, dim3(32, 8), 0, stream>>>((const char *) gain->data,   gain->nb[1],   gain_t.get(),   n, rank);
     gated_control_mix_tok_f32<<<dim3((n + GATED_MIX_CH - 1)/GATED_MIX_CH, (n_t + GATED_MIX_TOK - 1)/GATED_MIX_TOK),
             GATED_MIX_NT, GATED_MIX_TOK*rank*sizeof(float), stream>>>(
-        cur, msg, h, (const char *) forget->data, forget->nb[1], (const char *) gain->data, gain->nb[1], out, n, rank, n_t);
+        cur, msg, h, forget_t.get(), gain_t.get(), out, n, rank, n_t);
 }
 
 void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
