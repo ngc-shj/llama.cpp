@@ -256,34 +256,52 @@ static __global__ void __launch_bounds__(mg_nt<BM>(), 256/mg_nt<BM>()) moe_tiled
     }
 }
 
-// tiles from the first column of each expert, ceil(n_e/MG_BN) per expert: the helper cuts at multiples of MG_BN over all
-// columns, so an expert across a seam gets an extra partial tile; one thread per expert
-static __global__ void moe_tiled_retile(const ggml_cuda_mm_id_tile_spec * __restrict__ seam, const int n_seam,
-        ggml_cuda_mm_id_tile_spec * __restrict__ out, const int n_out) {
-    extern __shared__ int mt_count[];
-    const int e = threadIdx.x;
-    int lo = INT_MAX, hi = 0;
-    for (int i = 0; i < n_seam; ++i) {
-        const ggml_cuda_mm_id_tile_spec t = seam[i];
-        if (t.expert == e && t.col_high > t.col_low) {
-            lo = min(lo, t.col_low);
-            hi = max(hi, t.col_high);
-        }
+// the (token, slot) pairs sorted by expert in one block: a histogram, the offsets and the tiles of MG_BN columns from the
+// first column of each expert, then the pairs scattered (in any order within an expert: every column is computed alike).
+// ids_src1: the src1 row of the column as it*sis1 + slot % ne11 in units of nb11; ids_dst: it*n_used + slot
+static constexpr int MT_SORT_THREADS = 1024;
+static __global__ void __launch_bounds__(MT_SORT_THREADS) moe_tiled_sort(const int32_t * __restrict__ ids, const int si1,
+        const int n_tok, const int n_used, const int ne11, const int sis1, const int n_exp,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tiles, const int n_tiles) {
+    extern __shared__ int mt_sort[];
+    int * cnt = mt_sort;         // [n_exp] counts, then cursors
+    int * off = cnt + n_exp;     // [n_exp] first column
+    int * toff = off + n_exp;    // [n_exp] first tile
+    const int tid = threadIdx.x, n_pairs = n_tok*n_used;
+    for (int e = tid; e < n_exp; e += MT_SORT_THREADS) {
+        cnt[e] = 0;
     }
-    const int n = hi > lo ? (hi - lo + MG_BN - 1)/MG_BN : 0;
-    mt_count[e] = n;
     __syncthreads();
-    int off = 0;
-    for (int j = 0; j < e; ++j) {
-        off += mt_count[j];
+    for (int pi = tid; pi < n_pairs; pi += MT_SORT_THREADS) {
+        atomicAdd(&cnt[ids[(pi / n_used)*si1 + pi % n_used]], 1);
     }
-    for (int j = 0; j < n; ++j) {
-        out[off + j] = { e, lo + j*MG_BN, min(hi, lo + (j + 1)*MG_BN), 0 };
-    }
-    if (e == blockDim.x - 1) {
-        for (int j = off + n; j < n_out; ++j) {
-            out[j] = { 0, 0, 0, 0 };
+    __syncthreads();
+    if (tid == 0) {
+        int c = 0, t = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            off[e] = c;
+            toff[e] = t;
+            c += cnt[e];
+            t += (cnt[e] + MG_BN - 1)/MG_BN;
         }
+        for (int j = t; j < n_tiles; ++j) {
+            tiles[j] = { 0, 0, 0, 0 };
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < n_exp; e += MT_SORT_THREADS) {
+        const int lo = off[e], hi = lo + cnt[e];
+        for (int j = 0; lo + j*MG_BN < hi; ++j) {
+            tiles[toff[e] + j] = { e, lo + j*MG_BN, min(hi, lo + (j + 1)*MG_BN), 0 };
+        }
+        cnt[e] = lo;
+    }
+    __syncthreads();
+    for (int pi = tid; pi < n_pairs; pi += MT_SORT_THREADS) {
+        const int it = pi / n_used, slot = pi % n_used;
+        const int pos = atomicAdd(&cnt[ids[it*si1 + slot]], 1);
+        ids_src1[pos] = it*sis1 + slot % ne11;
+        ids_dst[pos]  = it*n_used + slot;
     }
 }
 
@@ -441,14 +459,9 @@ void ggml_cuda_mul_mat_id_tiled(ggml_backend_cuda_context & ctx, const ggml_tens
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_pairs);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_pairs);
     const int ntj = (n_pairs + MG_BN - 1)/MG_BN + n_exp;
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
-    CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        n_exp, n_tok, n_used, ne11, MG_BN, si1, sis1_g, /*write_inverse =*/ false, stream);
-
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
-    GGML_ASSERT(n_exp <= 1024);
-    moe_tiled_retile<<<1, n_exp, n_exp*sizeof(int), stream>>>(tile_spec.get(), ntj, tiles.get(), ntj);
+    moe_tiled_sort<<<1, MT_SORT_THREADS, 3*n_exp*sizeof(int), stream>>>((const int32_t *) ids->data, si1, n_tok, n_used, ne11, sis1_g,
+        n_exp, ids_src1.get(), ids_dst.get(), tiles.get(), ntj);
 
     // the sorted columns in F16, padded by a tile for the unconditional loads of the last one
     ggml_cuda_pool_alloc<__half> X(ctx.pool(), (size_t) (n_pairs + MG_BN)*K);
@@ -510,13 +523,9 @@ void ggml_cuda_moe_tiled_block(ggml_backend_cuda_context & ctx,
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_pairs);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_pairs);
     const int ntj = (n_pairs + MG_BN - 1)/MG_BN + n_exp;
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
-    CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        n_exp, n_tok, n_used, ne11, MG_BN, si1, sis1, /*write_inverse =*/ false, stream);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
-    GGML_ASSERT(n_exp <= 1024);
-    moe_tiled_retile<<<1, n_exp, n_exp*sizeof(int), stream>>>(tile_spec.get(), ntj, tiles.get(), ntj);
+    moe_tiled_sort<<<1, MT_SORT_THREADS, 3*n_exp*sizeof(int), stream>>>((const int32_t *) ids->data, si1, n_tok, n_used, ne11, sis1,
+        n_exp, ids_src1.get(), ids_dst.get(), tiles.get(), ntj);
 
     // the src1 rows (n_tok*ne11 of them, in units of nb11) in F16
     const int n_rows = n_tok*ne11;
