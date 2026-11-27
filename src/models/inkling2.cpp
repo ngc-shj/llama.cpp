@@ -215,12 +215,15 @@ void llama_model_inkling2::post_load_tensors() {
         const ggml_tensor * rb = layer.attn_rel_bias;
         if (rb && rb->type == GGML_TYPE_F32 && ggml_is_contiguous(rb)) {
             const int64_t n_rel = rb->ne[0], n_bin = rb->ne[1];
-            std::vector<float> data((n_bin + 1)*n_rel, 0.0f);
+            // zero bins past the extent up to a multiple of 8: the F16 table rows are 16-byte aligned for the flash attention,
+            // and the extra bins equal the zero bin the distances past the extent clamp to
+            const int64_t n_bin_pad = GGML_PAD(n_bin + 1, 8);
+            std::vector<float> data(n_bin_pad*n_rel, 0.0f);
             ggml_backend_tensor_get(rb, data.data(), 0, ggml_nbytes(rb));
             for (int64_t k = 0; k < n_bin*n_rel; ++k) {
                 data[k] *= hparams.f_relative_clip;
             }
-            if (ggml_tensor * t = new_weight_f32(rb, n_rel, n_bin + 1, format("blk.%d.attn_rel_bias_folded.weight", il), data.data())) {
+            if (ggml_tensor * t = new_weight_f32(rb, n_rel, n_bin_pad, format("blk.%d.attn_rel_bias_folded.weight", il), data.data())) {
                 rel_bias_folded[rb] = t;
             }
         }
@@ -520,7 +523,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_build_forward_expand(gf, sinks); // before the table: its projection, sub and cast run as one kernel
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias ? rel_bias : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        const int64_t n_bin_pad = GGML_PAD(layer.attn_rel_bias->ne[1] + 1, 8);
+        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias ? rel_bias :
+                ggml_pad(ctx0, layer.attn_rel_bias, 0, int(n_bin_pad - layer.attn_rel_bias->ne[1]), 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
@@ -529,7 +534,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * kq_b = nullptr;
         if (inp->by_pos) {
             // the last bin is the one past the extent
-            GGML_ASSERT(table->ne[0] == int64_t(is_swa ? inp->extent_swa : inp->extent) + 1);
+            GGML_ASSERT(table->ne[0] == GGML_PAD(int64_t(is_swa ? inp->extent_swa : inp->extent) + 1, 8));
             // F16: the kernel rounds mask + bias to F16 anyway, and the mask is 0 or -inf
             fa_bias_table  = ggml_cast(ctx0, table, GGML_TYPE_F16);
             fa_bias_idx    = rel_pos;

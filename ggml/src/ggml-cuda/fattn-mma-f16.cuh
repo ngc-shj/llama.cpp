@@ -530,6 +530,40 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices, const fattn_bias bias) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (ncols1 >= 16) {
+        if (bias.seg && bias.q_contig && i_sup >= nbatch_fa) {
+            // contiguous keys: each row of the bias is a contiguous band of its table row, copied without a gather;
+            // the softmax reads it backwards (the distance falls with the key). K0 goes behind the rows, INT32_MIN if not
+            int * hdr = (int *) (tile_mask + ncols1*FATTN_BIAS_SEG_STRIDE);
+            const int K0 = bias.idx[k_VKQ_0];
+            bool ok = K0 != INT32_MAX;
+            for (int i = threadIdx.y*warp_size + threadIdx.x; i < nbatch_fa; i += nwarps*warp_size) {
+                ok = ok && bias.idx[k_VKQ_0 + i] == K0 + i;
+            }
+            if (__syncthreads_and(ok)) {
+                if (threadIdx.x == 0 && threadIdx.y == 0) {
+                    hdr[0] = K0;
+                }
+                constexpr int n_chunks = FATTN_BIAS_SEG_LOAD/8;
+                for (int e = threadIdx.y*warp_size + threadIdx.x; e < ncols1*n_chunks; e += nwarps*warp_size) {
+                    const int j  = e / n_chunks, ch = e % n_chunks;
+                    const int j_vram = fastmodulo(j0 + j, ne01);
+                    const int base = fattn_bias_seg_base(bias.q0 + j - K0, nbatch_fa, bias.n_bins);
+                    const half * src = (const half *) (bias.table + int64_t(j_vram)*bias.table_stride) + base + 8*ch;
+                    half * dst = tile_mask + j*FATTN_BIAS_SEG_STRIDE + 8*ch;
+                    if constexpr (use_cp_async) {
+                        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(dst), src);
+                    } else {
+                        ggml_cuda_memcpy_1<16>(dst, src);
+                    }
+                }
+                return;
+            }
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                hdr[0] = INT32_MIN;
+            }
+        }
+    }
     if (bias.table) {
         // the bias differs per key and query: gather it synchronously and store mask + bias, rounded to F16 once
 #pragma unroll
@@ -886,7 +920,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     } else { // not Turing mma or T_B_KQ::I > 8
-        if (ncols2 > 1 || mask_h) {
+        const int seg_K0 = bias.seg && bias.q_contig && k_VKQ_sup >= nbatch_fa ?
+            *(const int *) (tile_mask + ncols1*FATTN_BIAS_SEG_STRIDE) : INT32_MIN;
+        if (seg_K0 != INT32_MIN) {
+#pragma unroll
+            for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+#pragma unroll
+                for (int l = 0; l < T_C_KQ::ne; ++l) {
+                    const int i = i0 + T_C_KQ::get_j(l);
+                    const int j = (threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l);
+                    const int D = bias.q0 + j - seg_K0;
+                    const int dist = D - i;
+                    const int base = fattn_bias_seg_base(D, nbatch_fa, bias.n_bins);
+                    const float v = __half2float(tile_mask[j*FATTN_BIAS_SEG_STRIDE + min(max(dist, 0), bias.n_bins - 1) - base]);
+                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += dist < 0 || (bias.n_swa > 0 && dist >= bias.n_swa) ? -INFINITY : v;
+                }
+            }
+        } else if (ncols2 > 1 || mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -1311,7 +1362,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const half2  * const __restrict__ V_h2,
         const half   * const __restrict__ mask_h,
         const int32_t * const __restrict__ indices,
-        const fattn_bias bias,
+        const fattn_bias bias_in,
         const float  * const __restrict__ sinks_f,
         float2       * const __restrict__ dstk,
         float2       * const __restrict__ dstk_fixup,
@@ -1376,6 +1427,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     half  * tile_mask = (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
 
     T_B_KQ    Q_B[(Q_in_reg ? DKQp/(2*T_B_KQ::J) : 1)];
+
+    // the bias bands need the query positions of the tile to be q0 + j
+    fattn_bias bias = bias_in;
+    if (bias.seg) {
+        bias.q0 = bias.idx[bias.n_kv + jt*ncols1];
+        bool ok = true;
+        for (int j = threadIdx.y*warp_size + threadIdx.x; j < ncols1; j += nwarps*warp_size) {
+            if (jt*ncols1 + j < int(ne01.z)) {
+                ok = ok && bias.idx[bias.n_kv + jt*ncols1 + j] == bias.q0 + j;
+            }
+        }
+        bias.q_contig = __syncthreads_and(ok);
+    }
 #if defined(TURING_MMA_AVAILABLE)
     T_C_VKQ VKQ_C[cols_per_warp == 8 ? DVp/T_C_VKQ::I : DVp/(2*T_C_VKQ::J)];
 #elif defined(AMD_WMMA_256B_AVAILABLE)
@@ -1970,7 +2034,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, bias, sinks_f, dstk, dstk_fixup,
+    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, bias_in, sinks_f, dstk, dstk_fixup,
         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
         jt, kb0_start, kb0_stop, kb0_max);
@@ -2144,8 +2208,9 @@ static __global__ void flash_attn_ext_f16(
             bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
             bias.n_kv         = bias_n_kv;
             bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
-            bias.n_swa        = bias_pos_mask ? bias.idx[bias_n_kv + ne01.z] : -1;
-            bias.tmap         = bias_pos_mask == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
+            bias.n_swa        = (bias_pos_mask & 3) ? bias.idx[bias_n_kv + ne01.z] : -1;
+            bias.tmap         = (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
+            bias.seg          = (bias_pos_mask & 4) != 0;
         }
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
@@ -2209,8 +2274,9 @@ static __global__ void flash_attn_ext_f16(
         bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
         bias.n_kv         = bias_n_kv;
         bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
-        bias.n_swa        = bias_pos_mask ? bias.idx[bias_n_kv + ne01.z] : -1;
-        bias.tmap         = bias_pos_mask == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
+        bias.n_swa        = (bias_pos_mask & 3) ? bias.idx[bias_n_kv + ne01.z] : -1;
+        bias.tmap         = (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
+        bias.seg          = (bias_pos_mask & 4) != 0;
     }
 
     if (use_sparse) {
@@ -2272,7 +2338,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K,  stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (stride_tile_K + stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQp/2 + 4)                            * sizeof(half2);
-    const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
+    const size_t nbytes_shared_mask      = std::max(ncols1      * (nbatch_fa/2 + 4)                       * sizeof(half2),
+                                                    ncols1*FATTN_BIAS_SEG_STRIDE*sizeof(half) + 16);
     const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
 
     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;

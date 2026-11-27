@@ -55,7 +55,19 @@ struct fattn_bias {
     int32_t         n_bins       = 0;
     int32_t         n_swa        = -1;      // >= 0: the mask from the positions (causal, empty, window of n_swa if > 0)
     const int     * tmap         = nullptr; // the FATTN_KQ_STRIDE blocks of K/V with a visible key, in order (pos mask)
+    bool            seg          = false;   // the table rows are 16-byte aligned with >= FATTN_BIAS_SEG_LOAD bins
+    // per query tile, set by the kernel: its positions are q0 + j
+    int32_t         q0           = 0;
+    bool            q_contig     = false;
 };
+
+// keys at positions K0 + i and queries at q0 + j: row j of the bias needs the bins of one band, D - 63 .. D with
+// D = q0 + j - K0, read as FATTN_BIAS_SEG_LOAD bins from a multiple of 8 into rows of FATTN_BIAS_SEG_STRIDE halves
+#define FATTN_BIAS_SEG_LOAD   72
+#define FATTN_BIAS_SEG_STRIDE 80
+static __device__ __forceinline__ int fattn_bias_seg_base(const int D, const int nbatch_fa, const int n_bins) {
+    return min(max((D - (nbatch_fa - 1)) & ~7, 0), n_bins - FATTN_BIAS_SEG_LOAD);
+}
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1275,6 +1287,9 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // the positional bias may take its mask from the positions: the mask tensor holds nothing then
     const bool pos_mask = KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 && ggml_get_op_params_i32(KQV, 6) != 0;
+    // the bias bands of contiguous tiles are copied asynchronously: 16-byte aligned table rows
+    const bool bias_seg = pos_mask && KQV->src[6]->ne[0] >= FATTN_BIAS_SEG_LOAD && KQV->src[6]->nb[1] % 16 == 0 &&
+        KQV->src[6]->nb[2] % 16 == 0 && uintptr_t(KQV->src[6]->data) % 16 == 0;
     const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     // with the mask from the positions each query tile gets the list of the K/V blocks it sees (the window of a SWA layer
     // is a fraction of its cache, and the cells of a ring are not in position order): KV_max holds the length of the list
@@ -1443,7 +1458,7 @@ void launch_fattn(
         KQV->src[6] ? (const char *) KQV->src[6]->data : nullptr, KQV->src[7] ? (const char *) KQV->src[7]->data : nullptr,
         KQV->src[6] ? KQV->src[6]->nb[1] : 0, KQV->src[6] ? KQV->src[6]->nb[2] : 0, KQV->src[7] ? KQV->src[7]->nb[1] : 0,
         KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 ? int32_t(KQV->src[3]->ne[0]) : 0,
-        pos_mask ? (pos_tiles ? 2 : 1) : 0
+        (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0)
     );
     CUDA_CHECK(cudaGetLastError());
 
