@@ -180,7 +180,7 @@ static void inkling2_tile_nvfp4(const uint8_t * src, uint8_t * dst, const int64_
 
 void llama_model_inkling2::post_load_tensors() {
     // the NVFP4 experts on a CUDA device in tiles for its MoE kernels; LLAMA_INKLING_NO_TILE keeps the ggml layout
-    if (!getenv("LLAMA_INKLING_NO_TILE")) {
+    if (!getenv("LLAMA_INKLING_NO_TILE") && !no_alloc()) {
         std::vector<uint8_t> src, dst;
         for (int il = 0; il < n_layer_phys(); ++il) {
             for (ggml_tensor * t : { layers[il].ffn_gate_up_exps, layers[il].ffn_down_exps }) {
@@ -219,7 +219,9 @@ void llama_model_inkling2::post_load_tensors() {
             // and the extra bins equal the zero bin the distances past the extent clamp to
             const int64_t n_bin_pad = GGML_PAD(n_bin + 1, 8);
             std::vector<float> data(n_bin_pad*n_rel, 0.0f);
-            ggml_backend_tensor_get(rb, data.data(), 0, ggml_nbytes(rb));
+            if (!no_alloc()) {
+                ggml_backend_tensor_get(rb, data.data(), 0, ggml_nbytes(rb));
+            }
             for (int64_t k = 0; k < n_bin*n_rel; ++k) {
                 data[k] *= hparams.f_relative_clip;
             }

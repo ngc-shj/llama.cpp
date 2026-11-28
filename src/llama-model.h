@@ -1106,6 +1106,8 @@ struct llama_model {
 
     // optional, runs after the tensor data is loaded
     virtual void post_load_tensors() {}
+    // without allocation (memory fitting): the weights post_load_tensors() adds, sized but not filled
+    virtual void post_load_tensors_no_alloc() {}
 
 protected:
     llama_model_params params;
@@ -1169,6 +1171,7 @@ struct llama_model_base : public llama_model {
 
     // helper: a new 2D F32 weight from host data, in the device buffer type of `like`, or nullptr on a host buffer
     ggml_tensor * new_weight_f32(const ggml_tensor * like, int64_t ne0, int64_t ne1, const std::string & name, const float * data);
+    ggml_backend_buffer_t alloc_derived(ggml_context * ctx, ggml_backend_buffer_type_t buft);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

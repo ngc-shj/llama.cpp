@@ -2533,6 +2533,7 @@ struct llama_model_inkling2 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_load_tensors() override;
+    void post_load_tensors_no_alloc() override { post_load_tensors(); }
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     // the layers stored in the file
