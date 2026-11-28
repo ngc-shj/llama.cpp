@@ -486,7 +486,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         const float qk_clip = hparams.f_qk_clip;
 
-        // the head norms of k and v right after their convolutions, a backend can run each pair as one
+        // the head norms of k and v right after their convolutions, a backend can run each pair as one; v first, so that
+        // with a message per input the two convolutions of a SWA layer are next to each other and a backend can run them as one
+        ggml_build_forward_expand(gf, v_raw);
         ggml_tensor * Qcur = q_raw;
         ggml_tensor * Kcur = convolve(k_raw, layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);

@@ -1494,6 +1494,20 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // incremented by every graph compute; the q8_1 copy that mul_mat_vec_q made of a src1 on the main stream, so that the
+    // next product of the same src1 in the same graph skips its quantization (a src1 with consumers left is not overwritten)
+    uint64_t graph_epoch = 0;
+    struct {
+        const ggml_tensor * src1  = nullptr;
+        const void        * data  = nullptr;
+        int64_t             ne[GGML_MAX_DIMS] = {};
+        size_t              nb[GGML_MAX_DIMS] = {};
+        uint64_t            epoch = 0;
+    } mmvq_q8;
+    void * mmvq_q8_buf = nullptr;
+    // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
+    const ggml_tensor * mmvq_node_src1 = nullptr;
 };
 
 struct ggml_cuda_mm_fusion_args_host {

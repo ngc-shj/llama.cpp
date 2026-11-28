@@ -8,19 +8,32 @@
 // one thread per channel: the concat, the state copy, the conv, the add, the scale and the norm are one kernel
 #define SSM_CONV_UPDATE_THREADS 128
 
+struct ssm_conv_update_args {
+    const char * past;  int64_t past_nb1, past_nb2;
+    const char * cur;   int64_t cur_nb0, cur_nb1, cur_nb2;
+    const char * w;     int64_t w_nb1;
+    const char * res;   int64_t res_nb1;
+    const char * res2;  int64_t res2_nb1;
+    const char * dyn;   int64_t dyn_nb1; int head_size;
+    char       * state; int kw; int64_t slot_nb, chan_nb, seq_nb;
+    char       * out;   int64_t out_nb1;
+    int nr, n_t; float scale, eps;
+};
+
+// block bx of the channels of sequence s
 template <int d_conv, int norm>
-static __global__ void ssm_conv_update_res_f32(
-        const char * __restrict__ past, const int64_t past_nb1, const int64_t past_nb2,
-        const char * __restrict__ cur,  const int64_t cur_nb0,  const int64_t cur_nb1, const int64_t cur_nb2,
-        const char * __restrict__ w,    const int64_t w_nb1,
-        const char * __restrict__ res,  const int64_t res_nb1,
-        const char * __restrict__ res2, const int64_t res2_nb1,
-        const char * __restrict__ dyn,  const int64_t dyn_nb1, const int head_size,
-        char       * __restrict__ state, const int kw, const int64_t slot_nb, const int64_t chan_nb, const int64_t seq_nb,
-        char       * __restrict__ out,   const int64_t out_nb1,
-        const int nr, const int n_t, const float scale, const float eps) {
-    const int c = blockIdx.x*blockDim.x + threadIdx.x;
-    const int s = blockIdx.y;
+static __device__ __forceinline__ void ssm_conv_update_res_block(const ssm_conv_update_args & a, const int bx, const int s) {
+    const char * __restrict__ past = a.past;  const int64_t past_nb1 = a.past_nb1, past_nb2 = a.past_nb2;
+    const char * __restrict__ cur  = a.cur;   const int64_t cur_nb0 = a.cur_nb0, cur_nb1 = a.cur_nb1, cur_nb2 = a.cur_nb2;
+    const char * __restrict__ w    = a.w;     const int64_t w_nb1 = a.w_nb1;
+    const char * __restrict__ res  = a.res;   const int64_t res_nb1 = a.res_nb1;
+    const char * __restrict__ res2 = a.res2;  const int64_t res2_nb1 = a.res2_nb1;
+    const char * __restrict__ dyn  = a.dyn;   const int64_t dyn_nb1 = a.dyn_nb1; const int head_size = a.head_size;
+    char * __restrict__ state = a.state; const int kw = a.kw; const int64_t slot_nb = a.slot_nb, chan_nb = a.chan_nb, seq_nb = a.seq_nb;
+    char * __restrict__ out   = a.out;   const int64_t out_nb1 = a.out_nb1;
+    const int nr = a.nr, n_t = a.n_t; const float scale = a.scale, eps = a.eps;
+
+    const int c = bx*blockDim.x + threadIdx.x;
     __shared__ float red[SSM_CONV_UPDATE_THREADS/WARP_SIZE];
 
     const bool active = c < nr;
@@ -95,6 +108,21 @@ static __global__ void ssm_conv_update_res_f32(
                 st[j] = win[j];
             }
         }
+    }
+}
+
+template <int d_conv, int norm>
+static __global__ void ssm_conv_update_res_f32(const ssm_conv_update_args a) {
+    ssm_conv_update_res_block<d_conv, norm>(a, blockIdx.x, blockIdx.y);
+}
+
+// two independent chains of the same kernel size in one launch: the blocks of a, then those of b
+template <int d_conv, int norm_a, int norm_b>
+static __global__ void ssm_conv_update_res_pair_f32(const ssm_conv_update_args a, const int nblk_a, const ssm_conv_update_args b) {
+    if ((int) blockIdx.x < nblk_a) {
+        ssm_conv_update_res_block<d_conv, norm_a>(a, blockIdx.x, blockIdx.y);
+    } else {
+        ssm_conv_update_res_block<d_conv, norm_b>(b, blockIdx.x - nblk_a, blockIdx.y);
     }
 }
 
@@ -228,18 +256,31 @@ void ggml_cuda_op_ssm_conv_update_res(ggml_backend_cuda_context & ctx,
         cur_data = cur_copy.get();
     }
 
+    const ssm_conv_update_args args = {
+        (const char *) past->data, (int64_t) past->nb[1], (int64_t) past->nb[2],
+        (const char *) xt->data, (int64_t) xt->nb[0], (int64_t) xt->nb[1], (int64_t) xt->nb[2],
+        (const char *) w->data, (int64_t) w->nb[1],
+        (const char *) res->data, (int64_t) res->nb[1],
+        res2 ? (const char *) res2->data : nullptr, res2 ? (int64_t) res2->nb[1] : 0,
+        dyn ? (const char *) dyn->data : nullptr, dyn ? (int64_t) dyn->nb[1] : 0, head_size,
+        (char *) state_dst->data, kw, slot_nb, chan_nb, seq_nb,
+        (char *) out->data, out_nb_tok,
+        nr, n_t, scale, eps };
 #define SSM_CONV_UPDATE_RES(DC, NORM) \
-    (by_token ? ssm_conv_update_res_tok_f32<DC, NORM> : ssm_conv_update_res_f32<DC, NORM>) \
-        <<<by_token ? blocks_tok : blocks, threads, 0, stream>>>( \
-        (const char *) past->data, past->nb[1], past->nb[2], \
-        by_token ? cur_data : (const char *) xt->data, xt->nb[0], xt->nb[1], xt->nb[2], \
-        (const char *) w->data, w->nb[1], \
-        (const char *) res->data, res->nb[1], \
-        res2 ? (const char *) res2->data : nullptr, res2 ? res2->nb[1] : 0, \
-        dyn ? (const char *) dyn->data : nullptr, dyn ? dyn->nb[1] : 0, head_size, \
-        (char *) state_dst->data, kw, slot_nb, chan_nb, seq_nb, \
-        (char *) out->data, out_nb_tok, \
-        nr, n_t, scale, eps)
+    if (by_token) { \
+        ssm_conv_update_res_tok_f32<DC, NORM><<<blocks_tok, threads, 0, stream>>>( \
+            (const char *) past->data, past->nb[1], past->nb[2], \
+            cur_data, xt->nb[0], xt->nb[1], xt->nb[2], \
+            (const char *) w->data, w->nb[1], \
+            (const char *) res->data, res->nb[1], \
+            res2 ? (const char *) res2->data : nullptr, res2 ? res2->nb[1] : 0, \
+            dyn ? (const char *) dyn->data : nullptr, dyn ? dyn->nb[1] : 0, head_size, \
+            (char *) state_dst->data, kw, slot_nb, chan_nb, seq_nb, \
+            (char *) out->data, out_nb_tok, \
+            nr, n_t, scale, eps); \
+    } else { \
+        ssm_conv_update_res_f32<DC, NORM><<<blocks, threads, 0, stream>>>(args); \
+    }
 #define SSM_CONV_UPDATE_RES_NORM(DC) \
     switch (norm) { \
         case 0: SSM_CONV_UPDATE_RES(DC, 0); break; \
@@ -257,4 +298,61 @@ void ggml_cuda_op_ssm_conv_update_res(ggml_backend_cuda_context & ctx,
     }
 #undef SSM_CONV_UPDATE_RES_NORM
 #undef SSM_CONV_UPDATE_RES
+}
+
+// the arguments of one chain for the channel-per-thread kernel, false where it would take the token-parallel one
+static bool ssm_conv_update_chain_args(const ggml_cuda_ssm_conv_chain & ch, ssm_conv_update_args & args, int & d_conv, int & n_s) {
+    const ggml_tensor * past = ch.concat->src[0];
+    const ggml_tensor * xt   = ch.concat->src[1];
+    const ggml_tensor * w    = ch.conv->src[1];
+    d_conv = (int) w->ne[0];
+    n_s    = (int) xt->ne[2];
+    const int nr  = (int) xt->ne[1];
+    const int n_t = (int) xt->ne[0];
+    if (n_t > 32 || (ch.norm != 0 && nr % SSM_CONV_UPDATE_THREADS != 0) || past->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) ||
+            ch.res->nb[0] != sizeof(float) || ch.out->nb[0] != sizeof(float) || ch.state->type != GGML_TYPE_F32 ||
+            (ch.out->ne[0] != nr && ch.out->ne[0]*ch.out->ne[1] != nr) || (ch.res2 && ch.res2->ne[0] != nr)) {
+        return false;
+    }
+    const int64_t out_nb_tok = ch.out->ne[0] == nr ? ch.out->nb[1] : ch.out->nb[2];
+    args = {
+        (const char *) past->data, (int64_t) past->nb[1], (int64_t) past->nb[2],
+        (const char *) xt->data, (int64_t) xt->nb[0], (int64_t) xt->nb[1], (int64_t) xt->nb[2],
+        (const char *) w->data, (int64_t) w->nb[1],
+        (const char *) ch.res->data, (int64_t) ch.res->nb[1],
+        ch.res2 ? (const char *) ch.res2->data : nullptr, ch.res2 ? (int64_t) ch.res2->nb[1] : 0,
+        ch.dyn ? (const char *) ch.dyn->data : nullptr, ch.dyn ? (int64_t) ch.dyn->nb[1] : 0, ch.head_size,
+        (char *) ch.state->data, ch.kw, ch.slot_nb, ch.chan_nb, ch.seq_nb,
+        (char *) ch.out->data, out_nb_tok,
+        nr, n_t, ch.scale, ch.eps };
+    return true;
+}
+
+bool ggml_cuda_op_ssm_conv_update_res_pair(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_chain & a,
+        const ggml_cuda_ssm_conv_chain & b) {
+    ssm_conv_update_args aa, ab;
+    int dc_a, dc_b, ns_a, ns_b;
+    if (!ssm_conv_update_chain_args(a, aa, dc_a, ns_a) || !ssm_conv_update_chain_args(b, ab, dc_b, ns_b) ||
+            dc_a != dc_b || ns_a != ns_b || dc_a != 4 || a.norm < 0 || a.norm > 2 || b.norm < 0 || b.norm > 2) {
+        return false;
+    }
+    const int threads = SSM_CONV_UPDATE_THREADS;
+    const int nblk_a  = (aa.nr + threads - 1)/threads;
+    const int nblk_b  = (ab.nr + threads - 1)/threads;
+    const dim3 blocks(nblk_a + nblk_b, ns_a, 1);
+    cudaStream_t stream = ctx.stream();
+#define SSM_CONV_PAIR(NA, NB) ssm_conv_update_res_pair_f32<4, NA, NB><<<blocks, threads, 0, stream>>>(aa, nblk_a, ab)
+    switch (a.norm*3 + b.norm) {
+        case 0: SSM_CONV_PAIR(0, 0); break;
+        case 1: SSM_CONV_PAIR(0, 1); break;
+        case 2: SSM_CONV_PAIR(0, 2); break;
+        case 3: SSM_CONV_PAIR(1, 0); break;
+        case 4: SSM_CONV_PAIR(1, 1); break;
+        case 5: SSM_CONV_PAIR(1, 2); break;
+        case 6: SSM_CONV_PAIR(2, 0); break;
+        case 7: SSM_CONV_PAIR(2, 1); break;
+        case 8: SSM_CONV_PAIR(2, 2); break;
+    }
+#undef SSM_CONV_PAIR
+    return true;
 }

@@ -1,5 +1,6 @@
 #include "unary.cuh"
 #include "convert.cuh"
+#include "quantize.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -743,6 +744,62 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (float *) mul_node->data, k, nc,
                              unary_stride / sizeof(float), other_stride / sizeof(float), stream);
     }
+}
+
+// the F32 unary * mul, and its q8_1 blocks for mul_mat_vec_q: rows of ne0_padded values (zeros past nc), each warp one block,
+// quantized as quantize_q8_1 does
+template <float (*op)(float)>
+static __global__ void unary_gated_q8_1_kernel(const float * x, const float * g, float * dst, block_q8_1 * y,
+        const int64_t nc, const int64_t o0, const int64_t o1, const int64_t ne0_padded) {
+    const int64_t i0 = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    const int64_t i1 = blockIdx.y;
+    if (i0 >= ne0_padded) {
+        return;
+    }
+    float v = 0.0f;
+    if (i0 < nc) {
+        v = op(x[i1*o0 + i0]) * g[i1*o1 + i0];
+        dst[i1*nc + i0] = v;
+    }
+    float amax = warp_reduce_max<QK8_1>(fabsf(v));
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int  sum = warp_reduce_sum<QK8_1>((int) q);
+
+    const int64_t i_cont = i1*ne0_padded + i0;
+    y[i_cont / QK8_1].qs[i_cont % QK8_1] = q;
+    if (i_cont % QK8_1 == 0) {
+        y[i_cont / QK8_1].ds = make_half2(d, d * sum);
+    }
+}
+
+bool ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        void * q8, int64_t ne0_padded) {
+    const ggml_tensor * unary_src = unary_node->src[0];
+    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+    if (unary_src->type != GGML_TYPE_F32 || other_src->type != GGML_TYPE_F32 || mul_node->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(mul_node) || !ggml_is_contiguous_1(unary_src) || !ggml_is_contiguous_1(other_src) ||
+            unary_src->nb[0] != sizeof(float) || other_src->nb[0] != sizeof(float) || !ggml_are_same_shape(unary_src, other_src) ||
+            ggml_nrows(mul_node) != mul_node->ne[1] || ne0_padded % CUDA_QUANTIZE_BLOCK_SIZE != 0) {
+        return false;
+    }
+    const int64_t nc = unary_src->ne[0];
+    const dim3 blocks(ne0_padded / CUDA_QUANTIZE_BLOCK_SIZE, mul_node->ne[1], 1);
+    const float * x = (const float *) unary_src->data, * g = (const float *) other_src->data;
+    const int64_t o0 = unary_src->nb[1]/sizeof(float), o1 = other_src->nb[1]/sizeof(float);
+    float * dst = (float *) mul_node->data;
+    cudaStream_t stream = ctx.stream();
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            unary_gated_q8_1_kernel<op_silu><<<blocks, CUDA_QUANTIZE_BLOCK_SIZE, 0, stream>>>(x, g, dst, (block_q8_1 *) q8, nc, o0, o1, ne0_padded);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            unary_gated_q8_1_kernel<op_sigmoid><<<blocks, CUDA_QUANTIZE_BLOCK_SIZE, 0, stream>>>(x, g, dst, (block_q8_1 *) q8, nc, o0, o1, ne0_padded);
+            break;
+        default:
+            return false;
+    }
+    return true;
 }
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
