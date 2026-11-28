@@ -1506,7 +1506,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
 
-    res &= by_pos == (cparams.flash_attn && params.ubatch.n_tokens > 16);
+    res &= by_pos == (cparams.flash_attn && cparams.fa_pos_bias && params.ubatch.n_tokens > 16);
     const int64_t tail = pos_mask ? 1 : 0;
     if (by_pos) {
         res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv() + params.ubatch.n_tokens/self_rel_pos->ne[1] + tail;
@@ -4469,7 +4469,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
     // prefill with flash attention: positions only, the distance matrix would be n_kv x n_tokens
-    inp->by_pos = cparams.flash_attn && ubatch.n_tokens > 16;
+    inp->by_pos = cparams.flash_attn && cparams.fa_pos_bias && ubatch.n_tokens > 16;
     // several sequences in one stream (a unified cache) need the mask to keep them apart
     inp->pos_mask = inp->by_pos && !(cparams.kv_unified && cparams.n_seq_max > 1);
     if (inp->by_pos) {

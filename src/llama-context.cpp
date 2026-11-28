@@ -160,6 +160,37 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// a flash attention node with a positional bias, in the shape of a prefill ubatch, asked of the device of every attention
+// layer: a device without it (the CPU, older GPUs, quantized caches) takes the materialized bias instead
+static bool llama_fa_pos_bias_supported(const llama_model & model, bool offload_kqv, ggml_type type_k, ggml_type type_v) {
+    const auto & hparams = model.hparams;
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const int64_t n_kv = 256, n_tokens = 32;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const int64_t n_head = hparams.n_head(il), n_head_kv = hparams.n_head_kv(il);
+        if (n_head == 0 || n_head_kv == 0) {
+            continue;
+        }
+        ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_head_k(il), n_tokens, n_head, 1);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx.get(), type_k, hparams.n_embd_head_k(il), n_kv, n_head_kv, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx.get(), type_v, hparams.n_embd_head_v(il), n_kv, n_head_kv, 1);
+        ggml_tensor * mask  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_kv, n_tokens, 1, 1);
+        ggml_tensor * table = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, 8, n_head, n_tokens);
+        ggml_tensor * pos   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv + n_tokens, 1);
+        ggml_tensor * fa    = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_positional_bias(fa, table, pos);
+        ggml_backend_dev_t dev = offload_kqv ? model.dev_layer(il) : dev_cpu;
+        if (!dev || !ggml_backend_dev_supports_op(dev, fa)) {
+            LLAMA_LOG_INFO("%s: layer %u on %s: no flash attention with a positional bias, the bias is materialized\n",
+                    __func__, il, dev ? ggml_backend_dev_name(dev) : "none");
+            return false;
+        }
+    }
+    return true;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -536,6 +567,8 @@ llama_context::llama_context(
                     ggml_backend_buffer_get_size(buf_output.get()) / 1024.0 / 1024.0);
         }
     }
+
+    cparams.fa_pos_bias = !hparams.vocab_only && llama_fa_pos_bias_supported(model, cparams.offload_kqv, params.type_k, params.type_v);
 
     // init the memory module
     if (!hparams.vocab_only) {
