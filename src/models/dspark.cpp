@@ -486,6 +486,16 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
     ggml_tensor * cur = build_layers(inp_tokens);
 
+    // a draft with the rnn head decodes its blocks with their state; only the worst-case graph reserved at ubatch size
+    // has none: its lm head takes as many rows as the sequences may output, or the full-vocabulary logits of a whole
+    // ubatch (~1.6 GB per 1024 tokens) would size the compute buffer (the injections that make the ubatch large have none)
+    if (hparams.dspark_f_rnn && !rnn_state) {
+        const int64_t n_rows = std::min<int64_t>(n_tokens, (int64_t) cparams.n_outputs_max_per_seq*ubatch.n_seqs_unq);
+        if (n_rows < n_tokens) {
+            cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_rows, cur->nb[1], 0);
+        }
+    }
+
     build_logits(cur);
 
     // bias the draft logits with the Markov head
