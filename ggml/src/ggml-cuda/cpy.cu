@@ -176,6 +176,43 @@ static __global__ void cpy_q_f32(const char * cx, char * cdst, const int64_t ne,
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
+template<typename T>
+static __global__ void cpy_rows_d2d(const char * src, char * dst, const int64_t spitch, const int64_t dpitch,
+        const int64_t width, const int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t r = i / width, c = i % width;
+        *((T *) (dst + r*dpitch) + c) = *((const T *) (src + r*spitch) + c);
+    }
+}
+
+// the WSL2 driver 610.47 segfaults in cudaGraphExecUpdate on a graph of kernel nodes and several large device to device memcpy
+// nodes whose addresses changed since the instantiation (reproduced without ggml), so captured copies are kernels
+void ggml_cuda_memcpy_2d_d2d(void * dst, size_t dpitch, const void * src, size_t spitch, size_t width, size_t height, cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusActive) {
+        if (height == 1) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, width, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+    if (width == 0 || height == 0) {
+        return;
+    }
+    const bool vec = ((uintptr_t) dst | (uintptr_t) src | dpitch | spitch | width) % sizeof(int4) == 0;
+    const int64_t w = vec ? width/sizeof(int4) : width;
+    const int64_t n = w*(int64_t) height;
+    const int     nb = (int) std::min<int64_t>((n + 255)/256, 65536);
+    if (vec) {
+        cpy_rows_d2d<int4><<<nb, 256, 0, stream>>>((const char *) src, (char *) dst, spitch, dpitch, w, n);
+    } else {
+        cpy_rows_d2d<char><<<nb, 256, 0, stream>>>((const char *) src, (char *) dst, spitch, dpitch, w, n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template<typename src_t, typename dst_t>
 static __global__ void cpy_scalar_contiguous(const char * cx, char * cdst, const int64_t ne) {
     const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
@@ -472,11 +509,10 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         } else
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
         {
-            CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
+            ggml_cuda_memcpy_2d_d2d(src1_ddc, 0, src0_ddc, 0, ggml_nbytes(src0), 1, main_stream);
         }
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
-        CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
-                                     mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+        ggml_cuda_memcpy_2d_d2d(src1_ddc, mc_dpitch, src0_ddc, mc_spitch, mc_width, mc_height, main_stream);
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
