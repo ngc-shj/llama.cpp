@@ -5785,7 +5785,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 if (ins[k].buffer && ggml_cuda_tensors_overlap(m.out, &ins[k])) {
                     GGML_ASSERT(ggml_is_contiguous(&ins[k]));
                     moved[k].alloc(ggml_nbytes(&ins[k]));
-                    CUDA_CHECK(cudaMemcpyAsync(moved[k].get(), ins[k].data, ggml_nbytes(&ins[k]), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                    ggml_cuda_memcpy_2d_d2d(moved[k].get(), 0, ins[k].data, 0, ggml_nbytes(&ins[k]), 1, cuda_ctx->stream());
                     ins[k].data = moved[k].get();
                 }
             }

@@ -1,4 +1,5 @@
 #include "rel-bias-mask.cuh"
+#include "cpy.cuh"
 
 // the attention mask with a relative-position bias gathered from a per-query table, in F16:
 //   out[kv, t, h, s] = mask[kv, t, s] + table[idx[kv, q], h, q] - sinks[h, q]      q = s*n_t + t
@@ -109,12 +110,12 @@ void ggml_cuda_op_rel_bias_table_f16(ggml_backend_cuda_context & ctx,
     ggml_cuda_pool_alloc<char> r_copy(ctx.pool()), s_copy(ctx.pool());
     if (overlaps(r, r_span)) {
         r_copy.alloc(r_span);
-        CUDA_CHECK(cudaMemcpyAsync(r_copy.get(), r_data, r_span, cudaMemcpyDeviceToDevice, ctx.stream()));
+        ggml_cuda_memcpy_2d_d2d(r_copy.get(), 0, r_data, 0, r_span, 1, ctx.stream());
         r_data = r_copy.get();
     }
     if (overlaps(sinks, s_span)) {
         s_copy.alloc(s_span);
-        CUDA_CHECK(cudaMemcpyAsync(s_copy.get(), s_data, s_span, cudaMemcpyDeviceToDevice, ctx.stream()));
+        ggml_cuda_memcpy_2d_d2d(s_copy.get(), 0, s_data, 0, s_span, 1, ctx.stream());
         s_data = s_copy.get();
     }
 

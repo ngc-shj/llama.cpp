@@ -1,4 +1,5 @@
 #include "ssm-conv-update.cuh"
+#include "cpy.cuh"
 
 // causal conv with its state update and a scaled residual, for few tokens per sequence:
 //   x     = concat(past, cur^T)              past [d_conv - 1, nr, n_s], cur^T [n_t, nr, n_s]
@@ -252,7 +253,7 @@ void ggml_cuda_op_ssm_conv_update_res(ggml_backend_cuda_context & ctx,
     const char * out_hi = out_lo + ggml_nbytes(out);
     if (by_token && out_lo < cur_data + span && cur_data < out_hi) {
         cur_copy.alloc(span);
-        CUDA_CHECK(cudaMemcpyAsync(cur_copy.get(), cur_data, span, cudaMemcpyDeviceToDevice, stream));
+        ggml_cuda_memcpy_2d_d2d(cur_copy.get(), 0, cur_data, 0, span, 1, stream);
         cur_data = cur_copy.get();
     }
 

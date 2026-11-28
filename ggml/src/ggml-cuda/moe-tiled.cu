@@ -1,4 +1,5 @@
 #include "moe-tiled.cuh"
+#include "cpy.cuh"
 #include <type_traits>
 #include "mmid.cuh"
 
@@ -443,7 +444,7 @@ void ggml_cuda_mul_mat_id_tiled(ggml_backend_cuda_context & ctx, const ggml_tens
             const size_t n1 = ggml_nbytes(src1), nd = ggml_nbytes(dst);
             if (d0 < src1_d + n1 && src1_d < d0 + nd) {
                 src1_copy.alloc(n1);
-                CUDA_CHECK(cudaMemcpyAsync(src1_copy.get(), src1_d, n1, cudaMemcpyDeviceToDevice, stream));
+                ggml_cuda_memcpy_2d_d2d(src1_copy.get(), 0, src1_d, 0, n1, 1, stream);
                 src1_d = src1_copy.get();
             }
         }
