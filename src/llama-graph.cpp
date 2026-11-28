@@ -3220,6 +3220,21 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (fa_bias_table) {
             if (fa_bias_by_pos) {
                 ggml_flash_attn_ext_add_positional_bias(cur, fa_bias_table, fa_bias_idx);
+                if (((const int32_t *) cur->op_params)[6] != 0) {
+                    // the mask comes from the positions and the kernel reads only the shape of the mask tensor: a view
+                    // of the (F16) K cache through zero strides, so that the dense input mask (n_kv x n_tokens, 512 MiB
+                    // at 128k context and ubatch 2048) is neither allocated nor uploaded every ubatch; the shape and
+                    // strides are set on a one-row view, as ggml_view_4d checks the size as if contiguous
+                    const ggml_tensor * dense = cur->src[3];
+                    ggml_tensor * kc = cur->src[1];
+                    GGML_ASSERT(kc->type == GGML_TYPE_F16 && ggml_nelements(kc) >= dense->ne[0]);
+                    ggml_tensor * mask = ggml_view_1d(ctx0, kc, dense->ne[0], 0);
+                    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                        mask->ne[d] = dense->ne[d];
+                        mask->nb[d] = 0;
+                    }
+                    cur->src[3] = mask;
+                }
             } else {
                 ggml_flash_attn_ext_add_indexed_bias(cur, fa_bias_table, fa_bias_idx);
             }
