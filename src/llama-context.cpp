@@ -3073,6 +3073,16 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
+    // a DSpark draft with the rnn head decodes token batches of its blocks only (block_size rows per sequence); the
+    // batches beyond that are injections of target features, so the worst case of more rows is an injection graph and
+    // not the decoder over n_ubatch tokens (~300 MiB more at 2048, which would make a large draft ubatch not fit)
+    static float reserve_embd_dummy;
+    if (model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_f_rnn &&
+            n_tokens > model.hparams.dflash_block_size*cparams.n_seq_max) {
+        ubatch.token = nullptr;
+        ubatch.embd  = &reserve_embd_dummy;
+    }
+
     auto * res = gf_res_reserve.get();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
