@@ -5015,7 +5015,8 @@ struct ggml_cuda_depth_mix_match {
 
 // after a single-query depth mix ending at last: rms_norm(view of out) -> mul(w), out read by nothing else
 static void ggml_cuda_depth_mix_take_norm(const ggml_cgraph * cgraph, ggml_cuda_depth_mix_match & m) {
-    if (m.q->ne[1] != 1 || m.out->ne[2] != 1 || !ggml_node_has_n_uses(cgraph, m.last, 1)) {
+    // one query; several tokens go through the one-pass kernel, whose block holds the row of its token
+    if (m.q->ne[1] != 1 || !ggml_node_has_n_uses(cgraph, m.last, 1)) {
         return;
     }
     auto next = [cgraph](int j) {
@@ -5032,7 +5033,7 @@ static void ggml_cuda_depth_mix_take_norm(const ggml_cgraph * cgraph, ggml_cuda_
     if (nn->op != GGML_OP_RMS_NORM || (nn->src[0] != m.out && nn->src[0]->view_src != m.out) || mw->op != GGML_OP_MUL ||
             (mw->src[0] != nn && mw->src[1] != nn) || !ggml_node_has_n_uses(cgraph, i_n, 1) || w->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(w) || ggml_nelements(w) != m.out->ne[0] || !ggml_are_same_shape(mw, nn) ||
-            mw->type != GGML_TYPE_F32 || !ggml_is_contiguous(mw) || ggml_nelements(mw) != m.out->ne[0]) {
+            mw->type != GGML_TYPE_F32 || !ggml_is_contiguous(mw) || ggml_nelements(mw) != m.out->ne[0]*m.out->ne[2]) {
         return;
     }
     for (const ggml_tensor * t : { m.stack, m.q, w }) {

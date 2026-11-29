@@ -164,7 +164,8 @@ static __global__ void __launch_bounds__(DEPTH_MIX2_THREADS) depth_mix2_f32(
         const int64_t x_nbt, const int64_t xn_out_nbt, const int64_t xn_in_nbt,
         const char * __restrict__ stack, const int64_t stack_nb1, const int64_t stack_nb2,
         const char * __restrict__ q, const int64_t q_nb1, const float scale,
-        char * __restrict__ out, const int64_t out_nb1, const int64_t out_nb2, const int n) {
+        char * __restrict__ out, const int64_t out_nb1, const int64_t out_nb2, const int n,
+        const float * __restrict__ nw, const float neps, float * __restrict__ nout, const int64_t nout_nbt) {
     constexpr int NB = NB1 - 1, ND = NB1*NQ, NW = DEPTH_MIX2_THREADS/WARP_SIZE;
     __shared__ float red[NW][ND + 1];
     __shared__ float p[ND];
@@ -285,22 +286,49 @@ static __global__ void __launch_bounds__(DEPTH_MIX2_THREADS) depth_mix2_f32(
             ((float4 *) (out + iq*out_nb1))[i] = acc[iq];
         }
     }
+    // rms_norm -> mul(nw) of the result (one query): the block holds the whole row of its token
+    if (NQ == 1 && nw) {
+        float ss = 0.0f;
+        for (int i = tid; i < n4; i += DEPTH_MIX2_THREADS) {
+            const float4 v = ((const float4 *) out)[i];
+            ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) {
+            red[warp][0] = ss;
+        }
+        __syncthreads();
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            tot += red[w][0];
+        }
+        const float rn = rsqrtf(tot/n + neps);
+        float4 * no = (float4 *) ((char *) nout + t*nout_nbt);
+        for (int i = tid; i < n4; i += DEPTH_MIX2_THREADS) {
+            const float4 v = ((const float4 *) out)[i];
+            const float4 w = ((const float4 *) nw)[i];
+            no[i] = make_float4(v.x*rn*w.x, v.y*rn*w.y, v.z*rn*w.z, v.w*rn*w.w);
+        }
+    }
 }
 
 // the one-pass kernel for nb + 1 <= 16 blocks and nq <= 3 queries without the norm of the result, else false
 static bool depth_mix2_launch(cudaStream_t stream, const int n_t, const int nb, const int nq,
         const float * x, const float eps, float * xn_out, const float * xn_in, const int64_t x_nbt, const int64_t xn_out_nbt,
         const int64_t xn_in_nbt, const char * stack, const int64_t stack_nb1, const int64_t stack_nb2,
-        const char * q, const int64_t q_nb1, const float scale, char * out, const int64_t out_nb1, const int64_t out_nb2, const int n) {
+        const char * q, const int64_t q_nb1, const float scale, char * out, const int64_t out_nb1, const int64_t out_nb2, const int n,
+        const float * nw = nullptr, const float neps = 0.0f, float * nout = nullptr, const int64_t nout_nbt = 0) {
     const bool aligned = n % 4 == 0 && stack_nb1 % 16 == 0 && stack_nb2 % 16 == 0 && q_nb1 % 16 == 0 && out_nb1 % 16 == 0 &&
         out_nb2 % 16 == 0 && x_nbt % 16 == 0 && xn_out_nbt % 16 == 0 && xn_in_nbt % 16 == 0 &&
         uintptr_t(stack) % 16 == 0 && uintptr_t(q) % 16 == 0 && uintptr_t(out) % 16 == 0 &&
         uintptr_t(x) % 16 == 0 && uintptr_t(xn_out) % 16 == 0 && uintptr_t(xn_in) % 16 == 0;
-    if (!aligned || nb + 1 > 16 || nq < 1 || nq > 3) {
+    if (!aligned || nb + 1 > 16 || nq < 1 || nq > 3 || (nout && (nq != 1 || nout_nbt % 16 != 0 ||
+            uintptr_t(nout) % 16 != 0 || uintptr_t(nw) % 16 != 0))) {
         return false;
     }
 #define DM2(NB1, NQ) depth_mix2_f32<NB1, NQ><<<n_t, DEPTH_MIX2_THREADS, 0, stream>>>(x, eps, xn_out, xn_in, x_nbt, xn_out_nbt, \
-        xn_in_nbt, stack, stack_nb1, stack_nb2, q, q_nb1, scale, out, out_nb1, out_nb2, n)
+        xn_in_nbt, stack, stack_nb1, stack_nb2, q, q_nb1, scale, out, out_nb1, out_nb2, n, nw, neps, nout, nout_nbt)
 #define DM2_NB(NQ) switch (nb + 1) { \
         case  1: DM2( 1, NQ); break; case  2: DM2( 2, NQ); break; case  3: DM2( 3, NQ); break; case  4: DM2( 4, NQ); break; \
         case  5: DM2( 5, NQ); break; case  6: DM2( 6, NQ); break; case  7: DM2( 7, NQ); break; case  8: DM2( 8, NQ); break; \
@@ -332,19 +360,20 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx,
     const float scale = ggml_get_op_params_f32(softmax, 0);
 
     const int n_t = (int) out->ne[2];
-    GGML_ASSERT(!nout || n_t == 1);
 
     // the norm read by nothing after the mix may share memory with out (the allocator frees it at the concat):
     // the blocks of the other tokens would write it over their outputs, so it is not written then
     const char * norm_lo = (const char *) norm->data, * out_lo = (const char *) out->data;
     const bool write_norm = norm_lo + ggml_nbytes(norm) <= out_lo || out_lo + ggml_nbytes(out) <= norm_lo;
 
-    if (!nout && depth_mix2_launch(ctx.stream(), n_t, nb, nq, (const float *) x->data, eps,
+    if ((!nout || n_t > 1) && depth_mix2_launch(ctx.stream(), n_t, nb, nq, (const float *) x->data, eps,
             write_norm ? (float *) norm->data : nullptr, nullptr, x->nb[2], norm->nb[2], 0,
             (const char *) stack->data, stack->nb[1], stack->nb[2], (const char *) q->data, q->nb[1], scale,
-            (char *) out->data, out->nb[1], out->nb[2], n)) {
+            (char *) out->data, out->nb[1], out->nb[2], n,
+            nw ? (const float *) nw->data : nullptr, neps, nout ? (float *) nout->data : nullptr, nout ? nout->nb[1] : 0)) {
         return;
     }
+    GGML_ASSERT(!nout || n_t == 1);
     const size_t smem = (2*n + 32 + (nb + 1)*nq)*sizeof(float);
     depth_mix_f32<<<n_t, DEPTH_MIX_THREADS, smem, ctx.stream()>>>(
         (const float *) x->data, eps, write_norm ? (float *) norm->data : nullptr, nullptr,
@@ -369,6 +398,11 @@ void ggml_cuda_op_depth_mix_normed(ggml_backend_cuda_context & ctx,
     const float scale = ggml_get_op_params_f32(softmax, 0);
 
     const int n_t = (int) out->ne[2];
+    if (n_t > 1 && nout && depth_mix2_launch(ctx.stream(), n_t, nb, nq, nullptr, 0.0f, nullptr, (const float *) xn->data,
+            0, 0, xn->nb[2], (const char *) stack->data, stack->nb[1], stack->nb[2], (const char *) q->data, q->nb[1], scale,
+            (char *) out->data, out->nb[1], out->nb[2], n, (const float *) nw->data, neps, (float *) nout->data, nout->nb[1])) {
+        return;
+    }
     GGML_ASSERT(!nout || n_t == 1);
 
     const size_t smem = (2*n + 32 + (nb + 1)*nq)*sizeof(float);
