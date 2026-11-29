@@ -208,6 +208,10 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    // false when process() reads the target batch only on the device (ordered by events), so it may be queued before
+    // the outputs of that batch are read back
+    virtual bool process_reads_host() const { return true; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1160,6 +1164,10 @@ public:
             llama_sampler_free(backend_chains[seq_id]);
         }
         backend_chains.clear();
+    }
+
+    bool process_reads_host() const override {
+        return !use_dev_features;
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -3577,6 +3585,18 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+}
+
+bool common_speculative_process_on_device(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->process_reads_host()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
