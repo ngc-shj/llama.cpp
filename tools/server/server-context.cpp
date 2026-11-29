@@ -4462,8 +4462,10 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // break at the last user message, or at user messages at least min step past the last checkpoint.
+                        // not in the first few hundred tokens: re-processing those costs less than the extra short batch
+                        // that the break makes every request (~27 ms for a 3-token batch on a 24 GB 4090 with a 13B MoE)
+                        if (do_checkpoint && slot.prompt.n_tokens() >= 512 && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
