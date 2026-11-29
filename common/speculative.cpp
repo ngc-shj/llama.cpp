@@ -1142,7 +1142,8 @@ protected:
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
-    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    // n_after: the rows of the sequence that this process() call injects after the chunk
+    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/, int32_t /*n_after*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1245,7 +1246,7 @@ public:
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
-                    store_context_features(seq_id, n_chunk);
+                    store_context_features(seq_id, n_chunk, n_rows - offset - n_chunk);
                     continue;
                 }
 
@@ -1276,7 +1277,7 @@ public:
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
-                store_context_features(seq_id, n_chunk);
+                store_context_features(seq_id, n_chunk, n_rows - offset - n_chunk);
             }
         }
 
@@ -1436,8 +1437,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
-        if (!has_markov_context) {
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t n_after) override {
+        // the later rows rewrite every slot of the ring: skip reading the state, which waits for the draft
+        if (!has_markov_context || n_after >= (int32_t) ctx_rows) {
             return;
         }
         const float * state = llama_get_embeddings_nextn(params.ctx_dft);
@@ -1820,7 +1822,7 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t /*n_after*/) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
         if (projected) {
