@@ -1144,6 +1144,8 @@ protected:
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     // n_after: the rows of the sequence that this process() call injects after the chunk
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/, int32_t /*n_after*/) {}
+    // called before each injection, which replaces h_nextn; n_rows: the rows of the sequence from this one on
+    virtual void before_inject(llama_seq_id /*seq_id*/, int32_t /*n_rows*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1229,6 +1231,8 @@ public:
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                before_inject(seq_id, n_rows - offset);
 
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
@@ -1437,25 +1441,49 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t n_after) override {
-        // the later rows rewrite every slot of the ring: skip reading the state, which waits for the draft
-        if (!has_markov_context || n_after >= (int32_t) ctx_rows) {
+    // the rows of h_nextn from the last injection still to be read into the ring: the read waits for the draft, so it
+    // is done when the draft needs them, and skipped when a later injection rewrites every slot of the ring first
+    llama_seq_id ctx_pending_seq = -1;
+    std::vector<std::pair<int32_t, llama_pos>> ctx_pending_rows; // h_nextn row, position
+
+    void ctx_flush() {
+        if (ctx_pending_seq < 0) {
             return;
         }
+        const llama_seq_id seq_id = ctx_pending_seq;
+        ctx_pending_seq = -1;
         const float * state = llama_get_embeddings_nextn(params.ctx_dft);
         if (!state) {
             return;
         }
-        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
-        for (int32_t i = 0; i < n_chunk; ++i) {
-            const llama_pos pos = batch_inject.tokens[i].pos[0];
-            if (pos < pos_min) {
-                continue;
-            }
+        for (const auto & [i, pos] : ctx_pending_rows) {
             const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
             std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
             ctx_pos[slot] = pos;
         }
+    }
+
+    void before_inject(llama_seq_id seq_id, int32_t n_rows) override {
+        if (ctx_pending_seq == seq_id && n_rows >= (int32_t) ctx_rows) {
+            ctx_pending_seq = -1;
+        }
+        ctx_flush();
+    }
+
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t n_after) override {
+        // the later rows rewrite every slot of the ring
+        if (!has_markov_context || n_after >= (int32_t) ctx_rows) {
+            return;
+        }
+        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+        ctx_pending_rows.clear();
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            const llama_pos pos = batch_inject.tokens[i].pos[0];
+            if (pos >= pos_min) {
+                ctx_pending_rows.emplace_back(i, pos);
+            }
+        }
+        ctx_pending_seq = seq_id;
     }
 
     // context state of the token before the block, nullptr if it was not injected
@@ -1479,6 +1507,8 @@ public:
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        ctx_flush();
 
         batch.clear();
 
