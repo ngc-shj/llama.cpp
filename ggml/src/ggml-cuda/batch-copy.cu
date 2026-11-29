@@ -88,16 +88,26 @@ struct ggml_cuda_batch_copy_mapping {
 // large transfers through two pinned staging buffers made once per device: DMA into (or out of) one while the CPU copies
 // the other. Registering the caller's pageable span instead is slow on WSL2 (~0.3 GB/s into registered memory, and
 // ~150 ms to unregister 160 MiB), against ~3 GB/s for memory pinned at allocation
-static constexpr size_t GGML_CUDA_STAGE_BYTES = 32u << 20;
+static constexpr size_t GGML_CUDA_STAGE_BYTES = 4u << 20;
 
 static bool ggml_cuda_copy_tensor_n_staged(int device, bool to_host,
         const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
         const size_t * sizes, size_t n_tensors) {
-    static std::mutex mutex;
-    static char *      stage[GGML_CUDA_MAX_DEVICES][2] = {};
-    static cudaEvent_t done [GGML_CUDA_MAX_DEVICES][2] = {};
+    // two sets, so a copy on one thread does not wait for one in the background (a deferred state copy) to finish
+    static std::mutex  mutexes  [2];
+    static char *      stage_set[2][GGML_CUDA_MAX_DEVICES][2] = {};
+    static cudaEvent_t done_set [2][GGML_CUDA_MAX_DEVICES][2] = {};
 
-    std::lock_guard<std::mutex> lock(mutex);
+    int set = 0;
+    if (!mutexes[0].try_lock()) {
+        set = mutexes[1].try_lock() ? 1 : 0;
+        if (set == 0) {
+            mutexes[0].lock();
+        }
+    }
+    std::lock_guard<std::mutex> lock(mutexes[set], std::adopt_lock);
+    auto & stage = stage_set[set];
+    auto & done  = done_set[set];
     ggml_cuda_set_device(device);
     if (stage[device][0] == nullptr) {
         for (int b = 0; b < 2; ++b) {
