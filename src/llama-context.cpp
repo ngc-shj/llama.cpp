@@ -672,7 +672,21 @@ llama_context::llama_context(
     }
 }
 
+void llama_context::state_defer(std::function<void()> job) {
+    state_wait();
+    state_job_ubatch = false;
+    state_job = std::thread(std::move(job));
+}
+
+void llama_context::state_wait() const {
+    if (state_job.joinable()) {
+        state_job.join();
+    }
+    state_job_ubatch = false;
+}
+
 llama_context::~llama_context() {
+    state_wait();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -1857,6 +1871,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (state_job_ubatch) {
+        state_wait();
+    }
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1914,6 +1931,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    state_job_ubatch = state_job.joinable();
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3324,31 +3342,34 @@ private:
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, llama_context * defer_ctx = nullptr) : ptr(p), base_ptr(p), buf_size(len), defer_ctx(defer_ctx) {}
 
     ~llama_io_write_host() {
-        if (winfos.empty()) {
-            return;
-        }
-
-        std::vector<ggml_tensor *> tensors;
-        std::vector<size_t> offsets;
-        std::vector<size_t> sizes;
-        std::vector<size_t> data_offsets;
-        tensors.reserve(winfos.size());
-        offsets.reserve(winfos.size());
-        sizes.reserve(winfos.size());
-        data_offsets.reserve(winfos.size());
-
+        // the deferrable reads go to a background job of the context, the others are done now
+        struct reads {
+            std::vector<const ggml_tensor *> tensors;
+            std::vector<size_t> offsets, sizes, data_offsets;
+        } now, later;
         for (const auto & winfo : winfos) {
-            tensors.push_back(winfo.tensor);
-            offsets.push_back(winfo.offset);
-            sizes.push_back(winfo.size);
-            data_offsets.push_back(winfo.data_offset);
+            reads & r = winfo.defer ? later : now;
+            r.tensors.push_back(winfo.tensor);
+            r.offsets.push_back(winfo.offset);
+            r.sizes.push_back(winfo.size);
+            r.data_offsets.push_back(winfo.data_offset);
         }
+        if (!now.tensors.empty()) {
+            ggml_backend_tensor_get_n(now.tensors.data(), base_ptr, now.offsets.data(), now.sizes.data(), now.data_offsets.data(), now.tensors.size());
+        }
+        if (!later.tensors.empty()) {
+            uint8_t * base = base_ptr;
+            defer_ctx->state_defer([later = std::move(later), base]() {
+                ggml_backend_tensor_get_n(later.tensors.data(), base, later.offsets.data(), later.sizes.data(), later.data_offsets.data(), later.tensors.size());
+            });
+        }
+    }
 
-        std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+    void set_deferrable(bool deferrable) override {
+        this->deferrable = deferrable && defer_ctx != nullptr;
     }
 
     void write(const void * src, size_t size) override {
@@ -3367,7 +3388,7 @@ public:
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, deferrable});
 
         ptr += size;
         size_written += size;
@@ -3384,11 +3405,15 @@ private:
     size_t buf_size = 0;
     size_t size_written = 0;
 
+    llama_context * defer_ctx = nullptr;
+    bool deferrable = false;
+
     struct write_info {
         ggml_tensor * tensor;
         size_t data_offset;
         size_t size;
         size_t offset;
+        bool defer;
     };
     std::vector<write_info> winfos;
 };
@@ -3885,7 +3910,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        io = std::make_unique<llama_io_write_host>(dst, size, (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) ? this : nullptr);
     }
 
     try {
@@ -4074,6 +4099,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    state_wait();
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -4094,6 +4120,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    state_wait();
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4120,6 +4147,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_wait();
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4128,6 +4156,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_wait();
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -4787,6 +4816,9 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
         return nullptr;
     }
 
+    // the caller may change the cells a background state copy still reads
+    ctx->state_wait();
+
     return ctx->get_memory();
 }
 
@@ -5053,6 +5085,10 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     return ctx->state_seq_get_size(seq_id, flags);
+}
+
+void llama_state_seq_wait(llama_context * ctx) {
+    ctx->state_wait();
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {

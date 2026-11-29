@@ -935,7 +935,15 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// Copies the KV cells of the sequence in the background (the recurrent state before the call returns): the destination is
+// complete once llama_state_seq_wait() returns, which a decode after the next one, llama_get_memory() and the state
+// functions call first. The KV cells read are those the next ubatch still attends to, so it does not overwrite them.
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC 8
+
     typedef uint32_t llama_state_seq_flags;
+
+    // waits for the copies started with LLAMA_STATE_SEQ_FLAGS_ASYNC
+    LLAMA_API void llama_state_seq_wait(struct llama_context * ctx);
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,

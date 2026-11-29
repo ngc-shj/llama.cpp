@@ -17,6 +17,10 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // the tensor writes until set_deferrable(false) read data that the next ubatch does not change (the KV cells of a
+    // sequence), so an asynchronous writer may complete them after the state call returns
+    virtual void set_deferrable(bool) {}
+
     void write_string(const std::string & str);
 };
 

@@ -10,6 +10,9 @@
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
+
+#include <functional>
+#include <thread>
 #include "ggml-opt.h"
 
 #include <array>
@@ -43,6 +46,13 @@ struct llama_memory_buffer {
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_context {
+    // a state copy finishing in the background (LLAMA_STATE_SEQ_FLAGS_ASYNC), and whether a ubatch ran since it started:
+    // the ubatch after that may overwrite the cells it reads
+    void state_defer(std::function<void()> job);
+    void state_wait() const;
+    mutable std::thread state_job;
+    mutable bool        state_job_ubatch = false;
+
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,

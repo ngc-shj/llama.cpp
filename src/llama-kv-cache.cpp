@@ -2320,7 +2320,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
+        io.set_deferrable(true);
         state_write_data(io, cr);
+        io.set_deferrable(false);
     }
 }
 
