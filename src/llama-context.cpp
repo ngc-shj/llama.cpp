@@ -2372,9 +2372,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
+        // a device-side wait on CUDA: the host goes on to the next target batch while this one runs. Metal waits on the
+        // host, as a device-side wait stalls its queue for the whole target batch and trips the command buffer timeout
+        const bool device_wait = inject_backend &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(inject_src->layer_inp_dev_dev)), "CUDA") == 0;
+        if (device_wait) {
+            ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+        } else if (inject_backend) {
             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
         } else {
             inject_src->synchronize();
