@@ -1335,8 +1335,29 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
 };
 
+// large blocks for sequence state data: freed blocks are kept for reuse, as a fresh allocation of a checkpoint
+// (~160 MiB) is faulted in and zeroed by the kernel while the state is written into it
+void * common_state_block_alloc(size_t n);
+void   common_state_block_free(void * p, size_t n);
+
+template <typename T>
+struct common_state_allocator : common_no_init_allocator<T> {
+    template <typename U> struct rebind { using other = common_state_allocator<U>; };
+
+    common_state_allocator() = default;
+    template <typename U> common_state_allocator(const common_state_allocator<U> &) {}
+
+    T *  allocate(size_t n)             { return (T *) common_state_block_alloc(n * sizeof(T)); }
+    void deallocate(T * p, size_t n)    { common_state_block_free(p, n * sizeof(T)); }
+};
+
+template <typename T, typename U>
+bool operator==(const common_state_allocator<T> &, const common_state_allocator<U> &) { return true; }
+template <typename T, typename U>
+bool operator!=(const common_state_allocator<T> &, const common_state_allocator<U> &) { return false; }
+
 // sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+using common_state_data = std::vector<uint8_t, common_state_allocator<uint8_t>>;
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;
