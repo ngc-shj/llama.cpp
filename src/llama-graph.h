@@ -147,6 +147,8 @@ public:
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
 
+    bool tokens_dev = false; // tokens is a view of another context's token device buffer, not an input
+
     float scale_tok = 1.0f;
 
     const int64_t n_embd = 0;
@@ -884,6 +886,9 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * tok_src       = nullptr; // ctx_tokens_src's token device buffer (read), see llama_set_tokens_dev_next()
+    ggml_tensor * tok_dev_out   = nullptr; // own token device buffer (write), see llama_set_tokens_dev()
+    int32_t       tok_dev_skip  = 0;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -981,6 +986,9 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            tok_src       == other.tok_src       &&
+            tok_dev_out   == other.tok_dev_out   &&
+            tok_dev_skip  == other.tok_dev_skip  &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1170,6 +1178,9 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * tok_src;
+    ggml_tensor * tok_dev_out;
+    int32_t       tok_dev_skip;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

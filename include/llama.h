@@ -1239,6 +1239,22 @@ extern "C" {
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
 
+    // Keep the backend-sampled token of every output row in a device buffer: row i is output i of the last decode,
+    // written by the graph for the outputs from n_skip on (the rows before are the host's, llama_set_tokens_dev_rows()).
+    // Returns false if the context has no device for it.
+    LLAMA_API bool llama_set_tokens_dev(struct llama_context * ctx, bool value, int32_t n_skip);
+    // Overwrite rows of that buffer, ordered after the last decode
+    LLAMA_API bool llama_set_tokens_dev_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const llama_token * data);
+    // Read token ids from the token device buffer of ctx_src (see llama_set_tokens_dev()) when asked by llama_set_tokens_dev_next().
+    // Returns whether this context can, i.e. a device that reads the buffer also reads the token embeddings.
+    LLAMA_API bool llama_set_ctx_tokens_src(struct llama_context * ctx, struct llama_context * ctx_src);
+    // The next decode takes the ids of its n_tokens tokens from rows [0, n_tokens) of ctx_src's token device buffer,
+    // ordered after the decode that wrote them; the ids in the batch are ignored. The batch must fit one ubatch.
+    LLAMA_API void llama_set_tokens_dev_next(struct llama_context * ctx, int32_t n_tokens);
+    // With a token device buffer, read back only the backend-sampled token ids, in one copy from that buffer; the
+    // sampled logits, probs and candidates stay on the device. Each small copy costs device time between graphs.
+    LLAMA_API void llama_set_sampled_token_only(struct llama_context * ctx, bool value);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

@@ -301,6 +301,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    bool spec_deferred = false; // spec_draft holds placeholders until the draft is collected, see spec_collect()
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -3894,6 +3895,8 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        // spec_collect() puts the drafted tokens in with set_token(), which needs a text-only prompt
+                        common_speculative_get_draft_params(spec.get(), slot.id).allow_deferred = slot.mctx == nullptr;
 
                         drafting.push_back(&slot);
                     }
@@ -3912,6 +3915,8 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            slot.spec_deferred = common_speculative_get_draft_params(spec.get(), slot.id).deferred;
 
             slot.stats.n_draft_tokens += draft.size();
 
@@ -4638,6 +4643,21 @@ private:
         return true;
     }
 
+    // read a deferred draft back and put its tokens in place of the placeholders
+    void spec_collect(server_slot & slot, int32_t off) {
+        common_speculative_draft_collect(spec.get());
+        slot.spec_deferred = false;
+
+        const size_t n = slot.spec_draft.size();
+        GGML_ASSERT(slot.spec_i_batch.size() == n + 1 && slot.prompt.tokens.size() >= n);
+        const size_t base = slot.prompt.tokens.size() - n;
+        for (size_t i = 0; i < n; ++i) {
+            slot.prompt.tokens.set_token(base + i, slot.spec_draft[i]);
+            batch.tokens[slot.spec_i_batch[i + 1]].token = slot.spec_draft[i];
+        }
+        batch.render(off, batch.view.size());
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4678,8 +4698,28 @@ private:
         // device goes from the target batch to the draft without waiting for the host
         bool spec_queued = false;
         bool spec_ok     = true;
+        // a deferred draft is read on the device by this batch when it is the whole batch, otherwise read back first
+        server_slot * slot_deferred = nullptr;
+        for (auto & slot : slots) {
+            if (slot.spec_deferred) {
+                slot_deferred = &slot;
+            }
+        }
+        const bool tokens_dev = slot_deferred && off == 0 && batch.view.size() == (int32_t) slot_deferred->spec_draft.size() + 1 &&
+            !slot_deferred->spec_i_batch.empty() && slot_deferred->spec_i_batch[0] == 0;
+        if (slot_deferred && !tokens_dev) {
+            spec_collect(*slot_deferred, off);
+        }
+
         queue_tasks.yield_to_queue([&]() {
+            if (tokens_dev) {
+                llama_set_tokens_dev_next(ctx_tgt, batch.view.size());
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (tokens_dev) {
+                // the injection below reuses the draft context
+                spec_collect(*slot_deferred, off);
+            }
             if (ret == 0 && spec && common_speculative_process_on_device(spec.get())) {
                 spec_ok     = common_speculative_process(spec.get(), batch.view);
                 spec_queued = true;

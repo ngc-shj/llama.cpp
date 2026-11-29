@@ -214,6 +214,9 @@ struct common_speculative_impl {
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
+    // fill the results draft() left deferred
+    virtual void collect(common_speculative_draft_params_vec & /*dparams*/) {}
+
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
@@ -1401,6 +1404,40 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
+    // greedy draft tokens kept on the device for the verify (-1: not set up yet, 0: off, 1: on), and the draft
+    // whose tokens are still to be read back, see collect()
+    int          dev_tokens = -1;
+    llama_seq_id deferred_seq = -1;
+    int32_t      deferred_n_block = 0;
+
+    void dev_tokens_init() {
+        auto * ctx_dft = params.ctx_dft;
+        const char * env = getenv("LLAMA_SPEC_DEV_TOKENS");
+        dev_tokens = 0;
+        const bool want = use_dev_features && params.p_min <= 0.0f && !sample_from_anchor && (env == nullptr || atoi(env) != 0) &&
+            std::all_of(backend_chains.begin(), backend_chains.end(), [](llama_sampler * c) { return c != nullptr; });
+        // row 0 of the verify is the anchor the host writes, the graph writes the draft rows after it
+        if (want && llama_set_tokens_dev(ctx_dft, true, 1)) {
+            if (llama_set_ctx_tokens_src(params.ctx_tgt, ctx_dft)) {
+                // the argmax of the top-k candidates on the device, the token the host picks as candidate 0
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+                    GGML_ASSERT(llama_set_sampler(ctx_dft, seq_id, chain));
+                    llama_sampler_free(backend_chains[seq_id]);
+                    backend_chains[seq_id] = chain;
+                }
+                // the greedy draft reads the ids only
+                llama_set_sampled_token_only(ctx_dft, true);
+                dev_tokens = 1;
+            } else {
+                llama_set_tokens_dev(ctx_dft, false, 0);
+            }
+        }
+        LOG_INF("%s: DSpark draft tokens for the verify via %s\n", __func__, dev_tokens ? "device buffer" : "host");
+    }
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1472,6 +1509,7 @@ protected:
     }
 
     void before_inject(llama_seq_id seq_id, int32_t n_rows) override {
+        GGML_ASSERT(deferred_seq < 0 && "collect the deferred draft before the next injection");
         if (ctx_pending_seq == seq_id && n_rows >= (int32_t) ctx_rows) {
             ctx_pending_seq = -1;
         }
@@ -1515,6 +1553,10 @@ public:
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (dev_tokens < 0) {
+            dev_tokens_init();
+        }
 
         ctx_flush();
 
@@ -1588,10 +1630,40 @@ public:
             return;
         }
 
+        // a lone greedy block at batch row 0 is the verify batch shifted by one: the verify reads it on the device
+        llama_seq_id defer_seq = -1;
+        if (dev_tokens > 0) {
+            int32_t n_blocks = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0) {
+                    n_blocks++;
+                    defer_seq = seq_id;
+                }
+            }
+            if (n_blocks != 1 || i_block_beg[defer_seq] != 0 || sampled[defer_seq] || !dparams[defer_seq].allow_deferred ||
+                    n_block[defer_seq] - 1 < params.n_min) {
+                defer_seq = -1;
+            }
+        }
+
+        // row 0 of the verify is the anchor, written before the decode writes the draft tokens after it
+        if (defer_seq >= 0 && !llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[defer_seq].id_last)) {
+            defer_seq = -1;
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            return;
+        }
+
+        if (defer_seq >= 0) {
+            auto & dp = dparams[defer_seq];
+            dp.result->assign(n_block[defer_seq] - 1, dp.id_last);
+            dp.deferred      = true;
+            deferred_seq     = defer_seq;
+            deferred_n_block = n_block[defer_seq];
             return;
         }
 
@@ -1643,6 +1715,14 @@ public:
                     break;
                 }
 
+                // only the ids come back, see llama_set_sampled_token_only()
+                if (dev_tokens > 0) {
+                    const llama_token id = llama_get_sampled_token_ith(ctx_dft, idx);
+                    common_sampler_accept(smpl, id, true);
+                    result.push_back(id);
+                    continue;
+                }
+
                 common_sampler_sample(smpl, ctx_dft, idx, true);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -1664,6 +1744,26 @@ public:
                 result.clear();
             }
         }
+    }
+
+    void collect(common_speculative_draft_params_vec & dparams) override {
+        if (deferred_seq < 0) {
+            return;
+        }
+        const llama_seq_id seq_id = deferred_seq;
+        deferred_seq = -1;
+
+        auto & dp     = dparams[seq_id];
+        auto & result = *dp.result; // may have been truncated to n_max
+        auto * smpl   = smpls[seq_id].get();
+
+        // the block is at batch row 0, its draft tokens at rows 1..
+        for (int32_t i = 1; i < deferred_n_block && (size_t) (i - 1) < result.size(); ++i) {
+            const llama_token id = llama_get_sampled_token_ith(params.ctx_dft, i);
+            common_sampler_accept(smpl, id, true);
+            result[i - 1] = id;
+        }
+        dp.deferred = false;
     }
 };
 
@@ -3597,6 +3697,15 @@ bool common_speculative_process_on_device(const common_speculative * spec) {
         }
     }
     return true;
+}
+
+void common_speculative_draft_collect(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->collect(spec->dparams);
+    }
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {

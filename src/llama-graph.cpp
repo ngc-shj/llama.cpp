@@ -134,7 +134,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token) {
+    if (ubatch->token && !tokens_dev) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
@@ -1777,6 +1777,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    tok_src          (params.tok_src),
+    tok_dev_out      (params.tok_dev_out),
+    tok_dev_skip     (params.tok_dev_skip),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -2817,9 +2820,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     // construct the input tensors
     {
-        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
-        cb(inp->tokens, "inp_tokens", -1);
-        ggml_set_input(inp->tokens);
+        if (tok_src && ubatch.token) {
+            // the ids were written on the device by another context, see llama_set_tokens_dev_next()
+            inp->tokens = ggml_view_1d(ctx0, tok_src, ubatch.n_tokens, 0);
+            inp->tokens_dev = true;
+        } else {
+            inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            cb(inp->tokens, "inp_tokens", -1);
+            ggml_set_input(inp->tokens);
+        }
         res->t_inp_tokens = inp->tokens;
 
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
@@ -4836,6 +4845,15 @@ void llm_graph_context::build_sampling() const {
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
             if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }
             if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
+
+            // the id also goes to the token device buffer; a chain without a row writes the last row, which no
+            // output uses, so the graph keeps its topology
+            if (data.sampled != nullptr && tok_dev_out != nullptr) {
+                const int64_t row_last = tok_dev_out->ne[0] - 1;
+                const int64_t dst_row  = active && (int64_t) row >= tok_dev_skip && (int64_t) row < row_last ? (int64_t) row : row_last;
+                ggml_tensor * dst = ggml_view_1d(ctx0, tok_dev_out, 1, dst_row*ggml_element_size(tok_dev_out));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, data.sampled, 1), dst));
+            }
 
             if (data.sampled != nullptr) {
                 if (active) {

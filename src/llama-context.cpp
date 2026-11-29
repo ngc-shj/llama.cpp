@@ -1649,6 +1649,101 @@ bool llama_context::supports_embd_row() const {
     return false;
 }
 
+bool llama_context::set_tokens_dev(bool value, int32_t n_skip) {
+    synchronize();
+
+    if ((tok_dev != nullptr) != value || tok_dev_skip != n_skip) {
+        sched_need_reserve = true;
+    }
+    tok_dev = nullptr;
+    tok_dev_skip = n_skip;
+    buf_tok_stage.reset();
+    buf_tok_dev.reset();
+    ctx_tok_dev.reset();
+    tok_dev_dev = nullptr;
+    tok_backend = nullptr;
+    ev_tok_read_recorded = false;
+
+    if (!value) {
+        return true;
+    }
+
+    tok_dev_dev = model.dev_output();
+    tok_backend = tok_dev_dev ? backend_from_dev(tok_dev_dev) : nullptr;
+    if (tok_backend == nullptr) {
+        tok_dev_dev = nullptr;
+        return false;
+    }
+
+    const int64_t n_rows = cparams.n_batch;
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ (size_t) (n_rows + 2)*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_tok_dev.reset(ggml_init(params));
+
+    tok_dev = ggml_new_tensor_1d(ctx_tok_dev.get(), GGML_TYPE_I32, n_rows);
+    ggml_set_name(tok_dev, "tok_dev");
+    buf_tok_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tok_dev.get(), ggml_backend_dev_buffer_type(tok_dev_dev)));
+    if (!buf_tok_dev) {
+        return set_tokens_dev(false, 0) && false;
+    }
+
+    // a pageable source may make the copy wait for the decode in flight
+    ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(tok_dev_dev);
+    if (buft_host) {
+        buf_tok_stage.reset(ggml_backend_buft_alloc_buffer(buft_host, n_rows*sizeof(llama_token)));
+    }
+    if (!buf_tok_stage) {
+        tok_stage_host.resize(n_rows);
+    }
+
+    if (!ev_tok_written) {
+        ev_tok_written.reset(ggml_backend_event_new(tok_dev_dev));
+        ev_tok_read.reset(ggml_backend_event_new(tok_dev_dev));
+    }
+    if (!ev_tok_written || !ev_tok_read) {
+        return set_tokens_dev(false, 0) && false;
+    }
+
+    return true;
+}
+
+bool llama_context::set_tokens_dev_rows(int64_t row0, int64_t n_rows, const llama_token * data) {
+    if (tok_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > tok_dev->ne[0]) {
+        return false;
+    }
+    llama_token * stage = buf_tok_stage ? (llama_token *) ggml_backend_buffer_get_base(buf_tok_stage.get()) : tok_stage_host.data();
+    std::memcpy(stage + row0, data, n_rows*sizeof(llama_token));
+    if (ev_tok_read_recorded) {
+        ggml_backend_event_wait(tok_backend, ev_tok_read.get());
+        ev_tok_read_recorded = false;
+    }
+    ggml_backend_tensor_set_async(tok_backend, tok_dev, stage + row0, row0*sizeof(llama_token), n_rows*sizeof(llama_token));
+    ggml_backend_event_record(ev_tok_written.get(), tok_backend);
+    return true;
+}
+
+bool llama_context::set_ctx_tokens_src(llama_context * ctx_src) {
+    ctx_tokens_src = nullptr;
+    if (ctx_src == nullptr) {
+        return true;
+    }
+    const ggml_tensor * tok_embd = model.tok_embd;
+    if (ctx_src->tok_dev == nullptr || tok_embd == nullptr || tok_embd->buffer == nullptr) {
+        return false;
+    }
+    // the gather of the token rows runs where the ids are
+    ggml_backend_t backend = backend_from_dev(ctx_src->tok_dev_dev);
+    if (backend == nullptr || !ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(tok_embd->buffer))) {
+        return false;
+    }
+    ctx_tokens_src = ctx_src;
+    return true;
+}
+
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     for (const auto & backend : backends) {
         if (ggml_backend_get_device(backend.get()) == dev) {
@@ -2348,6 +2443,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    const int32_t n_tokens_dev = tokens_dev_next;
+    tokens_dev_next = 0;
+    tok_src_cur     = nullptr;
+    if (n_tokens_dev > 0 && (ctx_tokens_src == nullptr || n_tokens_dev != (int32_t) batch_inp.tokens.size() ||
+                n_tokens_dev > (int32_t) cparams.n_ubatch || n_tokens_dev > ctx_tokens_src->tok_dev->ne[0])) {
+        LLAMA_LOG_ERROR("%s: cannot read %d token ids from the device for a batch of %zu\n", __func__, n_tokens_dev, batch_inp.tokens.size());
+        return -1;
+    }
+
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
@@ -2524,6 +2628,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             state_src->synchronize();
         }
     }
+    // ordering for the token device buffer of ctx_tokens_src: a device-side wait
+    llama_context * tokens_src     = n_tokens_dev > 0 ? ctx_tokens_src : nullptr;
+    ggml_backend_t  tokens_backend = nullptr;
+    if (tokens_src) {
+        tokens_backend = backend_from_dev(tokens_src->tok_dev_dev);
+        pending_waits.emplace_back(tokens_backend, tokens_src->ev_tok_written.get());
+        tok_src_cur = tokens_src->tok_dev;
+    }
+    // the graph writes the token device buffer: after its reader is done with it
+    if (tok_dev && ev_tok_read_recorded) {
+        pending_waits.emplace_back(tok_backend, ev_tok_read.get());
+        ev_tok_read_recorded = false;
+    }
+
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
@@ -2581,6 +2699,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
+        }
+
+        // the graph wrote the device buffers: their readers wait for it, not for the output copies below
+        if (layer_inp_dev && ev_layer_inp_written) {
+            ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+        }
+        if (tok_dev && !res->t_sampled.empty()) {
+            ggml_backend_event_record(ev_tok_written.get(), tok_backend);
         }
 
         // plot the computation graph in dot format (for debugging purposes)
@@ -2706,19 +2832,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            // token only: the ids come back in one copy from the token device buffer, below
+            // the graph writes ubatch-local rows, so the ids of a first ubatch only; its last row is scratch
+            const bool token_only = sampled_token_only && tok_dev && n_outputs_prev == 0 && !res->t_sampled.empty() &&
+                (int64_t) res->t_sampled.size() < tok_dev->ne[0] &&
+                std::all_of(res->t_sampled.begin(), res->t_sampled.end(), [](const ggml_tensor * t) {
+                    return t != nullptr && ggml_nbytes(t) == sizeof(llama_token);
+                });
+            if (!token_only) {
+                copy_tensor_async_rows(res->t_sampled,    sampling.sampled,    1,      n_outputs_prev, sched.get());
+            }
+            if (!sampled_token_only) {
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            }
+
+            // the graph wrote the ids of the outputs from tok_dev_skip on, see build_sampling()
+            if (token_only && (int64_t) res->t_sampled.size() > tok_dev_skip) {
+                const int64_t row0 = n_outputs_prev + tok_dev_skip;
+                const int64_t n    = (int64_t) res->t_sampled.size() - tok_dev_skip;
+                GGML_ASSERT((size_t) (row0 + n) <= sampling.sampled.size);
+                ggml_backend_tensor_get_async(tok_backend, tok_dev, sampling.sampled.data + row0, row0*sizeof(llama_token), n*sizeof(llama_token));
+            }
         }
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
-    if (layer_inp_dev && ev_layer_inp_written) {
-        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-    }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
@@ -2730,6 +2872,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         } else {
             synchronize();
         }
+    }
+    if (tokens_src) {
+        ggml_backend_event_record(tokens_src->ev_tok_read.get(), tokens_backend);
+        tokens_src->ev_tok_read_recorded = true;
+        tok_src_cur = nullptr;
     }
     if (inject_src) {
         if (inject_backend) {
@@ -3265,6 +3412,9 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.tok_src       =*/ tok_src_cur,
+        /*.tok_dev_out   =*/ tok_dev,
+        /*.tok_dev_skip  =*/ tok_dev_skip,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4952,6 +5102,26 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+bool llama_set_tokens_dev(llama_context * ctx, bool value, int32_t n_skip) {
+    return ctx->set_tokens_dev(value, n_skip);
+}
+
+bool llama_set_tokens_dev_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const llama_token * data) {
+    return ctx->set_tokens_dev_rows(row0, n_rows, data);
+}
+
+bool llama_set_ctx_tokens_src(llama_context * ctx, llama_context * ctx_src) {
+    return ctx->set_ctx_tokens_src(ctx_src);
+}
+
+void llama_set_tokens_dev_next(llama_context * ctx, int32_t n_tokens) {
+    ctx->set_tokens_dev_next(n_tokens);
+}
+
+void llama_set_sampled_token_only(llama_context * ctx, bool value) {
+    ctx->set_sampled_token_only(value);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
