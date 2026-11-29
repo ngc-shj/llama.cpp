@@ -2695,6 +2695,9 @@ private:
     // called before the slot drops a checkpoint: a background copy may still be writing into it
     void ckpt_wait() {
         llama_state_seq_wait(ctx_tgt);
+        if (ctx_dft) {
+            llama_state_seq_wait(ctx_dft);
+        }
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -2759,7 +2762,7 @@ private:
 
         // the KV part copies while the next ubatch runs (the recurrent state cannot wait: that ubatch changes it)
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_ASYNC_ALL);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 

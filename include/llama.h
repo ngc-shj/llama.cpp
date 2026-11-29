@@ -940,6 +940,10 @@ extern "C" {
 // functions call first. The KV cells read are those the next ubatch still attends to, so it does not overwrite them.
 #define LLAMA_STATE_SEQ_FLAGS_ASYNC 8
 
+// with LLAMA_STATE_SEQ_FLAGS_ASYNC: also the KV cells are copied on the device before the call returns, for a context
+// whose next decode may overwrite them
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC_ALL 16
+
     typedef uint32_t llama_state_seq_flags;
 
     // waits for the copies started with LLAMA_STATE_SEQ_FLAGS_ASYNC

@@ -50,6 +50,15 @@ struct llama_context {
     // the ubatch after that may overwrite the cells it reads
     void state_defer(std::function<void()> job);
     void state_wait() const;
+
+    // copies the ranges into a device buffer behind the queued work and records an event after them: the tensors and
+    // offsets then name the copies. false (and nothing copied) when a tensor is not on a device of this context
+    bool state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes);
+    ggml_backend_event_t state_stage_event() const { return state_stage_ev.get(); }
+    ggml_backend_buffer_ptr state_stage_buf;
+    ggml_context_ptr        state_stage_ctx;
+    ggml_backend_event_ptr  state_stage_ev;
+    ggml_backend_t          state_stage_backend = nullptr;
     mutable std::thread state_job;
     mutable bool        state_job_ubatch = false;
 
