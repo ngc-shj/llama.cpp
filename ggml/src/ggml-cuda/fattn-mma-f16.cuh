@@ -1,4 +1,6 @@
 #include "common.cuh"
+
+#include <type_traits>
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "fattn-common.cuh"
@@ -742,6 +744,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
 
+    // NVIDIA: KQ in FP16 accumulators, widened to FP32 once per tile. GeForce tensor cores run FP16 accumulation at twice
+    // the FP32 rate, and the m16n8k16 accumulators of both hold the same elements per thread (two per FP16 register).
+    // GGML_CUDA_FA_KQ_F32 keeps FP32 accumulation
+#if defined(TURING_MMA_AVAILABLE) && !defined(GGML_CUDA_FA_KQ_F32)
+    constexpr bool kq_f16 = std::is_same_v<T_C_KQ, tile<16, 8, float>> || std::is_same_v<T_C_KQ, tile<16, 16, float>>;
+#else
+    constexpr bool kq_f16 = false;
+#endif
+    using T_C_KQ16 = std::conditional_t<kq_f16, std::conditional_t<T_C_KQ::J == 8, tile<16, 4, half2>, tile<16, 8, half2>>, T_C_KQ>;
+    T_C_KQ16 KQ_C16[kq_f16 ? sizeof(KQ_C)/sizeof(KQ_C[0]) : 1];
+#define FATTN_KQ_MMA(idx, A, B) do { if constexpr (kq_f16) { mma(KQ_C16[idx], A, B); } else { mma(KQ_C[idx], A, B); } } while (0)
+
     if constexpr (nstages > 1) {
         static_assert(!oob_check, "OOB check incompatible with multi-stage pipeline");
         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
@@ -787,15 +801,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     T_A_KQ K_A;
                     load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
                     if constexpr (cols_per_warp == 8) {
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[k_KQ_0/T_A_KQ::J]);
                     } else {
                         // Wide version of KQ_C is column-major
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                         // AMD matrix C is column-major.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[k_KQ_0/T_A_KQ::J]);
 #else
                         // swap A and B for CUDA.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[k_KQ_0/T_A_KQ::J], K_A);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), Q_B[k_KQ_0/T_A_KQ::J], K_A);
 #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     }
                 }
@@ -814,15 +828,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
 
                     if constexpr (cols_per_warp == 8) {
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[0]);
                     } else {
                         // Wide version of KQ_C is column-major
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                         // AMD matrix C is column-major.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[0]);
 #else
                         // swap A and B for CUDA.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[0], K_A);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), Q_B[0], K_A);
 #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     }
                 }
@@ -831,6 +845,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
         if constexpr (nstages <= 1) {
             __syncthreads(); // Only needed if tile_K == tile_V.
+        }
+    }
+#undef FATTN_KQ_MMA
+
+    if constexpr (kq_f16) {
+#pragma unroll
+        for (int i = 0; i < (int) (sizeof(KQ_C)/sizeof(KQ_C[0])); ++i) {
+#pragma unroll
+            for (int k = 0; k < T_C_KQ16::ne; ++k) {
+                const float2 f = __half22float2(KQ_C16[i].x[k]);
+                KQ_C[i].x[2*k + 0] = f.x;
+                KQ_C[i].x[2*k + 1] = f.y;
+            }
         }
     }
 
