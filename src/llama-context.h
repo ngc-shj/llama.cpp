@@ -48,19 +48,38 @@ using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_b
 struct llama_context {
     // a state copy finishing in the background (LLAMA_STATE_SEQ_FLAGS_ASYNC), and whether a ubatch ran since it started:
     // the ubatch after that may overwrite the cells it reads
+    // device-side waits for the next graph, queued right before it runs: a wait queued earlier makes any host sync on the
+    // stream in between (input uploads) wait for the other context's batch
+    std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>> pending_waits;
+
     void state_defer(std::function<void()> job);
     void state_wait() const;
 
     // copies the ranges into a device buffer behind the queued work and records an event after them: the tensors and
     // offsets then name the copies. false (and nothing copied) when a tensor is not on a device of this context
     bool state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes);
-    ggml_backend_event_t state_stage_event() const { return state_stage_ev.get(); }
-    ggml_backend_buffer_ptr state_stage_buf;
-    ggml_context_ptr        state_stage_ctx;
-    ggml_backend_event_ptr  state_stage_ev;
-    ggml_backend_t          state_stage_backend = nullptr;
-    mutable std::thread state_job;
-    mutable bool        state_job_ubatch = false;
+    ggml_backend_event_t state_stage_event() const { return state_stage_cur >= 0 ? state_stage_slots[state_stage_cur].ev.get() : nullptr; }
+    // waits for the jobs a ubatch may overwrite the cells of: those that saw a ubatch already, or a memory change
+    void state_wait_hazard();
+    void state_job_join(size_t i) const;
+
+    // several copies may be in flight (the host runs a ubatch ahead): each has a device stage slot of its own
+    struct state_stage_slot {
+        ggml_backend_buffer_ptr buf;
+        ggml_context_ptr        ctx;
+        ggml_backend_event_ptr  ev;
+        ggml_backend_t          backend = nullptr;
+        bool                    busy    = false;
+    };
+    struct state_job_info {
+        std::thread th;
+        int         ubatches = 0; // ubatches run since it started
+        uint64_t    epoch    = 0; // memory changes counted when it started
+        int         slot     = -1;
+    };
+    mutable std::vector<state_stage_slot> state_stage_slots;
+    mutable std::vector<state_job_info>   state_jobs;
+    int state_stage_cur = -1; // the slot of the last state_stage, taken by the next state_defer
 
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(

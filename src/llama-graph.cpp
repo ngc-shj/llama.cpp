@@ -2837,8 +2837,35 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
-        ggml_build_forward_order(gf, embd0);
+        if (tok_embd->type == GGML_TYPE_Q8_0 && tok_embd->buffer && ggml_backend_buffer_is_host(tok_embd->buffer) &&
+                tok_embd->nb[1] % sizeof(float) == 0 && ggml_is_contiguous(tok_embd)) {
+            // the host gathers the Q8_0 rows as raw words and the device dequantizes them: a quarter of the bytes of F32
+            // rows go to the device (19 MiB -> 4.8 MiB per 2048 tokens of 2304, ~12 ms over an eGPU link that the
+            // device spends idle between ubatches); the values are those of a host get_rows
+            // views with another type: ggml_view_tensor makes a leaf, so the op and source are set here (a VIEW node keeps
+            // the gather ordered before the dequantization that reads it)
+            ggml_tensor * raw = ggml_view_tensor(ctx0, tok_embd);
+            raw->op     = GGML_OP_VIEW;
+            raw->src[0] = tok_embd;
+            raw->type  = GGML_TYPE_F32;
+            raw->ne[0] = tok_embd->nb[1]/sizeof(float);
+            raw->nb[0] = sizeof(float);
+            // a weight in a host buffer: the scheduler keeps the gather on the host only when it sees the buffer
+            raw->buffer = tok_embd->buffer;
+            raw->data   = tok_embd->data;
+            ggml_tensor * rows = ggml_get_rows(ctx0, raw, inp->tokens);
+            ggml_build_forward_order(gf, rows);
+            ggml_tensor * q = ggml_view_tensor(ctx0, rows);
+            q->op     = GGML_OP_VIEW;
+            q->src[0] = rows;
+            q->type  = GGML_TYPE_Q8_0;
+            q->ne[0] = tok_embd->ne[0];
+            q->nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+            embd0 = ggml_cast(ctx0, q, GGML_TYPE_F32);
+        } else {
+            embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+            ggml_build_forward_order(gf, embd0);
+        }
 
         embd1 = inp->embd;
 

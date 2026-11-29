@@ -1,5 +1,10 @@
 #include "llama-context.h"
 
+#include <atomic>
+
+// counts memory changes made through the API, defined with those functions below
+extern std::atomic<uint64_t> g_llama_memory_epoch;
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -673,12 +678,37 @@ llama_context::llama_context(
 }
 
 void llama_context::state_defer(std::function<void()> job) {
-    state_wait();
-    state_job_ubatch = false;
-    state_job = std::thread(std::move(job));
+    // a few at a time: the oldest finishes first
+    while (state_jobs.size() >= 4) {
+        state_job_join(0);
+    }
+    state_jobs.push_back({ std::thread(std::move(job)), 0, g_llama_memory_epoch.load(), state_stage_cur });
+    state_stage_cur = -1;
+}
+
+void llama_context::state_job_join(size_t i) const {
+    if (state_jobs[i].th.joinable()) {
+        state_jobs[i].th.join();
+    }
+    if (state_jobs[i].slot >= 0) {
+        state_stage_slots[state_jobs[i].slot].busy = false;
+    }
+    state_jobs.erase(state_jobs.begin() + i);
+}
+
+void llama_context::state_wait_hazard() {
+    const uint64_t epoch = g_llama_memory_epoch.load();
+    for (size_t i = 0; i < state_jobs.size(); ) {
+        if (state_jobs[i].ubatches >= 1 || state_jobs[i].epoch != epoch) {
+            state_job_join(i);
+        } else {
+            ++i;
+        }
+    }
 }
 
 bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes) {
+    state_stage_cur = -1;
     if (tensors.empty()) {
         return false;
     }
@@ -698,16 +728,37 @@ bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std:
     if (backend == nullptr) {
         return false;
     }
-    if (!state_stage_buf || ggml_backend_buffer_get_type(state_stage_buf.get()) != buft || ggml_backend_buffer_get_size(state_stage_buf.get()) < total) {
-        state_stage_buf.reset(ggml_backend_buft_alloc_buffer(buft, total));
-        if (!state_stage_buf) {
+    // a free slot, or the oldest job's once it finishes
+    int k = -1;
+    for (size_t s = 0; s < state_stage_slots.size(); ++s) {
+        if (!state_stage_slots[s].busy) {
+            k = (int) s;
+            break;
+        }
+    }
+    if (k < 0 && state_stage_slots.size() < 3) {
+        state_stage_slots.emplace_back();
+        k = (int) state_stage_slots.size() - 1;
+    }
+    while (k < 0 && !state_jobs.empty()) {
+        const int slot = state_jobs[0].slot;
+        state_job_join(0);
+        k = slot;
+    }
+    if (k < 0) {
+        return false;
+    }
+    auto & sl = state_stage_slots[k];
+    if (!sl.buf || ggml_backend_buffer_get_type(sl.buf.get()) != buft || ggml_backend_buffer_get_size(sl.buf.get()) < total) {
+        sl.buf.reset(ggml_backend_buft_alloc_buffer(buft, total));
+        if (!sl.buf) {
             return false;
         }
     }
-    if (!state_stage_ev || state_stage_backend != backend) {
-        state_stage_ev.reset(ggml_backend_event_new(dev));
-        state_stage_backend = backend;
-        if (!state_stage_ev) {
+    if (!sl.ev || sl.backend != backend) {
+        sl.ev.reset(ggml_backend_event_new(dev));
+        sl.backend = backend;
+        if (!sl.ev) {
             return false;
         }
     }
@@ -716,33 +767,34 @@ bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std:
         /*.mem_buffer =*/ NULL,
         /*.no_alloc   =*/ true,
     };
-    state_stage_ctx.reset(ggml_init(params));
+    sl.ctx.reset(ggml_init(params));
 
     // byte views of the source ranges and of their places in the stage buffer
-    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(state_stage_buf.get());
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(sl.buf.get());
     size_t at = 0;
     for (size_t i = 0; i < tensors.size(); ++i) {
-        ggml_tensor * src = ggml_new_tensor_1d(state_stage_ctx.get(), GGML_TYPE_I8, sizes[i]);
-        ggml_tensor * dst = ggml_new_tensor_1d(state_stage_ctx.get(), GGML_TYPE_I8, sizes[i]);
+        ggml_tensor * src = ggml_new_tensor_1d(sl.ctx.get(), GGML_TYPE_I8, sizes[i]);
+        ggml_tensor * dst = ggml_new_tensor_1d(sl.ctx.get(), GGML_TYPE_I8, sizes[i]);
         const ggml_tensor * t = tensors[i];
         src->buffer = t->view_src ? t->view_src->buffer : t->buffer;
         src->data   = (uint8_t *) t->data + offsets[i];
-        dst->buffer = state_stage_buf.get();
+        dst->buffer = sl.buf.get();
         dst->data   = base + at;
         ggml_backend_tensor_copy_async(backend, backend, src, dst);
         tensors[i] = dst;
         offsets[i] = 0;
         at += GGML_PAD(sizes[i], 256);
     }
-    ggml_backend_event_record(state_stage_ev.get(), backend);
+    ggml_backend_event_record(sl.ev.get(), backend);
+    sl.busy = true;
+    state_stage_cur = k;
     return true;
 }
 
 void llama_context::state_wait() const {
-    if (state_job.joinable()) {
-        state_job.join();
+    while (!state_jobs.empty()) {
+        state_job_join(0);
     }
-    state_job_ubatch = false;
 }
 
 llama_context::~llama_context() {
@@ -888,6 +940,8 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    // the host goes on to the next ubatch while the inputs upload; process_ubatch waits for them before it writes new ones
+    ggml_backend_sched_set_deferred_uploads(sched.get(), true);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -1164,6 +1218,10 @@ bool llama_context::memory_update(bool optimize) {
                     return false;
                 }
         }
+
+        // a shift or a defragmentation moves the KV cells a background state copy may still read; the copies only read
+        // device data, so the metadata changes of the memory API (seq_rm, seq_cp) need no wait
+        state_wait();
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
@@ -1931,9 +1989,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    if (state_job_ubatch) {
-        state_wait();
-    }
+    state_wait_hazard();
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1984,14 +2040,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
+        // the uploads of the previous inputs may still read them
+        ggml_backend_sched_wait_uploads(sched.get());
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    for (const auto & [backend, ev] : pending_waits) {
+        ggml_backend_sched_add_wait(sched.get(), backend, ev);
+    }
+    pending_waits.clear();
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    state_job_ubatch = state_job.joinable();
+    for (auto & job : state_jobs) {
+        job.ubatches++;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2437,7 +2501,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool device_wait = inject_backend &&
             strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(inject_src->layer_inp_dev_dev)), "CUDA") == 0;
         if (device_wait) {
-            ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            pending_waits.emplace_back(inject_backend, inject_src->ev_layer_inp_written.get());
         } else if (inject_backend) {
             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
         } else {
@@ -2446,7 +2510,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         // do not overwrite rows the reader has not consumed yet
-        ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+        pending_waits.emplace_back(layer_inp_backend, ev_layer_inp_read.get());
     }
 
     // ordering for the h_nextn device buffer, as for the layer input buffer
@@ -3447,16 +3511,17 @@ public:
         if (defer_ctx && (staged || !later.tensors.empty())) {
             uint8_t * base = base_ptr;
             ggml_backend_event_t ev = staged ? defer_ctx->state_stage_event() : nullptr;
-            defer_ctx->state_defer([now = std::move(now), later = std::move(later), base, ev]() {
+            // one transfer for the staged copies and the KV cells: a large one goes through the pinned staging buffers on
+            // the job's own stream, a small one may wait for the work queued on the device
+            later.tensors.insert(later.tensors.end(), now.tensors.begin(), now.tensors.end());
+            later.offsets.insert(later.offsets.end(), now.offsets.begin(), now.offsets.end());
+            later.sizes.insert(later.sizes.end(), now.sizes.begin(), now.sizes.end());
+            later.data_offsets.insert(later.data_offsets.end(), now.data_offsets.begin(), now.data_offsets.end());
+            defer_ctx->state_defer([later = std::move(later), base, ev]() {
                 if (ev) {
                     ggml_backend_event_synchronize(ev);
                 }
-                if (!now.tensors.empty()) {
-                    ggml_backend_tensor_get_n(now.tensors.data(), base, now.offsets.data(), now.sizes.data(), now.data_offsets.data(), now.tensors.size());
-                }
-                if (!later.tensors.empty()) {
-                    ggml_backend_tensor_get_n(later.tensors.data(), base, later.offsets.data(), later.sizes.data(), later.data_offsets.data(), later.tensors.size());
-                }
+                ggml_backend_tensor_get_n(later.tensors.data(), base, later.offsets.data(), later.sizes.data(), later.data_offsets.data(), later.tensors.size());
             });
         }
     }
@@ -4194,7 +4259,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
-    state_wait();
+    // a write reads what the copies in flight read, into its own destination: no wait
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -4242,7 +4307,6 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    state_wait();
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4911,9 +4975,6 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
         return nullptr;
     }
 
-    // the caller may change the cells a background state copy still reads
-    ctx->state_wait();
-
     return ctx->get_memory();
 }
 
@@ -5026,7 +5087,12 @@ int32_t llama_set_adapter_cvec(
 // memory
 //
 
+// memory changes through the API (cells freed or moved): a background state copy started before one must finish before the
+// next ubatch, which may write the freed cells
+std::atomic<uint64_t> g_llama_memory_epoch{0};
+
 void llama_memory_clear(llama_memory_t mem, bool data) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -5039,6 +5105,7 @@ bool llama_memory_seq_rm(
           llama_seq_id seq_id,
              llama_pos p0,
              llama_pos p1) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return true;
     }
@@ -5052,6 +5119,7 @@ void llama_memory_seq_cp(
           llama_seq_id seq_id_dst,
              llama_pos p0,
              llama_pos p1) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -5062,6 +5130,7 @@ void llama_memory_seq_cp(
 void llama_memory_seq_keep(
         llama_memory_t mem,
           llama_seq_id seq_id) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -5075,6 +5144,7 @@ void llama_memory_seq_add(
              llama_pos p0,
              llama_pos p1,
              llama_pos delta) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -5088,6 +5158,7 @@ void llama_memory_seq_div(
              llama_pos p0,
              llama_pos p1,
                    int d) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
