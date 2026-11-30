@@ -1255,6 +1255,10 @@ extern "C" {
     // sampled logits, probs and candidates stay on the device. Each small copy costs device time between graphs.
     LLAMA_API void llama_set_sampled_token_only(struct llama_context * ctx, bool value);
 
+    // Whether an Inkling2 DSpark draft graph draws its tokens by sampling (top-k, softmax and a uniform per row) besides
+    // the argmax; on by default. Off, the graph keeps the argmax only and returns no draws.
+    LLAMA_API void llama_set_dspark_draws(struct llama_context * ctx, bool value);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

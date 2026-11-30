@@ -181,6 +181,7 @@ struct llama_context {
     bool set_ctx_tokens_src(llama_context * ctx_src);
     void set_tokens_dev_next(int32_t n_tokens) { tokens_dev_next = n_tokens; }
     void set_sampled_token_only(bool value) { sampled_token_only = value; }
+    void set_dspark_draws(bool value);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 

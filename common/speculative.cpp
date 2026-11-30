@@ -1419,10 +1419,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         // row 0 of the verify is the anchor the host writes, the graph writes the draft rows after it
         if (want && llama_set_tokens_dev(ctx_dft, true, 1)) {
             if (llama_set_ctx_tokens_src(params.ctx_tgt, ctx_dft)) {
-                // the argmax of the top-k candidates on the device, the token the host picks as candidate 0
+                // the argmax on the device, the token the host picks as candidate 0 of the top-k
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
                     llama_sampler_chain_add(chain, llama_sampler_init_greedy());
                     GGML_ASSERT(llama_set_sampler(ctx_dft, seq_id, chain));
                     llama_sampler_free(backend_chains[seq_id]);
@@ -1470,6 +1469,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             if (!has_conf) {
                 throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
             }
+        }
+
+        // the draws serve probabilistic drafting only
+        if (has_markov_context) {
+            llama_set_dspark_draws(this->params.ctx_dft, this->params.probabilistic);
         }
 
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,

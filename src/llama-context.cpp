@@ -250,6 +250,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
+    cparams.dspark_draws             = true;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1947,6 +1948,14 @@ bool llama_context::supports_state_row() const {
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
+}
+
+void llama_context::set_dspark_draws(bool value) {
+    // the graph loses or gains the draw nodes and its h_nextn output
+    if (cparams.dspark_draws != value) {
+        sched_need_reserve = true;
+    }
+    cparams.dspark_draws = value;
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -5122,6 +5131,10 @@ void llama_set_tokens_dev_next(llama_context * ctx, int32_t n_tokens) {
 
 void llama_set_sampled_token_only(llama_context * ctx, bool value) {
     ctx->set_sampled_token_only(value);
+}
+
+void llama_set_dspark_draws(llama_context * ctx, bool value) {
+    ctx->set_dspark_draws(value);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
