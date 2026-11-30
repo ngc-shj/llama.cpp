@@ -1259,6 +1259,10 @@ extern "C" {
     // the argmax; on by default. Off, the graph keeps the argmax only and returns no draws.
     LLAMA_API void llama_set_dspark_draws(struct llama_context * ctx, bool value);
 
+    // Copy only the last n_rows unmasked h_nextn rows of each ubatch to host memory (0: all); the rows before keep
+    // stale values. For a single sequence whose reader needs the last rows only, e.g. the context state of a draft.
+    LLAMA_API void llama_set_embeddings_nextn_tail(struct llama_context * ctx, int32_t n_rows);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

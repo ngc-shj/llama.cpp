@@ -1476,6 +1476,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             llama_set_dspark_draws(this->params.ctx_dft, this->params.probabilistic);
         }
 
+        // the context state ring and a draft block read the last ctx_rows rows of h_nextn; with one sequence the rows
+        // of a ubatch are that sequence's, so the earlier ones need not come back (env LLAMA_NEXTN_ALL keeps them)
+        if (has_markov_context && n_seq == 1 && getenv("LLAMA_NEXTN_ALL") == nullptr) {
+            llama_set_embeddings_nextn_tail(this->params.ctx_dft, (int32_t) ctx_rows);
+        }
+
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
 

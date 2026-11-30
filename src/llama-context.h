@@ -182,6 +182,7 @@ struct llama_context {
     void set_tokens_dev_next(int32_t n_tokens) { tokens_dev_next = n_tokens; }
     void set_sampled_token_only(bool value) { sampled_token_only = value; }
     void set_dspark_draws(bool value);
+    void set_embeddings_nextn_tail(int32_t n_rows) { nextn_tail = n_rows; }
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
@@ -550,6 +551,7 @@ private:
     llama_context * ctx_tokens_src = nullptr;
     int32_t         tokens_dev_next = 0;
     bool            sampled_token_only = false;
+    int32_t         nextn_tail = 0; // see llama_set_embeddings_nextn_tail()
     ggml_tensor *   tok_src_cur = nullptr; // the buffer the decode in flight reads, for graph_params()
 
     // keep copies of the per-sequence memory on the device

@@ -2825,7 +2825,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                // an injection of 2048 rows is 19 MB over the bus when the reader takes the last few
+                const int64_t skip = !masked && nextn_tail > 0 && n_rows > nextn_tail ? n_rows - nextn_tail : 0;
+                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + skip*n_embd, skip*n_embd*sizeof(float),
+                        (n_rows - skip)*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -5135,6 +5138,10 @@ void llama_set_sampled_token_only(llama_context * ctx, bool value) {
 
 void llama_set_dspark_draws(llama_context * ctx, bool value) {
     ctx->set_dspark_draws(value);
+}
+
+void llama_set_embeddings_nextn_tail(llama_context * ctx, int32_t n_rows) {
+    ctx->set_embeddings_nextn_tail(n_rows);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
