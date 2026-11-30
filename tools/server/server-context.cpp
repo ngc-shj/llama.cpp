@@ -4545,9 +4545,12 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user message or one of the
+                        // breaks near the end of the prompt (4 + n_ubatch and 4 tokens before it). Every other batch near
+                        // the end made one too: three per chat turn, 172 MB each for Inkling over the eGPU link
+                        const int32_t n_left = slot.task->n_tokens() - n_tokens_start;
+                        const bool at_end_break = near_prompt_end && (n_left == std::min(n_batch, 4 + n_ubatch) || n_left == 4);
+                        if (!is_user_start && !at_end_break) {
                             do_checkpoint = false;
                         }
                     }
