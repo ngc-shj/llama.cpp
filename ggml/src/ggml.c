@@ -3326,6 +3326,12 @@ bool ggml_prec_set_acc(
                 ggml_set_op_params_i32(a, 3, prec_i32);
             }
             break;
+        case GGML_OP_OUT_PROD:
+            {
+                const int32_t prec_i32 = (int32_t) prec;
+                ggml_set_op_params_i32(a, 0, prec_i32);
+            }
+            break;
         default:
             return false;
     };
@@ -3366,6 +3372,8 @@ enum ggml_prec ggml_prec_get_acc(
             return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
         case GGML_OP_FLASH_ATTN_EXT:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
+        case GGML_OP_OUT_PROD:
+            return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
         default:
             return GGML_PREC_UNDEFINED;
     };
@@ -3451,7 +3459,7 @@ struct ggml_tensor * ggml_mul_mat_ext(
 void ggml_mul_mat_set_hint(
         struct ggml_tensor * a,
         enum ggml_op_hint    hint) {
-    GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT || a->op == GGML_OP_MUL_MAT_ID);
 
     const int32_t hint_i32 = (int32_t) hint;
 
@@ -5724,6 +5732,28 @@ void ggml_flash_attn_ext_add_indexed_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
+}
+
+void ggml_flash_attn_ext_add_positional_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * table,
+        struct ggml_tensor * positions) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    a->src[6] = table;
+    a->src[7] = positions;
+    ggml_set_op_params_i32(a, 5, 2);
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * mask = a->src[3];
+    GGML_ASSERT(mask && mask->ne[0] == (a->src[5] ? a->src[5]->ne[0] : a->src[1]->ne[1]) && mask->ne[1] == q->ne[1]);
+    GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+    GGML_ASSERT(table->type == GGML_TYPE_F16 && ggml_is_contiguous(table));
+    GGML_ASSERT(table->ne[1] == q->ne[2] && table->ne[0] > 0 && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1);
+    GGML_ASSERT(positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && ggml_is_matrix(positions));
+    // one more value per stream: the mask comes from the positions too (causal, empty cells, and a sliding window of that
+    // many positions when it is not 0), the mask tensor is not read
+    GGML_ASSERT((positions->ne[0] == mask->ne[0] + q->ne[1] || positions->ne[0] == mask->ne[0] + q->ne[1] + 1) && positions->ne[1] == q->ne[3]);
+    ggml_set_op_params_i32(a, 6, positions->ne[0] == mask->ne[0] + q->ne[1] + 1);
 }
 
 // ggml_flash_attn_back

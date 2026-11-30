@@ -283,6 +283,8 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        // the sum that reads this product may be accumulated in any order: faster, not bitwise reproducible
+        GGML_HINT_SUM_ANY_ORDER    = 2,
     };
 
     // model file types
@@ -499,6 +501,13 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        // NVFP4 [K, N, n_expert] weights repacked by the model into tiles of 256 rows x 32 k, 4608 contiguous bytes each:
+        // [256 rows][2 sub-blocks][8 B] quants then [256 rows][2] scales, tiles ordered by expert, row tile, k;
+        // only the CUDA backend reads them
+        GGML_TENSOR_FLAG_NVFP4_TILED     = 32,
+        // ...and the rows of a [gate; up] weight interleaved by 8 within each 16 (tile t, row r, w = r % 16:
+        // logical row (w < 8 ? 0 : N/2) + t*128 + (r/16)*8 + w % 8)
+        GGML_TENSOR_FLAG_NVFP4_TILED_GLU = 64,
     };
 
     enum ggml_tri_type {
@@ -1334,7 +1343,7 @@ extern "C" {
             struct ggml_tensor  * scale_a,
             struct ggml_tensor  * scale_b);
 
-    // change the hint of a matrix multiplication
+    // change the hint of a matrix multiplication (GGML_OP_MUL_MAT or GGML_OP_MUL_MAT_ID)
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
             enum ggml_op_hint    hint);
@@ -2337,6 +2346,15 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
+
+    // The same bias, with the indices computed from positions: positions is I32 [n_kv + n_queries, n_stream],
+    // the positions of the keys followed by those of the queries of each stream (INT32_MAX for an empty key).
+    // The index is the distance pos_query - pos_key when it is in [0, table->ne[0] - 1), table->ne[0] - 1 otherwise.
+    // The table is F16 here: the kernels round mask + bias to F16, so with a 0/-inf mask the result is the same.
+    GGML_API void ggml_flash_attn_ext_add_positional_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * positions);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
