@@ -13,6 +13,7 @@
 #include "ggml-cuda/argmax.cuh"
 #include "ggml-cuda/argsort.cuh"
 #include "ggml-cuda/batch-copy.cuh"
+#include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
@@ -40,6 +41,7 @@
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
+#include "ggml-cuda/moe-tiled.cuh"
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
@@ -1028,6 +1030,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    if (mmvq_q8_buf != nullptr) {
+        CUDA_CHECK(cudaFree(mmvq_q8_buf));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -2851,7 +2856,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                cuda_ctx->mmvq_node_src1 = node->op == GGML_OP_MUL_MAT ? node->src[1] : nullptr;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                cuda_ctx->mmvq_node_src1 = nullptr;
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -2918,6 +2925,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->graph_epoch++;
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -2936,7 +2944,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+#ifdef _WIN32
+            const bool always_capture = false;
+#else
+            // capture even when the properties keep changing (prefill: n_kv grows every ubatch): under WSL2 a direct launch
+            // costs ~50 us of host time and starves the GPU on small nodes, a recorded one a few us
+            const bool always_capture = true;
+#endif
+            if (always_capture) {
+                graph->warmup_complete = true;
+                use_cuda_graph = true;
+                cuda_graph_update_required = properties_changed || graph->instances.empty();
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
@@ -4113,7 +4132,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    // pinned host memory is mapped into the device address space: a discrete GPU reads it over the bus, which suits a gather
+    // of a few rows of a weight left in host memory (the token embeddings); the scheduler lets a device read host memory
+    // in place only for that (GET_ROWS of a weight). GGML_CUDA_NO_HOST_WEIGHT_READ turns it off
+    static const bool host_ok = getenv("GGML_CUDA_NO_HOST_WEIGHT_READ") == nullptr;
+    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || ((integrated || host_ok) && ggml_backend_buft_is_cuda_host(buft));
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {

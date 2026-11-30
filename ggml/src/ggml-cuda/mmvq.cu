@@ -1728,12 +1728,37 @@ void ggml_cuda_mul_mat_vec_q(
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (src1_q8_1_d == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        src1_q8_1_d = src1_q8_1.get();
+        const size_t q8_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+        // the main stream keeps its q8_1 copy for the next product of the same src1; the buffer is made outside a capture
+        constexpr size_t q8_buf_size = 4u << 20;
+        bool shared = ctx.curr_stream_no == 0 && q8_size <= q8_buf_size && src1 == ctx.mmvq_node_src1;
+        if (shared && ctx.mmvq_q8_buf == nullptr) {
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+            if (capture == cudaStreamCaptureStatusNone) {
+                CUDA_CHECK(cudaMalloc(&ctx.mmvq_q8_buf, q8_buf_size));
+            }
+            shared = ctx.mmvq_q8_buf != nullptr;
+        }
+        auto & cached = ctx.mmvq_q8;
+        const bool hit = shared && cached.epoch == ctx.graph_epoch && cached.src1 == src1 && cached.data == src1->data &&
+            std::equal(cached.ne, cached.ne + GGML_MAX_DIMS, src1->ne) && std::equal(cached.nb, cached.nb + GGML_MAX_DIMS, src1->nb);
+
+        src1_q8_1_d = shared ? ctx.mmvq_q8_buf : src1_q8_1.alloc(q8_size);
+        if (!hit) {
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            quantize_row_q8_1_cuda(src1->data, src1->type, (void *) src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            if (shared) {
+                cached.src1  = src1;
+                cached.data  = src1->data;
+                cached.epoch = ctx.graph_epoch;
+                std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, cached.ne);
+                std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, cached.nb);
+            }
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

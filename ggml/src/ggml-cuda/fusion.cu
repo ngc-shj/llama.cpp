@@ -11,6 +11,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "moe-tiled.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -935,15 +936,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // 31 nodes, so k <= 15; larger values use the per-operation path.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
 
-struct ggml_cuda_moe_weighted_reduction_match {
-    const ggml_tensor * experts      = nullptr;
-    const ggml_tensor * expert_scale = nullptr;
-    const ggml_tensor * weights      = nullptr;
-    ggml_tensor *       dst          = nullptr;
-    int                 node_count   = 0;
-};
-
-static bool ggml_cuda_match_moe_weighted_reduction(
+bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
         ggml_cuda_moe_weighted_reduction_match & match) {
@@ -2008,13 +2001,101 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+bool ggml_cuda_fusion_range_ok(const ggml_cgraph * cgraph, int first, int last, std::initializer_list<const ggml_tensor *> outs) {
+    if (first < 0 || last >= cgraph->n_nodes || first > last) {
+        return false;
+    }
+    for (int k = first; k <= last; ++k) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        // a view holds the data of its source: one of the written tensors, or a tensor computed before the range
+        const ggml_tensor * data = node;
+        while (data->view_src) {
+            data = data->view_src;
+        }
+        if (std::find(outs.begin(), outs.end(), data) != outs.end()) {
+            continue;
+        }
+        if (data != node) {
+            bool in_range = false;
+            for (int j = first; j <= last && !in_range; ++j) {
+                in_range = cgraph->nodes[j] == data;
+            }
+            if (!in_range) {
+                continue;
+            }
+        }
+        if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+        int uses = 0;
+        for (int j = k + 1; j <= last; ++j) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                uses += cgraph->nodes[j]->src[s] == node;
+            }
+        }
+        if (uses != ggml_node_get_use_count(cgraph, k)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// mul_mat_id at i -> reshape [-> repeat] -> get_rows(ids) -> mul: the per-expert weight scale (one token has no repeat);
+// returns the index of the mul, or -1
+int ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml_tensor *& scale) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    int j = i + 1;
+    if (j + 2 >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RESHAPE) {
+        return -1;
+    }
+    const ggml_tensor * r = cgraph->nodes[j++];
+    const ggml_tensor * src = r;
+    if (cgraph->nodes[j]->op == GGML_OP_REPEAT && cgraph->nodes[j]->src[0] == r) {
+        src = cgraph->nodes[j++];
+    }
+    if (j + 1 >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * g = cgraph->nodes[j];
+    const ggml_tensor * m = cgraph->nodes[j + 1];
+    scale = r->src[0];
+    if (g->op != GGML_OP_GET_ROWS || g->src[0] != src || g->src[1] != mm->src[2] || m->op != GGML_OP_MUL ||
+            !((m->src[0] == mm && m->src[1] == g) || (m->src[0] == g && m->src[1] == mm)) ||
+            m->type != GGML_TYPE_F32 || !ggml_are_same_shape(m, mm) || !scale || scale->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(scale) || ggml_nelements(scale) != mm->src[0]->ne[2]) {
+        return -1;
+    }
+    return j + 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // the fusions of model-specific subgraphs first, see fusion.cuh
+    for (const ggml_cuda_fusion_fn fn : ggml_cuda_fusions()) {
+        const int n = fn(cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
+    }
+
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // tiled NVFP4 experts: only the tiled kernels read them
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_mmid_tiled(node->src[0])) {
+        // the per-expert weight scale
+        const ggml_tensor * scale = nullptr;
+        const int i_mul = ggml_node_has_n_uses(cgraph, i, 1) && node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 ?
+            ggml_cuda_mmid_scale_mul(cgraph, i, scale) : -1;
+        if (i_mul >= 0 && !(cgraph->nodes[i_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            ggml_cuda_mul_mat_id_tiled(*cuda_ctx, node->src[0], node->src[1], node->src[2], cgraph->nodes[i_mul], scale, false, 0.0f, 0.0f);
+            return i_mul - i;
+        }
+        return 0;
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
