@@ -4486,7 +4486,10 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // a user message close to the prompt end is left to the end checkpoint: copying a checkpoint
+                            // costs about as much as re-processing that many tokens (Inkling: 172 MB, ~70 ms over eGPU)
+                            const bool far_from_end = slot.task->n_tokens() - pos > 1024;
+                            if (far_from_end && (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
@@ -4550,7 +4553,7 @@ private:
                         // the end made one too: three per chat turn, 172 MB each for Inkling over the eGPU link
                         const int32_t n_left = slot.task->n_tokens() - n_tokens_start;
                         const bool at_end_break = near_prompt_end && (n_left == std::min(n_batch, 4 + n_ubatch) || n_left == 4);
-                        if (!is_user_start && !at_end_break) {
+                        if (!(is_user_start && n_left > 1024) && !at_end_break) {
                             do_checkpoint = false;
                         }
                     }
