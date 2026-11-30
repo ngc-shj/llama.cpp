@@ -1,5 +1,8 @@
 # Fork layers
 
+Write-up of the Inkling 2 Mini work: "Tuning a Hybrid MoE Model on a Single eGPU: Inkling 2 Mini in llama.cpp",
+https://doi.org/10.5281/zenodo.24693931 (code at tag inkling2-paper-v1).
+
 This fork keeps its changes in layers over upstream, so a new model can be added without touching the code of another:
 
 ```
