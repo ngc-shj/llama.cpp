@@ -79,6 +79,12 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // the caller reads result only after common_speculative_draft_collect(), so a drafter may leave placeholders in it
+    // and have the next target decode read the tokens on the device (llama_set_tokens_dev_next())
+    bool allow_deferred = false;
+    // set by the drafter: result holds placeholders until common_speculative_draft_collect()
+    bool deferred = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -88,6 +94,13 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// whether common_speculative_process reads the target batch only on the device, so it can be queued right after the
+// target batch, before its outputs are read back
+bool common_speculative_process_on_device(const common_speculative * spec);
+
+// read back the drafts left as placeholders (common_speculative_draft_params::deferred) into their result
+void common_speculative_draft_collect(common_speculative * spec);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
