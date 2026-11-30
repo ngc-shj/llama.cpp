@@ -1,5 +1,10 @@
 #include "llama-context.h"
 
+#include <atomic>
+
+// counts memory changes made through the API, defined with those functions below
+extern std::atomic<uint64_t> g_llama_memory_epoch;
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -17,8 +22,10 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -159,6 +166,37 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+// a flash attention node with a positional bias, in the shape of a prefill ubatch, asked of the device of every attention
+// layer: a device without it (the CPU, older GPUs, quantized caches) takes the materialized bias instead
+static bool llama_fa_pos_bias_supported(const llama_model & model, bool offload_kqv, ggml_type type_k, ggml_type type_v) {
+    const auto & hparams = model.hparams;
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const int64_t n_kv = 256, n_tokens = 32;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const int64_t n_head = hparams.n_head(il), n_head_kv = hparams.n_head_kv(il);
+        if (n_head == 0 || n_head_kv == 0) {
+            continue;
+        }
+        ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_head_k(il), n_tokens, n_head, 1);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx.get(), type_k, hparams.n_embd_head_k(il), n_kv, n_head_kv, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx.get(), type_v, hparams.n_embd_head_v(il), n_kv, n_head_kv, 1);
+        ggml_tensor * mask  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_kv, n_tokens, 1, 1);
+        ggml_tensor * table = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, 8, n_head, n_tokens);
+        ggml_tensor * pos   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv + n_tokens, 1);
+        ggml_tensor * fa    = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_positional_bias(fa, table, pos);
+        ggml_backend_dev_t dev = offload_kqv ? model.dev_layer(il) : dev_cpu;
+        if (!dev || !ggml_backend_dev_supports_op(dev, fa)) {
+            LLAMA_LOG_INFO("%s: layer %u on %s: no flash attention with a positional bias, the bias is materialized\n",
+                    __func__, il, dev ? ggml_backend_dev_name(dev) : "none");
+            return false;
+        }
+    }
+    return true;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -515,6 +553,8 @@ llama_context::llama_context(
         }
     }
 
+    cparams.fa_pos_bias = !hparams.vocab_only && llama_fa_pos_bias_supported(model, cparams.offload_kqv, params.type_k, params.type_v);
+
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
@@ -617,7 +657,191 @@ llama_context::llama_context(
     }
 }
 
+// the host ranges that background state copies of any context still write into, see llama_state_seq_wait_buffer()
+static std::mutex                                               g_state_writes_mutex;
+static std::condition_variable                                  g_state_writes_cv;
+static std::vector<std::pair<const uint8_t *, const uint8_t *>> g_state_writes;
+
+static void state_writes_add(const uint8_t * p0, const uint8_t * p1) {
+    std::lock_guard<std::mutex> lock(g_state_writes_mutex);
+    g_state_writes.emplace_back(p0, p1);
+}
+
+static void state_writes_done(const uint8_t * p0, const uint8_t * p1) {
+    {
+        std::lock_guard<std::mutex> lock(g_state_writes_mutex);
+        const auto it = std::find(g_state_writes.begin(), g_state_writes.end(), std::make_pair(p0, p1));
+        GGML_ASSERT(it != g_state_writes.end());
+        g_state_writes.erase(it);
+    }
+    g_state_writes_cv.notify_all();
+}
+
+// until no background copy writes into [p0, p1); all of them with p0 == p1 == nullptr
+static void state_writes_wait(const uint8_t * p0, const uint8_t * p1) {
+    std::unique_lock<std::mutex> lock(g_state_writes_mutex);
+    g_state_writes_cv.wait(lock, [&] {
+        if (p0 == nullptr && p1 == nullptr) {
+            return g_state_writes.empty();
+        }
+        for (const auto & [w0, w1] : g_state_writes) {
+            if (w0 < p1 && p0 < w1) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+#ifdef LLAMA_STATE_TEST_HOOKS
+// a test holds the background state copies here before they read anything, see tests/test-state-lifetime.cpp
+static void (*g_state_copy_hook)() = nullptr;
+
+extern "C" LLAMA_API void llama_test_set_state_copy_hook(void (*hook)()) {
+    g_state_copy_hook = hook;
+}
+#endif
+
+void llama_context::state_defer(std::function<void()> job, std::vector<std::function<void()>> unpins) {
+    // a few at a time: the oldest finishes first
+    while (state_jobs.size() >= 4) {
+        state_job_join(0);
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    state_jobs.push_back({ std::thread([job = std::move(job), done]() { job(); done->store(true); }), 0,
+            g_llama_memory_epoch.load(), state_stage_cur, std::move(unpins), done });
+    state_stage_cur = -1;
+}
+
+void llama_context::state_job_join(size_t i) const {
+    if (state_jobs[i].th.joinable()) {
+        state_jobs[i].th.join();
+    }
+    if (state_jobs[i].slot >= 0) {
+        state_stage_slots[state_jobs[i].slot].busy = false;
+    }
+    for (auto & unpin : state_jobs[i].unpins) {
+        unpin();
+    }
+    state_jobs.erase(state_jobs.begin() + i);
+}
+
+void llama_context::state_reap() const {
+    for (size_t i = 0; i < state_jobs.size(); ) {
+        if (state_jobs[i].done && state_jobs[i].done->load()) {
+            state_job_join(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+void llama_context::state_wait_hazard() {
+    state_reap();
+    const uint64_t epoch = g_llama_memory_epoch.load();
+    for (size_t i = 0; i < state_jobs.size(); ) {
+        // the KV cells a job reads are pinned (find_slot leaves them alone); a memory change may still move their data
+        if (state_jobs[i].epoch != epoch) {
+            state_job_join(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes) {
+    state_stage_cur = -1;
+    state_reap();
+    if (tensors.empty()) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t total = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const ggml_tensor * t = tensors[i];
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (buf == nullptr || ggml_backend_buffer_is_host(buf) || (buft && ggml_backend_buffer_get_type(buf) != buft)) {
+            return false;
+        }
+        buft   = ggml_backend_buffer_get_type(buf);
+        total += GGML_PAD(sizes[i], 256);
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    if (backend == nullptr) {
+        return false;
+    }
+    // a free slot, or the oldest job's once it finishes
+    int k = -1;
+    for (size_t s = 0; s < state_stage_slots.size(); ++s) {
+        if (!state_stage_slots[s].busy) {
+            k = (int) s;
+            break;
+        }
+    }
+    if (k < 0 && state_stage_slots.size() < 3) {
+        state_stage_slots.emplace_back();
+        k = (int) state_stage_slots.size() - 1;
+    }
+    while (k < 0 && !state_jobs.empty()) {
+        const int slot = state_jobs[0].slot;
+        state_job_join(0);
+        k = slot;
+    }
+    if (k < 0) {
+        return false;
+    }
+    auto & sl = state_stage_slots[k];
+    if (!sl.buf || ggml_backend_buffer_get_type(sl.buf.get()) != buft || ggml_backend_buffer_get_size(sl.buf.get()) < total) {
+        sl.buf.reset(ggml_backend_buft_alloc_buffer(buft, total));
+        if (!sl.buf) {
+            return false;
+        }
+    }
+    if (!sl.ev || sl.backend != backend) {
+        sl.ev.reset(ggml_backend_event_new(dev));
+        sl.backend = backend;
+        if (!sl.ev) {
+            return false;
+        }
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*tensors.size()*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    sl.ctx.reset(ggml_init(params));
+
+    // byte views of the source ranges and of their places in the stage buffer
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(sl.buf.get());
+    size_t at = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        ggml_tensor * src = ggml_new_tensor_1d(sl.ctx.get(), GGML_TYPE_I8, sizes[i]);
+        ggml_tensor * dst = ggml_new_tensor_1d(sl.ctx.get(), GGML_TYPE_I8, sizes[i]);
+        const ggml_tensor * t = tensors[i];
+        src->buffer = t->view_src ? t->view_src->buffer : t->buffer;
+        src->data   = (uint8_t *) t->data + offsets[i];
+        dst->buffer = sl.buf.get();
+        dst->data   = base + at;
+        ggml_backend_tensor_copy_async(backend, backend, src, dst);
+        tensors[i] = dst;
+        offsets[i] = 0;
+        at += GGML_PAD(sizes[i], 256);
+    }
+    ggml_backend_event_record(sl.ev.get(), backend);
+    sl.busy = true;
+    state_stage_cur = k;
+    return true;
+}
+
+void llama_context::state_wait() const {
+    while (!state_jobs.empty()) {
+        state_job_join(0);
+    }
+}
+
 llama_context::~llama_context() {
+    state_wait();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -759,6 +983,8 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    // the host goes on to the next ubatch while the inputs upload; process_ubatch waits for them before it writes new ones
+    ggml_backend_sched_set_deferred_uploads(sched.get(), true);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -1035,6 +1261,10 @@ bool llama_context::memory_update(bool optimize) {
                     return false;
                 }
         }
+
+        // a shift or a defragmentation moves the KV cells a background state copy may still read; the copies only read
+        // device data, so the metadata changes of the memory API (seq_rm, seq_cp) need no wait
+        state_wait();
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
@@ -1486,6 +1716,101 @@ bool llama_context::supports_embd_row() const {
     return false;
 }
 
+bool llama_context::set_tokens_dev(bool value, int32_t n_skip) {
+    synchronize();
+
+    if ((tok_dev != nullptr) != value || tok_dev_skip != n_skip) {
+        sched_need_reserve = true;
+    }
+    tok_dev = nullptr;
+    tok_dev_skip = n_skip;
+    buf_tok_stage.reset();
+    buf_tok_dev.reset();
+    ctx_tok_dev.reset();
+    tok_dev_dev = nullptr;
+    tok_backend = nullptr;
+    ev_tok_read_recorded = false;
+
+    if (!value) {
+        return true;
+    }
+
+    tok_dev_dev = model.dev_output();
+    tok_backend = tok_dev_dev ? backend_from_dev(tok_dev_dev) : nullptr;
+    if (tok_backend == nullptr) {
+        tok_dev_dev = nullptr;
+        return false;
+    }
+
+    const int64_t n_rows = cparams.n_batch;
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ (size_t) (n_rows + 2)*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_tok_dev.reset(ggml_init(params));
+
+    tok_dev = ggml_new_tensor_1d(ctx_tok_dev.get(), GGML_TYPE_I32, n_rows);
+    ggml_set_name(tok_dev, "tok_dev");
+    buf_tok_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tok_dev.get(), ggml_backend_dev_buffer_type(tok_dev_dev)));
+    if (!buf_tok_dev) {
+        return set_tokens_dev(false, 0) && false;
+    }
+
+    // a pageable source may make the copy wait for the decode in flight
+    ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(tok_dev_dev);
+    if (buft_host) {
+        buf_tok_stage.reset(ggml_backend_buft_alloc_buffer(buft_host, n_rows*sizeof(llama_token)));
+    }
+    if (!buf_tok_stage) {
+        tok_stage_host.resize(n_rows);
+    }
+
+    if (!ev_tok_written) {
+        ev_tok_written.reset(ggml_backend_event_new(tok_dev_dev));
+        ev_tok_read.reset(ggml_backend_event_new(tok_dev_dev));
+    }
+    if (!ev_tok_written || !ev_tok_read) {
+        return set_tokens_dev(false, 0) && false;
+    }
+
+    return true;
+}
+
+bool llama_context::set_tokens_dev_rows(int64_t row0, int64_t n_rows, const llama_token * data) {
+    if (tok_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > tok_dev->ne[0]) {
+        return false;
+    }
+    llama_token * stage = buf_tok_stage ? (llama_token *) ggml_backend_buffer_get_base(buf_tok_stage.get()) : tok_stage_host.data();
+    std::memcpy(stage + row0, data, n_rows*sizeof(llama_token));
+    if (ev_tok_read_recorded) {
+        ggml_backend_event_wait(tok_backend, ev_tok_read.get());
+        ev_tok_read_recorded = false;
+    }
+    ggml_backend_tensor_set_async(tok_backend, tok_dev, stage + row0, row0*sizeof(llama_token), n_rows*sizeof(llama_token));
+    ggml_backend_event_record(ev_tok_written.get(), tok_backend);
+    return true;
+}
+
+bool llama_context::set_ctx_tokens_src(llama_context * ctx_src) {
+    ctx_tokens_src = nullptr;
+    if (ctx_src == nullptr) {
+        return true;
+    }
+    const ggml_tensor * tok_embd = model.tok_embd;
+    if (ctx_src->tok_dev == nullptr || tok_embd == nullptr || tok_embd->buffer == nullptr) {
+        return false;
+    }
+    // the gather of the token rows runs where the ids are
+    ggml_backend_t backend = backend_from_dev(ctx_src->tok_dev_dev);
+    if (backend == nullptr || !ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(tok_embd->buffer))) {
+        return false;
+    }
+    ctx_tokens_src = ctx_src;
+    return true;
+}
+
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     for (const auto & backend : backends) {
         if (ggml_backend_get_device(backend.get()) == dev) {
@@ -1691,6 +2016,16 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_arch_option(const char * key, int64_t value) {
+    GGML_ASSERT(key != nullptr);
+    // the graph of the arch may change
+    const auto it = cparams.arch_options.find(key);
+    if (it == cparams.arch_options.end() || it->second != value) {
+        sched_need_reserve = true;
+    }
+    cparams.arch_options[key] = value;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1826,6 +2161,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    state_wait_hazard();
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1869,13 +2205,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
+        // the uploads of the previous inputs may still read them
+        ggml_backend_sched_wait_uploads(sched.get());
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    for (const auto & [backend, ev] : pending_waits) {
+        ggml_backend_sched_add_wait(sched.get(), backend, ev);
+    }
+    pending_waits.clear();
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    for (auto & job : state_jobs) {
+        job.ubatches++;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2178,6 +2523,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    const int32_t n_tokens_dev = tokens_dev_next;
+    tokens_dev_next = 0;
+    tok_src_cur     = nullptr;
+    if (n_tokens_dev > 0 && (ctx_tokens_src == nullptr || n_tokens_dev != (int32_t) batch_inp.tokens.size() ||
+                n_tokens_dev > (int32_t) cparams.n_ubatch || n_tokens_dev > ctx_tokens_src->tok_dev->ne[0])) {
+        LLAMA_LOG_ERROR("%s: cannot read %d token ids from the device for a batch of %zu\n", __func__, n_tokens_dev, batch_inp.tokens.size());
+        return -1;
+    }
+
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
@@ -2303,6 +2657,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    // cells pinned by background state copies are freed when they end
+                    if (!state_jobs.empty()) {
+                        state_wait();
+                        continue;
+                    }
                     if (!did_optimize) {
                         did_optimize = true;
 
@@ -2347,9 +2706,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
+        // a device-side wait on CUDA: the host goes on to the next target batch while this one runs. Metal waits on the
+        // host, as a device-side wait stalls its queue for the whole target batch and trips the command buffer timeout
+        const bool device_wait = inject_backend &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(inject_src->layer_inp_dev_dev)), "CUDA") == 0;
+        if (device_wait) {
+            pending_waits.emplace_back(inject_backend, inject_src->ev_layer_inp_written.get());
+        } else if (inject_backend) {
             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
         } else {
             inject_src->synchronize();
@@ -2357,7 +2720,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         // do not overwrite rows the reader has not consumed yet
-        ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+        pending_waits.emplace_back(layer_inp_backend, ev_layer_inp_read.get());
     }
 
     // ordering for the h_nextn device buffer, as for the layer input buffer
@@ -2371,6 +2734,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             state_src->synchronize();
         }
     }
+    // ordering for the token device buffer of ctx_tokens_src: a device-side wait
+    llama_context * tokens_src     = n_tokens_dev > 0 ? ctx_tokens_src : nullptr;
+    ggml_backend_t  tokens_backend = nullptr;
+    if (tokens_src) {
+        tokens_backend = backend_from_dev(tokens_src->tok_dev_dev);
+        pending_waits.emplace_back(tokens_backend, tokens_src->ev_tok_written.get());
+        tok_src_cur = tokens_src->tok_dev;
+    }
+    // the graph writes the token device buffer: after its reader is done with it
+    if (tok_dev && ev_tok_read_recorded) {
+        pending_waits.emplace_back(tok_backend, ev_tok_read.get());
+        ev_tok_read_recorded = false;
+    }
+
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
@@ -2428,6 +2805,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
+        }
+
+        // the graph wrote the device buffers: their readers wait for it, not for the output copies below
+        if (layer_inp_dev && ev_layer_inp_written) {
+            ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+        }
+        if (tok_dev && !res->t_sampled.empty()) {
+            ggml_backend_event_record(ev_tok_written.get(), tok_backend);
         }
 
         // plot the computation graph in dot format (for debugging purposes)
@@ -2541,7 +2926,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                // an injection of 2048 rows is 19 MB over the bus when the reader takes the last few
+                const int64_t skip = !masked && nextn_tail > 0 && n_rows > nextn_tail ? n_rows - nextn_tail : 0;
+                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + skip*n_embd, skip*n_embd*sizeof(float),
+                        (n_rows - skip)*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -2557,19 +2945,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            // token only: the ids come back in one copy from the token device buffer, below
+            // the graph writes ubatch-local rows, so the ids of a first ubatch only; its last row is scratch
+            const bool token_only = sampled_token_only && tok_dev && n_outputs_prev == 0 && !res->t_sampled.empty() &&
+                (int64_t) res->t_sampled.size() < tok_dev->ne[0] &&
+                std::all_of(res->t_sampled.begin(), res->t_sampled.end(), [](const ggml_tensor * t) {
+                    return t != nullptr && ggml_nbytes(t) == sizeof(llama_token);
+                });
+            if (!token_only) {
+                copy_tensor_async_rows(res->t_sampled,    sampling.sampled,    1,      n_outputs_prev, sched.get());
+            }
+            if (!sampled_token_only) {
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            }
+
+            // the graph wrote the ids of the outputs from tok_dev_skip on, see build_sampling()
+            if (token_only && (int64_t) res->t_sampled.size() > tok_dev_skip) {
+                const int64_t row0 = n_outputs_prev + tok_dev_skip;
+                const int64_t n    = (int64_t) res->t_sampled.size() - tok_dev_skip;
+                GGML_ASSERT((size_t) (row0 + n) <= sampling.sampled.size);
+                ggml_backend_tensor_get_async(tok_backend, tok_dev, sampling.sampled.data + row0, row0*sizeof(llama_token), n*sizeof(llama_token));
+            }
         }
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
-    if (layer_inp_dev && ev_layer_inp_written) {
-        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-    }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
@@ -2581,6 +2985,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         } else {
             synchronize();
         }
+    }
+    if (tokens_src) {
+        ggml_backend_event_record(tokens_src->ev_tok_read.get(), tokens_backend);
+        tokens_src->ev_tok_read_recorded = true;
+        tok_src_cur = nullptr;
     }
     if (inject_src) {
         if (inject_backend) {
@@ -3059,6 +3468,13 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
+    // an arch may decode token batches of n_tokens never, only embeddings, see llama_model::reserve_as_embd()
+    static float reserve_embd_dummy;
+    if (model.reserve_as_embd(n_tokens, cparams.n_seq_max)) {
+        ubatch.token = nullptr;
+        ubatch.embd  = &reserve_embd_dummy;
+    }
+
     auto * res = gf_res_reserve.get();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
@@ -3123,6 +3539,9 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.tok_src       =*/ tok_src_cur,
+        /*.tok_dev_out   =*/ tok_dev,
+        /*.tok_dev_skip  =*/ tok_dev_skip,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -3343,31 +3762,84 @@ private:
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, llama_context * defer_ctx = nullptr, bool stage_all = false) :
+        ptr(p), base_ptr(p), buf_size(len), defer_ctx(defer_ctx), stage_all(stage_all) {}
 
     ~llama_io_write_host() {
-        if (winfos.empty()) {
-            return;
-        }
-
-        std::vector<ggml_tensor *> tensors;
-        std::vector<size_t> offsets;
-        std::vector<size_t> sizes;
-        std::vector<size_t> data_offsets;
-        tensors.reserve(winfos.size());
-        offsets.reserve(winfos.size());
-        sizes.reserve(winfos.size());
-        data_offsets.reserve(winfos.size());
-
+        // the deferrable reads go to a background job of the context, the others are done now
+        struct reads {
+            std::vector<const ggml_tensor *> tensors;
+            std::vector<size_t> offsets, sizes, data_offsets;
+        } now, later;
         for (const auto & winfo : winfos) {
-            tensors.push_back(winfo.tensor);
-            offsets.push_back(winfo.offset);
-            sizes.push_back(winfo.size);
-            data_offsets.push_back(winfo.data_offset);
+            reads & r = winfo.defer ? later : now;
+            r.tensors.push_back(winfo.tensor);
+            r.offsets.push_back(winfo.offset);
+            r.sizes.push_back(winfo.size);
+            r.data_offsets.push_back(winfo.data_offset);
         }
+        // async: the reads that cannot wait are copied on the device behind the queued work, so nothing waits for the
+        // device here; the background job waits for those copies, which also orders its KV reads after the queued work
+        const bool staged = defer_ctx && defer_ctx->state_stage(now.tensors, now.offsets, now.sizes);
+        if (!staged) {
+            if (defer_ctx) {
+                defer_ctx->synchronize();
+            }
+            if (!now.tensors.empty()) {
+                ggml_backend_tensor_get_n(now.tensors.data(), base_ptr, now.offsets.data(), now.sizes.data(), now.data_offsets.data(), now.tensors.size());
+            }
+            now = {};
+        }
+        if (!(defer_ctx && (staged || !later.tensors.empty()))) {
+            for (auto & unpin : unpins) {
+                unpin();
+            }
+            unpins.clear();
+        }
+        if (defer_ctx && (staged || !later.tensors.empty())) {
+            uint8_t * base = base_ptr;
+            const uint8_t * end = ptr;
+            ggml_backend_event_t ev = staged ? defer_ctx->state_stage_event() : nullptr;
+            // one transfer for the staged copies and the KV cells: a large one goes through the pinned staging buffers on
+            // the job's own stream, a small one may wait for the work queued on the device
+            later.tensors.insert(later.tensors.end(), now.tensors.begin(), now.tensors.end());
+            later.offsets.insert(later.offsets.end(), now.offsets.begin(), now.offsets.end());
+            later.sizes.insert(later.sizes.end(), now.sizes.begin(), now.sizes.end());
+            later.data_offsets.insert(later.data_offsets.end(), now.data_offsets.begin(), now.data_offsets.end());
+            state_writes_add(base, end);
+            defer_ctx->state_defer([later = std::move(later), base, end, ev]() {
+#ifdef LLAMA_STATE_TEST_HOOKS
+                if (g_state_copy_hook) {
+                    g_state_copy_hook();
+                }
+#endif
+                if (ev) {
+                    ggml_backend_event_synchronize(ev);
+                }
+                ggml_backend_tensor_get_n(later.tensors.data(), base, later.offsets.data(), later.sizes.data(), later.data_offsets.data(), later.tensors.size());
+                state_writes_done(base, end);
+            }, std::move(unpins));
+        }
+    }
 
-        std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+    void set_deferrable(bool deferrable) override {
+        this->deferrable = deferrable && defer_ctx != nullptr && !stage_all;
+    }
+
+    bool defers() const override {
+        return deferrable;
+    }
+
+    void add_unpin(std::function<void()> unpin) override {
+        unpins.push_back(std::move(unpin));
+    }
+
+    void discard() override {
+        winfos.clear();
+        for (auto & unpin : unpins) {
+            unpin();
+        }
+        unpins.clear();
     }
 
     void write(const void * src, size_t size) override {
@@ -3386,7 +3858,7 @@ public:
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, deferrable});
 
         ptr += size;
         size_written += size;
@@ -3403,11 +3875,17 @@ private:
     size_t buf_size = 0;
     size_t size_written = 0;
 
+    llama_context * defer_ctx = nullptr;
+    bool stage_all  = false;
+    bool deferrable = false;
+    std::vector<std::function<void()>> unpins;
+
     struct write_info {
         ggml_tensor * tensor;
         size_t data_offset;
         size_t size;
         size_t offset;
+        bool defer;
     };
     std::vector<write_info> winfos;
 };
@@ -3904,7 +4382,10 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        // a background copy of an earlier call may still write into dst
+        state_writes_wait(dst, dst + size);
+        io = std::make_unique<llama_io_write_host>(dst, size, (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) ? this : nullptr,
+                (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC_ALL) != 0);
     }
 
     try {
@@ -3914,11 +4395,14 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         return state_seq_write_data(*io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        io->discard();
         return 0;
     }
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    // src may be a destination of a background copy that is still running
+    state_writes_wait(src, src + size);
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
     try {
@@ -4093,6 +4577,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    // a write reads what the copies in flight read, into its own destination: no wait
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -4113,6 +4598,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    state_wait();
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4147,6 +4633,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_wait();
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -4791,6 +5278,34 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
 }
 
+bool llama_set_tokens_dev(llama_context * ctx, bool value, int32_t n_skip) {
+    return ctx->set_tokens_dev(value, n_skip);
+}
+
+bool llama_set_tokens_dev_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const llama_token * data) {
+    return ctx->set_tokens_dev_rows(row0, n_rows, data);
+}
+
+bool llama_set_ctx_tokens_src(llama_context * ctx, llama_context * ctx_src) {
+    return ctx->set_ctx_tokens_src(ctx_src);
+}
+
+void llama_set_tokens_dev_next(llama_context * ctx, int32_t n_tokens) {
+    ctx->set_tokens_dev_next(n_tokens);
+}
+
+void llama_set_sampled_token_only(llama_context * ctx, bool value) {
+    ctx->set_sampled_token_only(value);
+}
+
+void llama_set_arch_option(llama_context * ctx, const char * key, int64_t value) {
+    ctx->set_arch_option(key, value);
+}
+
+void llama_set_embeddings_nextn_tail(llama_context * ctx, int32_t n_rows) {
+    ctx->set_embeddings_nextn_tail(n_rows);
+}
+
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
 }
@@ -4924,9 +5439,18 @@ int32_t llama_set_adapter_cvec(
 // memory
 //
 
+// memory changes through the API (cells freed or moved): a background state copy started before one must finish before the
+// next ubatch, which may write the freed cells
+std::atomic<uint64_t> g_llama_memory_epoch{0};
+
 void llama_memory_clear(llama_memory_t mem, bool data) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
+    }
+    // clearing the data must not race the background copies reading it
+    if (data) {
+        state_writes_wait(nullptr, nullptr);
     }
 
     mem->clear(data);
@@ -4937,6 +5461,7 @@ bool llama_memory_seq_rm(
           llama_seq_id seq_id,
              llama_pos p0,
              llama_pos p1) {
+    // metadata only: the pinned cells keep their data, see state_wait_hazard()
     if (!mem) {
         return true;
     }
@@ -4950,6 +5475,7 @@ void llama_memory_seq_cp(
           llama_seq_id seq_id_dst,
              llama_pos p0,
              llama_pos p1) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -4960,6 +5486,7 @@ void llama_memory_seq_cp(
 void llama_memory_seq_keep(
         llama_memory_t mem,
           llama_seq_id seq_id) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -4973,6 +5500,7 @@ void llama_memory_seq_add(
              llama_pos p0,
              llama_pos p1,
              llama_pos delta) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -4986,6 +5514,7 @@ void llama_memory_seq_div(
              llama_pos p0,
              llama_pos p1,
                    int d) {
+    g_llama_memory_epoch++;
     if (!mem) {
         return;
     }
@@ -5080,8 +5609,19 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
     return ctx->state_seq_get_size(seq_id, flags);
 }
 
+void llama_state_seq_wait(llama_context * ctx) {
+    ctx->state_wait();
+}
+
+void llama_state_seq_wait_buffer(const void * data, size_t size) {
+    state_writes_wait((const uint8_t *) data, (const uint8_t *) data + size);
+}
+
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ctx->synchronize();
+    // an async read orders its copies behind the queued work instead
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ASYNC)) {
+        ctx->synchronize();
+    }
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }

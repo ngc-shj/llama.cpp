@@ -148,6 +148,8 @@ public:
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
 
+    bool tokens_dev = false; // tokens is a view of another context's token device buffer, not an input
+
     float scale_tok = 1.0f;
 
     const int64_t n_embd = 0;
@@ -839,6 +841,15 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // with by_pos the flash attention computes the distances: self_rel_pos is I32 [n_kv + n_batch/n_stream, n_stream],
+    // the positions of the cells (INT32_MAX for the empty) followed by those of the tokens; only for a graph that asked
+    // for it (allow_by_pos), see build_inp_mem_hybrid_iswa_rel()
+    bool allow_by_pos = false;
+    bool by_pos = false;
+    // ...and the flash attention takes the mask from the positions as well (each stream holds one sequence): the KQ masks
+    // are not filled, the positions end with the window (0 for the full-attention layers)
+    bool pos_mask = false;
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -896,6 +907,9 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * tok_src       = nullptr; // ctx_tokens_src's token device buffer (read), see llama_set_tokens_dev_next()
+    ggml_tensor * tok_dev_out   = nullptr; // own token device buffer (write), see llama_set_tokens_dev()
+    int32_t       tok_dev_skip  = 0;
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -989,11 +1003,15 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.arch_options            == other.cparams.arch_options            &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            tok_src       == other.tok_src       &&
+            tok_dev_out   == other.tok_dev_out   &&
+            tok_dev_skip  == other.tok_dev_skip  &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1123,6 +1141,24 @@ struct llm_graph_amax_src1 {
 struct llm_graph_context {
     const llama_model & model;
 
+    // F32 copies of the input masks, made once per graph (build_attn with a relative-position bias)
+    mutable std::map<ggml_tensor *, ggml_tensor *> mask_f32;
+
+    // set by a model around build_attn: the flash attention node gathers table[idx[key, query], head, query]
+    // into its mask (ggml_flash_attn_ext_add_indexed_bias) instead of reading a per-head mask
+    mutable ggml_tensor * fa_bias_table = nullptr;
+    mutable ggml_tensor * s_slot_rev    = nullptr; // the rollback slot order {K-1, ..., 0}, once per graph
+    mutable ggml_tensor * fa_bias_idx   = nullptr;
+    mutable bool          fa_bias_by_pos = false;
+
+    // the accumulator precision of the flash attention nodes, see ggml_prec_set_acc(); a model whose Q and K are
+    // bounded may allow GGML_PREC_F16
+    ggml_prec fa_prec_acc = GGML_PREC_F32;
+
+    // the weighted sum over the experts of a MoE layer may be accumulated in any order (GGML_HINT_SUM_ANY_ORDER on the
+    // down projection): a backend may then add the slots into the token rows as they come, not bitwise reproducible
+    bool moe_sum_any_order = false;
+
     const llama_hparams & hparams;
     const llama_cparams & cparams;
     const llama_ubatch  & ubatch;
@@ -1175,6 +1211,9 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * tok_src;
+    ggml_tensor * tok_dev_out;
+    int32_t       tok_dev_skip;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1568,9 +1607,11 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
 
     // extent, extent_swa: the distance that the bias tables of the full and the SWA layers stop at
+    // allow_by_pos: the graph reads the positions-only layout of self_rel_pos (flash attention with a positional bias)
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
-            uint32_t extent_swa) const;
+            uint32_t extent_swa,
+            bool     allow_by_pos = false) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
@@ -1582,7 +1623,10 @@ struct llm_graph_context {
             ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            // without bias: a dense bias [n_kv, n_tokens/n_stream, n_head_q, n_stream] added to the mask, kept as a per-head
+            // mask of the flash attention; with neither, the model gave the flash attention node its bias (fa_bias_table)
+            ggml_tensor * kq_b = nullptr) const;
 
     //
     // pooling

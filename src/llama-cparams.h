@@ -3,6 +3,8 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -47,6 +49,7 @@ struct llama_cparams {
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+    bool fa_pos_bias;        // the devices of the attention layers gather a positional bias in flash attention (prefill)
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;
@@ -62,6 +65,13 @@ struct llama_cparams {
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    // options of one architecture, see llama_set_arch_option()
+    std::map<std::string, int64_t> arch_options;
+
+    int64_t arch_option(const char * key, int64_t def) const {
+        const auto it = arch_options.find(key);
+        return it == arch_options.end() ? def : it->second;
+    }
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

@@ -935,7 +935,24 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// Copies the KV cells of the sequence in the background (the other state on the device before the call returns): the
+// destination is complete once llama_state_seq_wait() returns, which a decode after the next one, a decode after a change
+// of the memory, a memory update (shift) and the state functions call first. The KV cells read are those the next ubatch
+// still attends to, so it does not overwrite them.
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC 8
+
+// with LLAMA_STATE_SEQ_FLAGS_ASYNC: also the KV cells are copied on the device before the call returns, for a context
+// whose next decode may overwrite them
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC_ALL 16
+
     typedef uint32_t llama_state_seq_flags;
+
+    // waits for the copies started with LLAMA_STATE_SEQ_FLAGS_ASYNC
+    LLAMA_API void llama_state_seq_wait(struct llama_context * ctx);
+
+    // waits until no copy started with LLAMA_STATE_SEQ_FLAGS_ASYNC, by any context, writes into [data, data + size): for
+    // a caller that frees or reuses a destination without waiting for the context that started the copy
+    LLAMA_API void llama_state_seq_wait_buffer(const void * data, size_t size);
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,
@@ -1225,6 +1242,30 @@ extern "C" {
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
+
+    // Keep the backend-sampled token of every output row in a device buffer: row i is output i of the last decode,
+    // written by the graph for the outputs from n_skip on (the rows before are the host's, llama_set_tokens_dev_rows()).
+    // Returns false if the context has no device for it.
+    LLAMA_API bool llama_set_tokens_dev(struct llama_context * ctx, bool value, int32_t n_skip);
+    // Overwrite rows of that buffer, ordered after the last decode
+    LLAMA_API bool llama_set_tokens_dev_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const llama_token * data);
+    // Read token ids from the token device buffer of ctx_src (see llama_set_tokens_dev()) when asked by llama_set_tokens_dev_next().
+    // Returns whether this context can, i.e. a device that reads the buffer also reads the token embeddings.
+    LLAMA_API bool llama_set_ctx_tokens_src(struct llama_context * ctx, struct llama_context * ctx_src);
+    // The next decode takes the ids of its n_tokens tokens from rows [0, n_tokens) of ctx_src's token device buffer,
+    // ordered after the decode that wrote them; the ids in the batch are ignored. The batch must fit one ubatch.
+    LLAMA_API void llama_set_tokens_dev_next(struct llama_context * ctx, int32_t n_tokens);
+    // With a token device buffer, read back only the backend-sampled token ids, in one copy from that buffer; the
+    // sampled logits, probs and candidates stay on the device. Each small copy costs device time between graphs.
+    LLAMA_API void llama_set_sampled_token_only(struct llama_context * ctx, bool value);
+
+    // An option of one model architecture, read by its graph (e.g. "dspark.draws", see src/models/dspark.cpp); a key
+    // no architecture reads is kept and ignored. A changed value takes effect at the next graph reserve.
+    LLAMA_API void llama_set_arch_option(struct llama_context * ctx, const char * key, int64_t value);
+
+    // Copy only the last n_rows unmasked h_nextn rows of each ubatch to host memory (0: all); the rows before keep
+    // stale values. For a single sequence whose reader needs the last rows only, e.g. the context state of a draft.
+    LLAMA_API void llama_set_embeddings_nextn_tail(struct llama_context * ctx, int32_t n_rows);
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);

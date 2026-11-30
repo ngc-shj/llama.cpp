@@ -1074,6 +1074,11 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // whether the worst-case graph of n_tokens tokens is reserved as an embedding batch: an arch that decodes token
+    // batches up to a bound only, and takes larger batches as embeddings (e.g. draft injections), saves the compute
+    // buffer of a token graph it never runs
+    virtual bool reserve_as_embd(uint32_t /*n_tokens*/, uint32_t /*n_seq_max*/) const { return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
@@ -1091,6 +1096,11 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+
+    // optional, runs after the tensor data is loaded
+    virtual void post_load_tensors() {}
+    // without allocation (memory fitting): the weights post_load_tensors() adds, sized but not filled
+    virtual void post_load_tensors_no_alloc() {}
 
 protected:
     llama_model_params params;
@@ -1148,6 +1158,14 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: a copy of 2D weights of one type and row length stacked by rows, in the buffer type of the first,
+    // or nullptr when they cannot be stacked (other types or shapes, host or repacked buffers, scales, Hadamard)
+    ggml_tensor * stack_rows(const std::vector<ggml_tensor *> & parts, const std::string & name);
+
+    // helper: a new 2D F32 weight from host data, in the device buffer type of `like`, or nullptr on a host buffer
+    ggml_tensor * new_weight_f32(const ggml_tensor * like, int64_t ne0, int64_t ne1, const std::string & name, const float * data);
+    ggml_backend_buffer_t alloc_derived(ggml_context * ctx, ggml_backend_buffer_type_t buft);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

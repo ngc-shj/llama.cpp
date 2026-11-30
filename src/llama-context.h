@@ -10,6 +10,11 @@
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
+
+#include <functional>
+#include <atomic>
+#include <memory>
+#include <thread>
 #include "ggml-opt.h"
 
 #include <array>
@@ -43,6 +48,45 @@ struct llama_memory_buffer {
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_context {
+    // a state copy finishing in the background (LLAMA_STATE_SEQ_FLAGS_ASYNC), and whether a ubatch ran since it started:
+    // the ubatch after that may overwrite the cells it reads
+    // device-side waits for the next graph, queued right before it runs: a wait queued earlier makes any host sync on the
+    // stream in between (input uploads) wait for the other context's batch
+    std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>> pending_waits;
+
+    void state_defer(std::function<void()> job, std::vector<std::function<void()>> unpins = {});
+    void state_wait() const;
+
+    // copies the ranges into a device buffer behind the queued work and records an event after them: the tensors and
+    // offsets then name the copies. false (and nothing copied) when a tensor is not on a device of this context
+    bool state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes);
+    ggml_backend_event_t state_stage_event() const { return state_stage_cur >= 0 ? state_stage_slots[state_stage_cur].ev.get() : nullptr; }
+    // waits for the jobs a ubatch may overwrite the cells of: those that saw a ubatch already, or a memory change
+    void state_wait_hazard();
+    void state_job_join(size_t i) const;
+
+    // several copies may be in flight (the host runs a ubatch ahead): each has a device stage slot of its own
+    struct state_stage_slot {
+        ggml_backend_buffer_ptr buf;
+        ggml_context_ptr        ctx;
+        ggml_backend_event_ptr  ev;
+        ggml_backend_t          backend = nullptr;
+        bool                    busy    = false;
+    };
+    struct state_job_info {
+        std::thread th;
+        int         ubatches = 0; // ubatches run since it started
+        uint64_t    epoch    = 0; // memory changes counted when it started
+        int         slot     = -1;
+        std::vector<std::function<void()>> unpins; // releases the KV cells the job reads, see llama_io_write_i::add_unpin()
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    // join the jobs that have ended, without waiting for the others
+    void state_reap() const;
+    mutable std::vector<state_stage_slot> state_stage_slots;
+    mutable std::vector<state_job_info>   state_jobs;
+    int state_stage_cur = -1; // the slot of the last state_stage, taken by the next state_defer
+
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
@@ -137,6 +181,15 @@ struct llama_context {
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
+
+    // token device buffer, see llama_set_tokens_dev()
+    bool set_tokens_dev(bool value, int32_t n_skip);
+    bool set_tokens_dev_rows(int64_t row0, int64_t n_rows, const llama_token * data);
+    bool set_ctx_tokens_src(llama_context * ctx_src);
+    void set_tokens_dev_next(int32_t n_tokens) { tokens_dev_next = n_tokens; }
+    void set_sampled_token_only(bool value) { sampled_token_only = value; }
+    void set_arch_option(const char * key, int64_t value);
+    void set_embeddings_nextn_tail(int32_t n_rows) { nextn_tail = n_rows; }
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
@@ -492,6 +545,27 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // backend-sampled token ids on the device, I32 [n_batch]: row i is output i of the last decode, read by
+    // ctx_tokens_src of another context; ordered with it by events like the layer input buffer
+    ggml_context_ptr        ctx_tok_dev;
+    ggml_backend_buffer_ptr buf_tok_dev;
+    ggml_backend_buffer_ptr buf_tok_stage; // pinned host rows for set_tokens_dev_rows(), nullptr if none
+    ggml_tensor *           tok_dev = nullptr;
+    int32_t                 tok_dev_skip = 0; // outputs before this are not written by the graph
+    std::vector<llama_token> tok_stage_host;
+    ggml_backend_dev_t      tok_dev_dev = nullptr;
+    ggml_backend_t          tok_backend = nullptr;
+    ggml_backend_event_ptr  ev_tok_written;
+    ggml_backend_event_ptr  ev_tok_read;
+    bool ev_tok_read_recorded = false;
+
+    // the context whose token device buffer a decode may read, see llama_set_tokens_dev_next()
+    llama_context * ctx_tokens_src = nullptr;
+    int32_t         tokens_dev_next = 0;
+    bool            sampled_token_only = false;
+    int32_t         nextn_tail = 0; // see llama_set_embeddings_nextn_tail()
+    ggml_tensor *   tok_src_cur = nullptr; // the buffer the decode in flight reads, for graph_params()
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

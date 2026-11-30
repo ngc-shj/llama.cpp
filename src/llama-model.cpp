@@ -2157,6 +2157,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        post_load_tensors_no_alloc();
         return true;
     }
 
@@ -2188,7 +2189,108 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_tensors();
+
     return true;
+}
+
+// the buffer of a weight derived after loading; without allocation an empty one, as for the loaded weights, so that
+// memory_breakdown() counts the tensors of its context
+ggml_backend_buffer_t llama_model_base::alloc_derived(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    if (!no_alloc()) {
+        return ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, 0);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        t->buffer = buf;
+    }
+    return buf;
+}
+
+ggml_tensor * llama_model_base::new_weight_f32(const ggml_tensor * like, int64_t ne0, int64_t ne1, const std::string & name, const float * data) {
+    if (like == nullptr || like->buffer == nullptr || ggml_backend_buffer_is_host(like->buffer)) {
+        return nullptr;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        return nullptr;
+    }
+    ggml_tensor * res = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne0, ne1);
+    ggml_set_name(res, name.c_str());
+    ggml_backend_buffer_ptr buffer { alloc_derived(ctx.get(), ggml_backend_buffer_get_type(like->buffer)) };
+    if (!buffer) {
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!no_alloc()) {
+        ggml_backend_tensor_set(res, data, 0, ggml_nbytes(res));
+    }
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+    return res;
+}
+
+ggml_tensor * llama_model_base::stack_rows(const std::vector<ggml_tensor *> & parts, const std::string & name) {
+    if (parts.empty() || !hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty()) {
+        return nullptr;
+    }
+    const ggml_tensor * first = parts[0];
+    // the product of the stack takes the precision of the first part, so every part must have it
+    const auto prec_of = [](const std::unordered_map<const ggml_tensor *, ggml_prec> & m, const ggml_tensor * t) {
+        const auto it = m.find(t);
+        return it != m.end() ? it->second : GGML_PREC_UNDEFINED;
+    };
+    int64_t ne1 = 0;
+    for (const ggml_tensor * t : parts) {
+        if (t == nullptr || prec_of(prec_policy.prec_acc, t) != prec_of(prec_policy.prec_acc, first) ||
+                prec_of(prec_policy.prec_src1, t) != prec_of(prec_policy.prec_src1, first) ||
+                t->type != first->type || t->ne[0] != first->ne[0] || t->ne[2] != 1 || t->ne[3] != 1 ||
+                !ggml_is_contiguous(t) || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer) ||
+                ggml_backend_buffer_get_type(t->buffer) != ggml_backend_buffer_get_type(first->buffer) ||
+                get_w_scale(t) != nullptr) {
+            return nullptr;
+        }
+        ne1 += t->ne[1];
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        return nullptr;
+    }
+    ggml_tensor * res = ggml_new_tensor_2d(ctx.get(), first->type, first->ne[0], ne1);
+    ggml_set_name(res, name.c_str());
+
+    ggml_backend_buffer_ptr buffer { alloc_derived(ctx.get(), ggml_backend_buffer_get_type(first->buffer)) };
+    if (!buffer) {
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> data;
+    size_t offs = 0;
+    for (const ggml_tensor * t : no_alloc() ? std::vector<ggml_tensor *>() : parts) {
+        data.resize(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, data.data(), 0, data.size());
+        ggml_backend_tensor_set(res, data.data(), offs, data.size());
+        offs += data.size();
+    }
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+    return res;
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
