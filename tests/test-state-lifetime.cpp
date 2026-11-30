@@ -1,0 +1,187 @@
+//
+// test-state-lifetime - a background state copy (LLAMA_STATE_SEQ_FLAGS_ASYNC) must not write into a buffer after it was
+// handed back, nor read cells after they were cleared. The copies are held at the hook of a LLAMA_STATE_TEST_HOOKS build,
+// so every case is decided by order, not by timing:
+//
+//   test-state-lifetime -m model.gguf
+//
+
+#include "common.h"
+#include "llama.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" LLAMA_API void llama_test_set_state_copy_hook(void (*hook)());
+
+static std::mutex              g_mutex;
+static std::condition_variable g_cv;
+static bool                    g_released = true;
+
+// called by every background state copy before it reads anything
+static void hold_copy() {
+    std::unique_lock<std::mutex> lock(g_mutex);
+    g_cv.wait(lock, [] { return g_released; });
+}
+
+static void hold() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_released = false;
+}
+
+static void release() {
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_released = true;
+    }
+    g_cv.notify_all();
+}
+
+// the copies stay held until well after the caller's next steps: an implementation that waits for them proceeds once
+// they are released, one that does not runs those steps first
+static std::thread release_later() {
+    return std::thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        release();
+    });
+}
+
+static const uint8_t CANARY = 0xA5;
+
+static bool is_canary(const uint8_t * p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] != CANARY) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const llama_state_seq_flags FLAGS_SYNC  = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+static const llama_state_seq_flags FLAGS_ASYNC = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC;
+
+static bool decode_prompt(llama_context * ctx, const llama_vocab * vocab, int n_tokens) {
+    std::string text;
+    while ((int) text.size() < 8*n_tokens) {
+        text += "The quick brown fox jumps over the lazy dog while the river runs past the old mill. ";
+    }
+    std::vector<llama_token> tokens = common_tokenize(vocab, text, true, false);
+    tokens.resize(n_tokens);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    return llama_decode(ctx, llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) == 0;
+}
+
+// a save that fails after it collected KV reads must not write into the buffer it returned 0 for
+static bool test_failed_save(llama_context * ctx) {
+    const size_t need = llama_state_seq_get_size_ext(ctx, 0, FLAGS_ASYNC);
+    std::vector<uint8_t> dst(need - 1);
+
+    hold();
+    std::thread rel = release_later();
+    const size_t n = llama_state_seq_get_data_ext(ctx, dst.data(), dst.size(), 0, FLAGS_ASYNC);
+    std::memset(dst.data(), CANARY, dst.size());
+    rel.join();
+    llama_state_seq_wait(ctx);
+
+    const bool ok = n == 0 && is_canary(dst.data(), dst.size());
+    printf("failed save (%zu of %zu bytes): returned %zu, buffer %s -> %s\n", dst.size(), need, n,
+            is_canary(dst.data(), dst.size()) ? "untouched" : "WRITTEN AFTER RETURN", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// clearing the memory data while a save still reads it must not change what the save returns
+static bool test_clear_during_save(llama_context * ctx) {
+    const size_t need = llama_state_seq_get_size_ext(ctx, 0, FLAGS_SYNC);
+    std::vector<uint8_t> ref(need), dst(need);
+    const size_t n_ref = llama_state_seq_get_data_ext(ctx, ref.data(), ref.size(), 0, FLAGS_SYNC);
+
+    hold();
+    std::thread rel = release_later();
+    const size_t n = llama_state_seq_get_data_ext(ctx, dst.data(), dst.size(), 0, FLAGS_ASYNC);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    rel.join();
+    llama_state_seq_wait(ctx);
+
+    const bool same = n == n_ref && std::memcmp(ref.data(), dst.data(), n_ref) == 0;
+    printf("clear during save (%zu bytes): %s -> %s\n", n_ref, same ? "same as a synchronous save" : "DIFFERS", same ? "PASS" : "FAIL");
+    return same;
+}
+
+// a checkpoint buffer dropped while its copy runs (prompt clear, restore, context shift, LoRA change, ...) goes back to
+// the state allocator of common, which may hand the same block to the next checkpoint
+static bool test_dropped_checkpoint(llama_context * ctx) {
+    const size_t need = llama_state_seq_get_size_ext(ctx, 0, FLAGS_ASYNC);
+
+    hold();
+    std::thread rel = release_later();
+    const uint8_t * first = nullptr;
+    {
+        common_state_data dst(need);
+        first = dst.data();
+        llama_state_seq_get_data_ext(ctx, dst.data(), dst.size(), 0, FLAGS_ASYNC);
+    }
+    common_state_data next(need);
+    std::memset(next.data(), CANARY, next.size());
+    rel.join();
+    llama_state_seq_wait(ctx);
+
+    const bool ok = is_canary(next.data(), next.size());
+    printf("dropped checkpoint (%zu bytes, block %s): next checkpoint %s -> %s\n", need,
+            next.data() == first ? "reused" : "not reused", ok ? "untouched" : "OVERWRITTEN", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+int main(int argc, char ** argv) {
+    std::string model_path;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "-m") == 0) {
+            model_path = argv[i + 1];
+        }
+    }
+    if (model_path.empty()) {
+        fprintf(stderr, "usage: %s -m model.gguf\n", argv[0]);
+        return 2;
+    }
+
+    llama_backend_init();
+    llama_test_set_state_copy_hook(hold_copy);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 999;
+    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (!model) {
+        fprintf(stderr, "failed to load %s\n", model_path.c_str());
+        return 2;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx   = 4096;
+    cparams.n_batch = 1024;
+    cparams.n_ubatch = 512;
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        fprintf(stderr, "failed to create the context\n");
+        return 2;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    // enough cells that a checkpoint is a pooled block of the state allocator (16 MiB and up)
+    const int n_tokens = 1000;
+    bool ok = true;
+    ok &= decode_prompt(ctx, vocab, n_tokens) && test_failed_save(ctx);
+    ok &= decode_prompt(ctx, vocab, n_tokens) && test_clear_during_save(ctx);
+    ok &= decode_prompt(ctx, vocab, n_tokens) && test_dropped_checkpoint(ctx);
+
+    llama_free(ctx);
+    llama_model_free(model);
+    llama_backend_free();
+
+    printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
+    return ok ? 0 : 1;
+}
