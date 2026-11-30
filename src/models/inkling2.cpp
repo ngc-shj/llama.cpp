@@ -157,6 +157,81 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+// NVFP4 experts [K, N, E] into the tiles of GGML_TENSOR_FLAG_NVFP4_TILED (blocks of 64 values: 4 scale bytes, 32 quant bytes)
+static void inkling2_tile_nvfp4(const uint8_t * src, uint8_t * dst, const int64_t K, const int64_t N, const int64_t E, const bool glu) {
+    const int64_t S = K/32, row_bytes = K/64*36;
+    for (int64_t e = 0; e < E; ++e) {
+        for (int64_t rt = 0; rt < N/256; ++rt) {
+            for (int64_t s = 0; s < S; ++s) {
+                uint8_t * tile = dst + ((e*(N/256) + rt)*S + s)*4608;
+                for (int64_t r = 0; r < 256; ++r) {
+                    const int64_t w   = r % 16;
+                    const int64_t row = glu ? (w < 8 ? 0 : N/2) + rt*128 + (r/16)*8 + w % 8 : rt*256 + r;
+                    const uint8_t * blk = src + (e*N + row)*row_bytes + (s/2)*36;
+                    const int64_t sub = (s % 2)*2;
+                    memcpy(tile + r*16, blk + 4 + sub*8, 16);
+                    tile[4096 + r*2 + 0] = blk[sub + 0];
+                    tile[4096 + r*2 + 1] = blk[sub + 1];
+                }
+            }
+        }
+    }
+}
+
+void llama_model_inkling2::post_load_tensors() {
+    // the NVFP4 experts on a CUDA device in tiles for its MoE kernels; LLAMA_INKLING_NO_TILE keeps the ggml layout
+    if (!getenv("LLAMA_INKLING_NO_TILE") && !no_alloc()) {
+        std::vector<uint8_t> src, dst;
+        for (int il = 0; il < n_layer_phys(); ++il) {
+            for (ggml_tensor * t : { layers[il].ffn_gate_up_exps, layers[il].ffn_down_exps }) {
+                if (!t || t->type != GGML_TYPE_NVFP4 || !t->buffer || ggml_backend_buffer_is_host(t->buffer) ||
+                        strncmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)), "CUDA", 4) != 0 ||
+                        t->ne[0] % 64 != 0 || t->ne[1] % 256 != 0 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
+                    continue;
+                }
+                const bool glu = t == layers[il].ffn_gate_up_exps;
+                src.resize(ggml_nbytes(t));
+                dst.resize(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, src.data(), 0, src.size());
+                inkling2_tile_nvfp4(src.data(), dst.data(), t->ne[0], t->ne[1], t->ne[2], glu);
+                ggml_backend_tensor_set(t, dst.data(), 0, dst.size());
+                t->flags |= GGML_TENSOR_FLAG_NVFP4_TILED | (glu ? GGML_TENSOR_FLAG_NVFP4_TILED_GLU : 0);
+            }
+        }
+    }
+
+    for (int il = 0; il < n_layer_phys(); ++il) {
+        const auto & layer = layers[il];
+        if (ggml_tensor * t = stack_rows({layer.wq, layer.attn_rel, layer.wqkv_gate}, format("blk.%d.attn_q_rel_gate.weight", il))) {
+            stacked[layer.wq] = t;
+        }
+        if (hparams.is_swa(il)) {
+            if (ggml_tensor * t = stack_rows({layer.wk, layer.wv}, format("blk.%d.attn_kv.weight", il))) {
+                stacked[layer.wk] = t;
+            }
+        }
+
+        // clip(r) = t*l2_norm(r, t), the bias is linear in r: fold t into the table, next to the zero bin
+        const ggml_tensor * rb = layer.attn_rel_bias;
+        if (rb && rb->type == GGML_TYPE_F32 && ggml_is_contiguous(rb)) {
+            const int64_t n_rel = rb->ne[0], n_bin = rb->ne[1];
+            // zero bins past the extent up to a multiple of 8: the F16 table rows are 16-byte aligned for the flash attention,
+            // and the extra bins equal the zero bin the distances past the extent clamp to
+            const int64_t n_bin_pad = GGML_PAD(n_bin + 1, 8);
+            std::vector<float> data(n_bin_pad*n_rel, 0.0f);
+            if (!no_alloc()) {
+                ggml_backend_tensor_get(rb, data.data(), 0, ggml_nbytes(rb));
+            }
+            for (int64_t k = 0; k < n_bin*n_rel; ++k) {
+                data[k] *= hparams.f_relative_clip;
+            }
+            if (ggml_tensor * t = new_weight_f32(rb, n_rel, n_bin_pad, format("blk.%d.attn_rel_bias_folded.weight", il), data.data())) {
+                rel_bias_folded[rb] = t;
+            }
+        }
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -195,14 +270,32 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
         states = ggml_concat(ctx0, mix_stack(blocks), states, 1);
     }
 
-    // one token needs no copy of the queries
-    ggml_tensor * queries = n_tokens == 1 ? query :
-        ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
-
-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+    // the queries broadcast over the tokens as the first operand, the scores then come out [n_queries, n_states, n_tokens]
+    // and the softmax over the states needs them transposed; one token takes the states first and needs no copy
+    ggml_tensor * scores = n_tokens == 1 ? ggml_mul_mat(ctx0, states, query) :
+        ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul_mat(ctx0, query, states)));
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    // the weighted sum over the stack as an outer product reads the states and the scores in place, no transposed copy
+    ggml_tensor * mixed = ggml_out_prod(ctx0, states, ggml_transpose(ctx0, scores)); // [n_embd, n_queries, n_tokens]
+    ggml_prec_set_acc(mixed, GGML_PREC_F32);
+
+    // several tokens: one copy to [n_embd, n_tokens, n_queries] makes every column a contiguous view (mix_column)
+    // instead of a copy per column; a backend can write the product in that order directly
+    if (n_tokens > 1 && mixed->ne[1] > 1) {
+        mixed = ggml_cont(ctx0, ggml_permute(ctx0, mixed, 0, 2, 1, 3));
+    }
+    return mixed;
+}
+
+// column j of a mix() result, [n_embd, n_tokens]; one token is a contiguous view
+ggml_tensor * llama_model_inkling2::graph::mix_column(ggml_tensor * mixed, int64_t j) {
+    // [n_embd, n_queries, n_tokens], or the [n_embd, n_tokens, n_queries] copy mix() makes for several tokens
+    const bool by_query = mixed->op == GGML_OP_CONT && mixed->src[0]->op == GGML_OP_PERMUTE;
+    ggml_tensor * col = by_query
+        ? ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], j*mixed->nb[2])
+        : ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
+    return ggml_is_contiguous(col) ? col : ggml_cont(ctx0, col);
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -220,14 +313,15 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
     const int64_t n_seqs       = ubatch.n_seqs;
 
-    // add the taps input first and the result right after the state store, so the conv ops are consecutive and backends can fuse them
     if (dynamic) {
+        // the taps first: the conv, its taps and the residual then follow each other, a backend can run them as one
         ggml_build_forward_expand(gf, dynamic);
     }
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
-    ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+    // cur may be a strided view of a stacked product: view it per sequence rather than reshape
+    ggml_tensor * x = ggml_transpose(ctx0, ggml_view_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs, cur->nb[1], cur->nb[1]*n_seq_tokens, 0));
     x = ggml_concat(ctx0, past, x, 0);
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
@@ -254,6 +348,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     }
 
     out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    // keep the state copy, the conv, the taps, the add and the scale adjacent, a backend can run them as one
     ggml_build_forward_expand(gf, out);
 
     return out;
@@ -273,11 +368,17 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 }
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
-    inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
+    inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa, /*allow_by_pos =*/ true);
+    attn = inp->get_attn();
     recr = inp->get_recr();
 
     ggml_tensor * inp_pos = build_inp_pos();
     inp_out_ids = build_inp_out_ids();
+
+    // log-scaled positions: 1 + alpha*log(max(1, (pos + 1)/floor)), multiplies q and r of the full-attention layers
+    tau = ggml_scale_bias(ctx0, ggml_cast(ctx0, inp_pos, GGML_TYPE_F32), 1.0f, 1.0f);
+    tau = ggml_log(ctx0, ggml_clamp(ctx0, ggml_scale(ctx0, tau, 1.0f/hparams.n_log_scale_floor), 1.0f, INFINITY));
+    tau = ggml_reshape_3d(ctx0, ggml_scale_bias(ctx0, tau, hparams.f_log_scale_alpha, 1.0f), 1, 1, n_tokens);
 
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
 
@@ -285,12 +386,6 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     if (ubatch.token) {
         cur = build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
-
-    // log-scaled positions: 1 + alpha*log(max(1, (pos + 1)/floor)), multiplies q and r of the full-attention layers
-    tau = ggml_scale_bias(ctx0, ggml_cast(ctx0, inp_pos, GGML_TYPE_F32), 1.0f, 1.0f);
-    tau = ggml_log(ctx0, ggml_clamp(ctx0, ggml_scale(ctx0, tau, 1.0f/hparams.n_log_scale_floor), 1.0f, INFINITY));
-    tau = ggml_reshape_3d(ctx0, ggml_scale_bias(ctx0, tau, hparams.f_log_scale_alpha, 1.0f), 1, 1, n_tokens);
-    ggml_build_forward_expand(gf, tau);
 
     return cur;
 }
@@ -309,7 +404,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+        return mix_column(messages, ctrl);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -323,7 +418,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+            inputs[j] = mix_column(mixed, is_swa ? 0 : j);
         }
     }
 
@@ -349,17 +444,70 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        const auto & m = static_cast<const llama_model_inkling2 &>(model);
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+        // rows [offs, offs + n) of a stacked product, [n, n_tokens]; one token is a contiguous view, otherwise the rows
+        // stay a strided view where the consumers take one (q, r, k, v), the gate gets a copy
+        auto rows = [&](ggml_tensor * prod, int64_t offs, int64_t n, bool keep_view = true) {
+            ggml_tensor * v = ggml_view_2d(ctx0, prod, n, n_tokens, prod->nb[1], offs*ggml_element_size(prod));
+            return keep_view || ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
+        };
+        // [a, b, n_tokens] of a [a*b, n_tokens] view, without a copy
+        auto heads = [&](ggml_tensor * t, int64_t a, int64_t b) {
+            return ggml_view_3d(ctx0, t, a, b, n_tokens, a*ggml_element_size(t), t->nb[1], 0);
+        };
+        auto stacked = [&](const ggml_tensor * w) {
+            const auto it = m.stacked.find(w);
+            return loras->empty() && it != m.stacked.end() ? it->second : nullptr;
+        };
+
+        ggml_tensor * q_raw, * r_raw, * g_raw, * k_raw, * v_raw;
+        if (ggml_tensor * w = stacked(layer.wq)) {
+            ggml_tensor * prod = ggml_mul_mat(ctx0, w, inputs[0]);
+            prec_policy.apply(prod, layer.wq);
+            const int64_t n_q = layer.wq->ne[1], n_r = layer.attn_rel->ne[1];
+            q_raw = rows(prod, 0,         n_q);
+            r_raw = rows(prod, n_q,       n_r);
+            g_raw = rows(prod, n_q + n_r, layer.wqkv_gate->ne[1], false);
+        } else {
+            q_raw = build_lora_mm(layer.wq,        inputs[0]);
+            r_raw = build_lora_mm(layer.attn_rel,  inputs[0]);
+            g_raw = build_lora_mm(layer.wqkv_gate, inputs[0]);
+        }
+        ggml_tensor * w_kv = stacked(layer.wk);
+        if (w_kv && inputs[1] == inputs[2]) {
+            ggml_tensor * prod = ggml_mul_mat(ctx0, w_kv, inputs[1]);
+            prec_policy.apply(prod, layer.wk);
+            k_raw = rows(prod, 0,            n_embd_k_gqa);
+            v_raw = rows(prod, n_embd_k_gqa, layer.wv->ne[1]);
+        } else {
+            k_raw = build_lora_mm(layer.wk, inputs[1]);
+            v_raw = build_lora_mm(layer.wv, inputs[2]);
+        }
+
+        const float qk_clip = hparams.f_qk_clip;
+
+        // the head norms of k and v right after their convolutions, a backend can run each pair as one; v first, so that
+        // with a message per input the two convolutions of a SWA layer are next to each other and a backend can run them as one
+        ggml_build_forward_expand(gf, v_raw);
+        ggml_tensor * Qcur = q_raw;
+        ggml_tensor * Kcur = convolve(k_raw, layer.attn_k_conv,
+                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+        Kcur = ggml_l2_norm(ctx0, ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), qk_clip);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_tensor * Vcur = convolve(v_raw, layer.attn_v_conv,
+                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
         Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_tensor * Rcur = r_raw;
+
+        // the q and k clips share the threshold t, folded into the attention scale: clip(q)·clip(k) = t²*l2_norm(q, t)·l2_norm(k, t)
+        Qcur = ggml_l2_norm(ctx0, ggml_mul(ctx0, heads(Qcur, n_embd_head, n_head), layer.attn_q_clip), qk_clip);
+        const auto it_rb = m.rel_bias_folded.find(layer.attn_rel_bias);
+        ggml_tensor * rel_bias = it_rb != m.rel_bias_folded.end() ? it_rb->second : nullptr;
+        Rcur = heads(Rcur, hparams.n_relative, n_head);
+        Rcur = rel_bias ? ggml_l2_norm(ctx0, ggml_mul(ctx0, Rcur, layer.attn_rel_clip), hparams.f_relative_clip)
+                        : clip(Rcur, layer.attn_rel_clip, hparams.f_relative_clip);
 
         if (!is_swa) {
             Qcur = ggml_mul(ctx0, Qcur, tau);
@@ -371,12 +519,39 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
+        const int64_t n_kv     = inp->by_pos ? rel_pos->ne[0] - n_tokens/rel_pos->ne[1] - (inp->pos_mask ? 1 : 0) : rel_pos->ne[0];
+
+        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_build_forward_expand(gf, sinks); // before the table: its projection, sub and cast run as one kernel
+
+        // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+        const int64_t n_bin_pad = GGML_PAD(layer.attn_rel_bias->ne[1] + 1, 8);
+        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias ? rel_bias :
+                ggml_pad(ctx0, layer.attn_rel_bias, 0, int(n_bin_pad - layer.attn_rel_bias->ne[1]), 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        // prefill with flash attention: the kernel gathers the bias by distance itself, no [n_kv, n_tokens, n_head] mask;
+        // a few tokens take the small mask and the vector kernels
+        ggml_tensor * kq_b = nullptr;
+        if (inp->by_pos) {
+            // the last bin is the one past the extent
+            GGML_ASSERT(table->ne[0] == GGML_PAD(int64_t(is_swa ? inp->extent_swa : inp->extent) + 1, 8));
+            // F16: the kernel rounds mask + bias to F16 anyway, and the mask is 0 or -inf
+            fa_bias_table  = ggml_cast(ctx0, table, GGML_TYPE_F16);
+            fa_bias_idx    = rel_pos;
+            fa_bias_by_pos = true;
+        } else {
+            table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
+
+            kq_b = ggml_get_rows(ctx0, table, rel_pos);
+            kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+            kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
+            cb(kq_b, "kq_b", il);
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
@@ -387,9 +562,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, nullptr, sinks, qk_clip*qk_clip/sqrtf(n_embd_head), il, kq_b);
+        fa_bias_table = fa_bias_idx = nullptr;
+        fa_bias_by_pos = false;
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, g_raw));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }
@@ -399,7 +576,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         blocks.push_back(inpSA);
     } else {
         cur = ggml_add(ctx0, inpSA, cur);
-        ggml_build_forward_expand(gf, cur); // right after the conv, so backends can fuse the add into it
+        ggml_build_forward_expand(gf, cur); // next to the convolution before it
     }
 
     ggml_tensor * ffn_inp = cur;
@@ -431,7 +608,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(cur, "ffn_out", il);
 
     cur = ggml_add(ctx0, ffn_inp, cur);
-    ggml_build_forward_expand(gf, cur);
+    ggml_build_forward_expand(gf, cur); // next to the convolution before it
     cb(cur, "l_out", il);
 
     return cur;
@@ -468,6 +645,11 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 }
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    // Q and K are L2-normalized and clipped: the dot products stay far inside FP16 range
+    fa_prec_acc = GGML_PREC_F16;
+    // the MoE block may add its slots into the token rows with atomics: faster prefill, not bitwise reproducible
+    moe_sum_any_order = cparams.arch_option("inkling2.moe_sum_any_order", 0) != 0;
+
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;

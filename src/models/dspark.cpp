@@ -340,7 +340,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
-        if (rnn_state) {
+        if (rnn_state && g.cparams.arch_option("dspark.draws", 1)) {
             cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
     }
@@ -417,7 +417,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (rnn_state) {
+        // without draws (greedy drafting) the rnn head needs the argmax only, see the "dspark.draws" option
+        if (rnn_state && g.cparams.arch_option("dspark.draws", 1)) {
             ggml_tensor * packed = draw(col, i, prev);
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {
@@ -454,6 +455,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 }
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
+    fa_prec_acc = GGML_PREC_F16;
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.embd || ubatch.embd_row) {
         build_inject();
@@ -496,6 +498,16 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     }
 
     ggml_tensor * cur = build_layers(inp_tokens);
+
+    // a draft with the rnn head decodes its blocks with their state; only the worst-case graph reserved at ubatch size
+    // has none: its lm head takes as many rows as the sequences may output, or the full-vocabulary logits of a whole
+    // ubatch (~1.6 GB per 1024 tokens) would size the compute buffer (the injections that make the ubatch large have none)
+    if (hparams.dspark_f_rnn && !rnn_state) {
+        const int64_t n_rows = std::min<int64_t>(n_tokens, (int64_t) cparams.n_outputs_max_per_seq*ubatch.n_seqs_unq);
+        if (n_rows < n_tokens) {
+            cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_rows, cur->nb[1], 0);
+        }
+    }
 
     build_logits(cur);
 
