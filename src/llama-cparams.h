@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,7 @@ struct llama_cparams {
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
+    bool fa_pos_bias;        // the devices of the attention layers gather a positional bias in flash attention (prefill)
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;
@@ -69,6 +71,13 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    // options of one architecture, see llama_set_arch_option()
+    std::map<std::string, int64_t> arch_options;
+
+    int64_t arch_option(const char * key, int64_t def) const {
+        const auto it = arch_options.find(key);
+        return it == arch_options.end() ? def : it->second;
+    }
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
