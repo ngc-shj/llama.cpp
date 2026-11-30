@@ -305,6 +305,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    bool spec_deferred = false; // spec_draft holds placeholders until the draft is collected, see spec_collect()
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -2708,6 +2709,14 @@ private:
         return true;
     }
 
+    // called before the slot drops a checkpoint: a background copy may still be writing into it
+    void ckpt_wait() const {
+        llama_state_seq_wait(ctx_tgt);
+        if (ctx_dft) {
+            llama_state_seq_wait(ctx_dft);
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2724,6 +2733,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+                ckpt_wait();
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -2739,6 +2749,7 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+            ckpt_wait();
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
@@ -2748,6 +2759,7 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                    ckpt_wait();
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -2765,8 +2777,9 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        // the KV part copies while the next ubatch runs (the recurrent state cannot wait: that ubatch changes it)
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_ASYNC_ALL);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -2830,6 +2843,8 @@ private:
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
         const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        // the newest checkpoints may still be filled in the background
+        ckpt_wait();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
@@ -3901,6 +3916,8 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        // spec_collect() puts the drafted tokens in with set_token(), which needs a text-only prompt
+                        common_speculative_get_draft_params(spec.get(), slot.id).allow_deferred = slot.mctx == nullptr;
 
                         drafting.push_back(&slot);
                     }
@@ -3919,6 +3936,8 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            slot.spec_deferred = common_speculative_get_draft_params(spec.get(), slot.id).deferred;
 
             slot.stats.n_draft_tokens += draft.size();
 
@@ -4280,6 +4299,7 @@ private:
                                     const auto & cur = **it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        ckpt_wait();
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
@@ -4475,12 +4495,15 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // break at the last user message, or at user messages at least min step past the last checkpoint,
+                        // not before checkpoint_min_pos (re-processing those may cost less than the extra short batch)
+                        if (do_checkpoint && slot.prompt.n_tokens() >= params_base.checkpoint_min_pos && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // a user message within checkpoint_end_gap of the prompt end is left to the end checkpoint
+                            const bool far_from_end = slot.task->n_tokens() - pos > params_base.checkpoint_end_gap;
+                            if (far_from_end && (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
@@ -4490,7 +4513,9 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        // not before checkpoint_min_pos either: a prompt just over n_batch would start with a batch of a
+                        // few tokens (2051 tokens: 3 + 2044 + 4) for a checkpoint of almost nothing
+                        if (do_checkpoint && slot.prompt.n_tokens() >= params_base.checkpoint_min_pos) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4536,9 +4561,16 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user message or we are near the
+                        // end of the prompt. With checkpoint_end_gap: near the end only at its breaks (4 + n_ubatch and 4
+                        // tokens before it), and no user message within the gap, for a state that is costly to copy
+                        if (params_base.checkpoint_end_gap > 0) {
+                            const int32_t n_left = slot.task->n_tokens() - n_tokens_start;
+                            const bool at_end_break = near_prompt_end && (n_left == std::min(n_batch, 4 + n_ubatch) || n_left == 4);
+                            if (!(is_user_start && n_left > params_base.checkpoint_end_gap) && !at_end_break) {
+                                do_checkpoint = false;
+                            }
+                        } else if (!is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -4632,6 +4664,21 @@ private:
         return true;
     }
 
+    // read a deferred draft back and put its tokens in place of the placeholders
+    void spec_collect(server_slot & slot, int32_t off) {
+        common_speculative_draft_collect(spec.get());
+        slot.spec_deferred = false;
+
+        const size_t n = slot.spec_draft.size();
+        GGML_ASSERT(slot.spec_i_batch.size() == n + 1 && slot.prompt.tokens.size() >= n);
+        const size_t base = slot.prompt.tokens.size() - n;
+        for (size_t i = 0; i < n; ++i) {
+            slot.prompt.tokens.set_token(base + i, slot.spec_draft[i]);
+            batch.tokens[slot.spec_i_batch[i + 1]].token = slot.spec_draft[i];
+        }
+        batch.render(off, batch.view.size());
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4668,8 +4715,36 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        // a draft that reads the target batch on the device is queued behind it before the outputs are waited for, so the
+        // device goes from the target batch to the draft without waiting for the host
+        bool spec_queued = false;
+        bool spec_ok     = true;
+        // a deferred draft is read on the device by this batch when it is the whole batch, otherwise read back first
+        server_slot * slot_deferred = nullptr;
+        for (auto & slot : slots) {
+            if (slot.spec_deferred) {
+                slot_deferred = &slot;
+            }
+        }
+        const bool tokens_dev = slot_deferred && off == 0 && batch.view.size() == (int32_t) slot_deferred->spec_draft.size() + 1 &&
+            !slot_deferred->spec_i_batch.empty() && slot_deferred->spec_i_batch[0] == 0;
+        if (slot_deferred && !tokens_dev) {
+            spec_collect(*slot_deferred, off);
+        }
+
         queue_tasks.yield_to_queue([&]() {
+            if (tokens_dev) {
+                llama_set_tokens_dev_next(ctx_tgt, batch.view.size());
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (tokens_dev) {
+                // the injection below reuses the draft context
+                spec_collect(*slot_deferred, off);
+            }
+            if (ret == 0 && spec && common_speculative_process_on_device(spec.get())) {
+                spec_ok     = common_speculative_process(spec.get(), batch.view);
+                spec_queued = true;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4732,10 +4807,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = spec_ok;
+            if (!spec_queued) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

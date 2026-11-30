@@ -553,6 +553,7 @@ struct common_params {
     std::vector<std::string> in_files;   // all input files
     std::vector<std::string> antiprompt; // strings upon which more user input is prompted (a.k.a. reverse prompts)
     std::vector<llama_model_kv_override> kv_overrides;
+    std::vector<std::pair<std::string, int64_t>> arch_options; // --arch-option, see llama_set_arch_option()
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
@@ -662,6 +663,9 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t checkpoint_min_pos  = 0;     // no checkpoint break before this many prompt tokens
+    int32_t checkpoint_end_gap  = 0;     // no user-message checkpoint this close to the prompt end, and near the end only
+                                         // the two end breaks; 0 = upstream policy
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
@@ -1338,8 +1342,29 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
 };
 
+// large blocks for sequence state data: freed blocks are kept for reuse, as a fresh allocation of a checkpoint
+// (~160 MiB) is faulted in and zeroed by the kernel while the state is written into it
+void * common_state_block_alloc(size_t n);
+void   common_state_block_free(void * p, size_t n);
+
+template <typename T>
+struct common_state_allocator : common_no_init_allocator<T> {
+    template <typename U> struct rebind { using other = common_state_allocator<U>; };
+
+    common_state_allocator() = default;
+    template <typename U> common_state_allocator(const common_state_allocator<U> &) {}
+
+    T *  allocate(size_t n)             { return (T *) common_state_block_alloc(n * sizeof(T)); }
+    void deallocate(T * p, size_t n)    { common_state_block_free(p, n * sizeof(T)); }
+};
+
+template <typename T, typename U>
+bool operator==(const common_state_allocator<T> &, const common_state_allocator<U> &) { return true; }
+template <typename T, typename U>
+bool operator!=(const common_state_allocator<T> &, const common_state_allocator<U> &) { return false; }
+
 // sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+using common_state_data = std::vector<uint8_t, common_state_allocator<uint8_t>>;
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

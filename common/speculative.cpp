@@ -208,7 +208,14 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    // false when process() reads the target batch only on the device (ordered by events), so it may be queued before
+    // the outputs of that batch are read back
+    virtual bool process_reads_host() const { return true; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+
+    // fill the results draft() left deferred
+    virtual void collect(common_speculative_draft_params_vec & /*dparams*/) {}
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
@@ -1142,7 +1149,10 @@ protected:
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
-    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    // n_after: the rows of the sequence that this process() call injects after the chunk
+    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/, int32_t /*n_after*/) {}
+    // called before each injection, which replaces h_nextn; n_rows: the rows of the sequence from this one on
+    virtual void before_inject(llama_seq_id /*seq_id*/, int32_t /*n_rows*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1157,6 +1167,10 @@ public:
             llama_sampler_free(backend_chains[seq_id]);
         }
         backend_chains.clear();
+    }
+
+    bool process_reads_host() const override {
+        return !use_dev_features;
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1229,6 +1243,8 @@ public:
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
+                before_inject(seq_id, n_rows - offset);
+
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
@@ -1245,7 +1261,7 @@ public:
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
-                    store_context_features(seq_id, n_chunk);
+                    store_context_features(seq_id, n_chunk, n_rows - offset - n_chunk);
                     continue;
                 }
 
@@ -1276,7 +1292,7 @@ public:
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
-                store_context_features(seq_id, n_chunk);
+                store_context_features(seq_id, n_chunk, n_rows - offset - n_chunk);
             }
         }
 
@@ -1388,6 +1404,39 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
+    // greedy draft tokens kept on the device for the verify (-1: not set up yet, 0: off, 1: on), and the draft
+    // whose tokens are still to be read back, see collect()
+    int          dev_tokens = -1;
+    llama_seq_id deferred_seq = -1;
+    int32_t      deferred_n_block = 0;
+
+    void dev_tokens_init() {
+        auto * ctx_dft = params.ctx_dft;
+        const char * env = getenv("LLAMA_SPEC_DEV_TOKENS");
+        dev_tokens = 0;
+        const bool want = use_dev_features && params.p_min <= 0.0f && !sample_from_anchor && (env == nullptr || atoi(env) != 0) &&
+            std::all_of(backend_chains.begin(), backend_chains.end(), [](llama_sampler * c) { return c != nullptr; });
+        // row 0 of the verify is the anchor the host writes, the graph writes the draft rows after it
+        if (want && llama_set_tokens_dev(ctx_dft, true, 1)) {
+            if (llama_set_ctx_tokens_src(params.ctx_tgt, ctx_dft)) {
+                // the argmax on the device, the token the host picks as candidate 0 of the top-k
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+                    GGML_ASSERT(llama_set_sampler(ctx_dft, seq_id, chain));
+                    llama_sampler_free(backend_chains[seq_id]);
+                    backend_chains[seq_id] = chain;
+                }
+                // the greedy draft reads the ids only
+                llama_set_sampled_token_only(ctx_dft, true);
+                dev_tokens = 1;
+            } else {
+                llama_set_tokens_dev(ctx_dft, false, 0);
+            }
+        }
+        LOG_INF("%s: DSpark draft tokens for the verify via %s\n", __func__, dev_tokens ? "device buffer" : "host"); // layer-check: allow (DSpark decoder of upstream)
+    }
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1422,6 +1471,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
+        // the draws serve probabilistic drafting only
+        if (has_markov_context) {
+            // the option of the DSpark graph, set by the DSpark decoder of upstream
+            llama_set_arch_option(this->params.ctx_dft, "dspark.draws", this->params.probabilistic ? 1 : 0); // layer-check: allow (DSpark decoder of upstream)
+        }
+
+        // the context state ring and a draft block read the last ctx_rows rows of h_nextn; with one sequence the rows
+        // of a ubatch are that sequence's, so the earlier ones need not come back
+        if (has_markov_context && n_seq == 1) {
+            llama_set_embeddings_nextn_tail(this->params.ctx_dft, (int32_t) ctx_rows);
+        }
+
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
 
@@ -1436,24 +1497,50 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
-        if (!has_markov_context) {
+    // the rows of h_nextn from the last injection still to be read into the ring: the read waits for the draft, so it
+    // is done when the draft needs them, and skipped when a later injection rewrites every slot of the ring first
+    llama_seq_id ctx_pending_seq = -1;
+    std::vector<std::pair<int32_t, llama_pos>> ctx_pending_rows; // h_nextn row, position
+
+    void ctx_flush() {
+        if (ctx_pending_seq < 0) {
             return;
         }
+        const llama_seq_id seq_id = ctx_pending_seq;
+        ctx_pending_seq = -1;
         const float * state = llama_get_embeddings_nextn(params.ctx_dft);
         if (!state) {
             return;
         }
-        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
-        for (int32_t i = 0; i < n_chunk; ++i) {
-            const llama_pos pos = batch_inject.tokens[i].pos[0];
-            if (pos < pos_min) {
-                continue;
-            }
+        for (const auto & [i, pos] : ctx_pending_rows) {
             const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
             std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
             ctx_pos[slot] = pos;
         }
+    }
+
+    void before_inject(llama_seq_id seq_id, int32_t n_rows) override {
+        GGML_ASSERT(deferred_seq < 0 && "collect the deferred draft before the next injection");
+        if (ctx_pending_seq == seq_id && n_rows >= (int32_t) ctx_rows) {
+            ctx_pending_seq = -1;
+        }
+        ctx_flush();
+    }
+
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t n_after) override {
+        // the later rows rewrite every slot of the ring
+        if (!has_markov_context || n_after >= (int32_t) ctx_rows) {
+            return;
+        }
+        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+        ctx_pending_rows.clear();
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            const llama_pos pos = batch_inject.tokens[i].pos[0];
+            if (pos >= pos_min) {
+                ctx_pending_rows.emplace_back(i, pos);
+            }
+        }
+        ctx_pending_seq = seq_id;
     }
 
     // context state of the token before the block, nullptr if it was not injected
@@ -1477,6 +1564,12 @@ public:
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (dev_tokens < 0) {
+            dev_tokens_init();
+        }
+
+        ctx_flush();
 
         batch.clear();
 
@@ -1548,10 +1641,40 @@ public:
             return;
         }
 
+        // a lone greedy block at batch row 0 is the verify batch shifted by one: the verify reads it on the device
+        llama_seq_id defer_seq = -1;
+        if (dev_tokens > 0) {
+            int32_t n_blocks = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0) {
+                    n_blocks++;
+                    defer_seq = seq_id;
+                }
+            }
+            if (n_blocks != 1 || i_block_beg[defer_seq] != 0 || sampled[defer_seq] || !dparams[defer_seq].allow_deferred ||
+                    n_block[defer_seq] - 1 < params.n_min) {
+                defer_seq = -1;
+            }
+        }
+
+        // row 0 of the verify is the anchor, written before the decode writes the draft tokens after it
+        if (defer_seq >= 0 && !llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[defer_seq].id_last)) {
+            defer_seq = -1;
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            return;
+        }
+
+        if (defer_seq >= 0) {
+            auto & dp = dparams[defer_seq];
+            dp.result->assign(n_block[defer_seq] - 1, dp.id_last);
+            dp.deferred      = true;
+            deferred_seq     = defer_seq;
+            deferred_n_block = n_block[defer_seq];
             return;
         }
 
@@ -1603,6 +1726,14 @@ public:
                     break;
                 }
 
+                // only the ids come back, see llama_set_sampled_token_only()
+                if (dev_tokens > 0) {
+                    const llama_token id = llama_get_sampled_token_ith(ctx_dft, idx);
+                    common_sampler_accept(smpl, id, true);
+                    result.push_back(id);
+                    continue;
+                }
+
                 common_sampler_sample(smpl, ctx_dft, idx, true);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -1624,6 +1755,26 @@ public:
                 result.clear();
             }
         }
+    }
+
+    void collect(common_speculative_draft_params_vec & dparams) override {
+        if (deferred_seq < 0) {
+            return;
+        }
+        const llama_seq_id seq_id = deferred_seq;
+        deferred_seq = -1;
+
+        auto & dp     = dparams[seq_id];
+        auto & result = *dp.result; // may have been truncated to n_max
+        auto * smpl   = smpls[seq_id].get();
+
+        // the block is at batch row 0, its draft tokens at rows 1..
+        for (int32_t i = 1; i < deferred_n_block && (size_t) (i - 1) < result.size(); ++i) {
+            const llama_token id = llama_get_sampled_token_ith(params.ctx_dft, i);
+            common_sampler_accept(smpl, id, true);
+            result[i - 1] = id;
+        }
+        dp.deferred = false;
     }
 };
 
@@ -1820,7 +1971,7 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t /*n_after*/) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
         if (projected) {
@@ -3544,6 +3695,27 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+bool common_speculative_process_on_device(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->process_reads_host()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void common_speculative_draft_collect(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->collect(spec->dparams);
     }
 }
 

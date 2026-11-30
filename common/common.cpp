@@ -32,6 +32,8 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <mutex>
+#include <new>
 #include <vector>
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -1398,6 +1400,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    for (const auto & [key, value] : params.arch_options) {
+        llama_set_arch_option(lctx, key.c_str(), value);
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -2443,6 +2449,71 @@ void common_prompt_checkpoint::clear() {
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+}
+
+// blocks from 16 MiB are kept after free, up to 1 GiB in all; a block is reused for a request of at least half its size
+static constexpr size_t COMMON_STATE_BLOCK_MIN   = 16u << 20;
+static constexpr size_t COMMON_STATE_BLOCK_KEEP  = 1u << 30;
+static constexpr size_t COMMON_STATE_BLOCK_ALIGN = 64;
+
+static std::mutex                                 g_state_blocks_mutex;
+static std::vector<std::pair<size_t, uint8_t *>>  g_state_blocks; // block size (with the header), block
+static size_t                                     g_state_blocks_size = 0;
+
+void * common_state_block_alloc(size_t n) {
+    if (n < COMMON_STATE_BLOCK_MIN) {
+        return ::operator new(n);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_state_blocks_mutex);
+        size_t best = g_state_blocks.size();
+        for (size_t i = 0; i < g_state_blocks.size(); ++i) {
+            const size_t sz = g_state_blocks[i].first;
+            if (sz >= n + COMMON_STATE_BLOCK_ALIGN && sz/2 <= n && (best == g_state_blocks.size() || sz < g_state_blocks[best].first)) {
+                best = i;
+            }
+        }
+        if (best < g_state_blocks.size()) {
+            uint8_t * blk = g_state_blocks[best].second;
+            g_state_blocks_size -= g_state_blocks[best].first;
+            g_state_blocks.erase(g_state_blocks.begin() + best);
+            return blk + COMMON_STATE_BLOCK_ALIGN;
+        }
+    }
+    const size_t sz = n + COMMON_STATE_BLOCK_ALIGN;
+    uint8_t * blk = (uint8_t *) ::operator new(sz, std::align_val_t(COMMON_STATE_BLOCK_ALIGN));
+    *(size_t *) blk = sz;
+    return blk + COMMON_STATE_BLOCK_ALIGN;
+}
+
+void common_state_block_free(void * p, size_t n) {
+    if (p == nullptr) {
+        return;
+    }
+    // a background state copy may still write into it
+    llama_state_seq_wait_buffer(p, n);
+    if (n < COMMON_STATE_BLOCK_MIN) {
+        ::operator delete(p);
+        return;
+    }
+    uint8_t * blk = (uint8_t *) p - COMMON_STATE_BLOCK_ALIGN;
+    const size_t sz = *(size_t *) blk;
+    {
+        std::lock_guard<std::mutex> lock(g_state_blocks_mutex);
+        // keep the newest blocks: drop the oldest until this one fits
+        while (!g_state_blocks.empty() && g_state_blocks_size + sz > COMMON_STATE_BLOCK_KEEP) {
+            uint8_t * old = g_state_blocks.front().second;
+            g_state_blocks_size -= g_state_blocks.front().first;
+            g_state_blocks.erase(g_state_blocks.begin());
+            ::operator delete(old, std::align_val_t(COMMON_STATE_BLOCK_ALIGN));
+        }
+        if (sz <= COMMON_STATE_BLOCK_KEEP) {
+            g_state_blocks.emplace_back(sz, blk);
+            g_state_blocks_size += sz;
+            return;
+        }
+    }
+    ::operator delete(blk, std::align_val_t(COMMON_STATE_BLOCK_ALIGN));
 }
 
 void common_prompt_checkpoint::update_pos(
