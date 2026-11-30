@@ -1,4 +1,6 @@
 #include "common.cuh"
+
+#include <type_traits>
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "fattn-common.cuh"
@@ -396,13 +398,14 @@ static constexpr __device__ bool ggml_cuda_fattn_mma_get_swizzled(const int DKQ,
 // ------------------------------------------------------------------------------------------------------------------
 
 static __host__ int ggml_cuda_fattn_mma_get_nstages(const int DKQ, const int DV, const int ncols1, const int ncols2, const int cc) {
-    return cp_async_available(cc) && ncols2 >= 2 ? ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2, cc) : 0;
+    // ncols2 == 1 too: the per-head relative-position bias runs one Q head per block and needs the K/V pipeline as much
+    return cp_async_available(cc) ? ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2, cc) : 0;
 }
 
 static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
         const int DKQ, const int DV, const int ncols1, const int ncols2, const bool use_sparse) {
 #ifdef CP_ASYNC_AVAILABLE
-    const int nstages_target = ncols2 >= 2 ? ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2) : 0;
+    const int nstages_target = ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2);
     // sparse gather is not implemented for multi-stage loading
     return use_sparse && nstages_target > 1 ? 1 : nstages_target;
 #else
@@ -417,8 +420,79 @@ template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_chec
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
-        const int32_t * const __restrict__ indices) {
+        const int32_t * const __restrict__ indices, const fattn_bias bias) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (ncols1 >= 16) {
+        if (nbatch_fa == FATTN_BIAS_SEG_KEYS && bias.k0tab && bias.q_contig && i_sup >= nbatch_fa) {
+            // contiguous keys: each row of the bias is a contiguous band of its table row, copied without a gather;
+            // the softmax reads it backwards (the distance falls with the key). K0 goes behind the rows, INT32_MIN if not
+            int * hdr = (int *) (tile_mask + ncols1*FATTN_BIAS_SEG_STRIDE);
+            const int K0 = bias.k0tab[k_VKQ_0/FATTN_BIAS_SEG_KEYS];
+            if (K0 != INT32_MIN) {
+                if (threadIdx.x == 0 && threadIdx.y == 0) {
+                    hdr[0] = K0;
+                }
+                constexpr int n_chunks = FATTN_BIAS_SEG_LOAD/8;
+                for (int e = threadIdx.y*warp_size + threadIdx.x; e < ncols1*n_chunks; e += nwarps*warp_size) {
+                    const int j  = e / n_chunks, ch = e % n_chunks;
+                    const int j_vram = fastmodulo(j0 + j, ne01);
+                    const int base = fattn_bias_seg_base(bias.q0 + j - K0, nbatch_fa, bias.n_bins);
+                    const half * src = (const half *) (bias.table + int64_t(j_vram)*bias.table_stride) + base + 8*ch;
+                    half * dst = tile_mask + j*FATTN_BIAS_SEG_STRIDE + 8*ch;
+                    if constexpr (use_cp_async) {
+                        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(dst), src);
+                    } else {
+                        ggml_cuda_memcpy_1<16>(dst, src);
+                    }
+                }
+                return;
+            }
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                hdr[0] = INT32_MIN;
+            }
+        }
+    }
+    if (bias.table) {
+        // the bias differs per key and query: gather it synchronously and store mask + bias, rounded to F16 once
+#pragma unroll
+        for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+            const int j_sram = j1 + threadIdx.y;
+            const int j_vram = fastmodulo(j0 + j_sram, ne01);
+            if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
+                break;
+            }
+            const char    * tb = bias.table + int64_t(j_vram)*bias.table_stride;
+            const int32_t * ix = bias.n_kv > 0 ? bias.idx : bias.idx + int64_t(j_vram)*bias.idx_stride;
+            const int32_t qpos = bias.n_kv > 0 ? bias.idx[bias.n_kv + j_vram] : 0;
+#pragma unroll
+            for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+                const int i = i0 + threadIdx.x;
+                const int k = k_VKQ_0 + i;
+                if (i >= i_sup) {
+                    tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(-INFINITY);
+                    continue;
+                }
+                // the mask: from the positions (the window and the future keys, empty keys hold INT32_MAX), or the mask tensor
+                float m;
+                if (bias.n_swa >= 0) {
+                    const int dd = qpos - ix[k];
+                    m = dd < 0 || (bias.n_swa > 0 && dd >= bias.n_swa) ? -INFINITY : 0.0f;
+                } else {
+                    m = __half2float(mask_h[int64_t(j_vram)*stride_mask + k]);
+                }
+                float b;
+                if (bias.n_kv > 0) {
+                    // an empty key holds INT32_MAX: qpos - INT32_MAX is negative and does not overflow
+                    const unsigned d = unsigned(qpos - ix[k]);
+                    b = __half2float(((const half *) tb)[min(d, unsigned(bias.n_bins - 1))]);
+                } else {
+                    b = ((const float *) tb)[ix[k]];
+                }
+                tile_mask[j_sram*(nbatch_fa + 8) + i] = __float2half(m + b);
+            }
+        }
+        return;
+    }
     if constexpr (use_cp_async) {
         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
         static_assert(!oob_check, "OOB check incompatible with cp_async");
@@ -501,7 +575,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
-    bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
+    bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool kq_f16_ok, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
     typename T_K, typename T_V>
 static __device__ __forceinline__ void flash_attn_ext_f16_iter(
@@ -510,6 +584,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const T_V    * const __restrict__ V_h2,
         const half   * const __restrict__ mask_h,
         const int32_t * const __restrict__ indices,
+        const fattn_bias bias,
         float2       * const __restrict__ dstk,
         float2       * const __restrict__ dstk_fixup,
         const float scale,
@@ -567,6 +642,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
 
+    // NVIDIA, where the graph allows it (kq_f16_ok, GGML_PREC_F16): KQ in FP16 accumulators, widened to FP32 once per
+    // tile. GeForce tensor cores run FP16 accumulation at twice the FP32 rate, and the m16n8k16 accumulators of both hold
+    // the same elements per thread (two per FP16 register)
+#if defined(TURING_MMA_AVAILABLE)
+    constexpr bool kq_f16 = kq_f16_ok && (std::is_same_v<T_C_KQ, tile<16, 8, float>> || std::is_same_v<T_C_KQ, tile<16, 16, float>>);
+#else
+    constexpr bool kq_f16 = false;
+#endif
+    using T_C_KQ16 = std::conditional_t<kq_f16, std::conditional_t<T_C_KQ::J == 8, tile<16, 4, half2>, tile<16, 8, half2>>, T_C_KQ>;
+    T_C_KQ16 KQ_C16[kq_f16 ? sizeof(KQ_C)/sizeof(KQ_C[0]) : 1];
+#define FATTN_KQ_MMA(idx, A, B) do { if constexpr (kq_f16) { mma(KQ_C16[idx], A, B); } else { mma(KQ_C[idx], A, B); } } while (0)
+
     if constexpr (nstages > 1) {
         static_assert(!oob_check, "OOB check incompatible with multi-stage pipeline");
         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
@@ -581,7 +668,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
+                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, bias);
         }
     }
 
@@ -612,15 +699,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     T_A_KQ K_A;
                     load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
                     if constexpr (cols_per_warp == 8) {
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[k_KQ_0/T_A_KQ::J]);
                     } else {
                         // Wide version of KQ_C is column-major
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                         // AMD matrix C is column-major.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[k_KQ_0/T_A_KQ::J]);
 #else
                         // swap A and B for CUDA.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[k_KQ_0/T_A_KQ::J], K_A);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), Q_B[k_KQ_0/T_A_KQ::J], K_A);
 #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     }
                 }
@@ -639,15 +726,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
 
                     if constexpr (cols_per_warp == 8) {
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[0]);
                     } else {
                         // Wide version of KQ_C is column-major
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                         // AMD matrix C is column-major.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), K_A, Q_B[0]);
 #else
                         // swap A and B for CUDA.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[0], K_A);
+                        FATTN_KQ_MMA(i_KQ_00/(np*T_A_KQ::I), Q_B[0], K_A);
 #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     }
                 }
@@ -656,6 +743,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
         if constexpr (nstages <= 1) {
             __syncthreads(); // Only needed if tile_K == tile_V.
+        }
+    }
+#undef FATTN_KQ_MMA
+
+    if constexpr (kq_f16) {
+#pragma unroll
+        for (int i = 0; i < (int) (sizeof(KQ_C)/sizeof(KQ_C[0])); ++i) {
+#pragma unroll
+            for (int k = 0; k < T_C_KQ16::ne; ++k) {
+                const float2 f = __half22float2(KQ_C16[i].x[k]);
+                KQ_C[i].x[2*k + 0] = f.x;
+                KQ_C[i].x[2*k + 1] = f.y;
+            }
         }
     }
 
@@ -741,7 +841,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     } else { // not Turing mma or T_B_KQ::I > 8
-        if (ncols2 > 1 || mask_h) {
+        const int seg_K0 = nbatch_fa == FATTN_BIAS_SEG_KEYS && bias.k0tab && bias.q_contig && k_VKQ_sup >= nbatch_fa ?
+            *(const int *) (tile_mask + ncols1*FATTN_BIAS_SEG_STRIDE) : INT32_MIN;
+        if (seg_K0 != INT32_MIN) {
+#pragma unroll
+            for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+#pragma unroll
+                for (int l = 0; l < T_C_KQ::ne; ++l) {
+                    const int i = i0 + T_C_KQ::get_j(l);
+                    const int j = (threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l);
+                    const int D = bias.q0 + j - seg_K0;
+                    const int dist = D - i;
+                    const int base = fattn_bias_seg_base(D, nbatch_fa, bias.n_bins);
+                    const float v = __half2float(tile_mask[j*FATTN_BIAS_SEG_STRIDE + min(max(dist, 0), bias.n_bins - 1) - base]);
+                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += dist < 0 || (bias.n_swa > 0 && dist >= bias.n_swa) ? -INFINITY : v;
+                }
+            }
+        } else if (ncols2 > 1 || mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -929,7 +1046,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if (!last_iter) {
             if (ncols2 > 1 || mask_h) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                    (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+                    (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, bias);
             }
             flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
                 (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
@@ -1003,7 +1120,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup,
+    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup,
         scale, slope, logit_softcap, ne01, ne02,
         stride_K, stride_V, stride_mask,
         tile_Q, tile_K, tile_V, tile_mask,
@@ -1159,13 +1276,14 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
-template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool kq_f16_ok, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
         const T_K    * const __restrict__ K_h2,
         const T_V    * const __restrict__ V_h2,
         const half   * const __restrict__ mask_h,
         const int32_t * const __restrict__ indices,
+        const fattn_bias bias_in,
         const float  * const __restrict__ sinks_f,
         float2       * const __restrict__ dstk,
         float2       * const __restrict__ dstk_fixup,
@@ -1237,6 +1355,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     half  * tile_mask = (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
 
     T_B_KQ    Q_B[(Q_in_reg ? DKQp/(2*T_B_KQ::J) : 1)];
+
+    // the bias bands need the query positions of the tile to be q0 + j
+    fattn_bias bias = bias_in;
+    if (bias.seg) {
+        bias.q0 = bias.idx[bias.n_kv + jt*ncols1];
+        bool ok = true;
+        for (int j = threadIdx.y*warp_size + threadIdx.x; j < ncols1; j += nwarps*warp_size) {
+            if (jt*ncols1 + j < int(ne01.z)) {
+                ok = ok && bias.idx[bias.n_kv + jt*ncols1 + j] == bias.q0 + j;
+            }
+        }
+        bias.q_contig = __syncthreads_and(ok);
+    }
 #if defined(TURING_MMA_AVAILABLE)
     T_C_VKQ VKQ_C[cols_per_warp == 8 ? DVp/T_C_VKQ::I : DVp/(2*T_C_VKQ::J)];
 #elif defined(AMD_WMMA_256B_AVAILABLE)
@@ -1348,6 +1479,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // With multi-stage loading the K/V block order is rotated, see flash_attn_ext_f16.
     // Then K/V blocks >= iter_k wrap around to 0 and the fully masked K/V blocks >= kb0_max are skipped.
     const int iter_k   = (ne11 + nbatch_fa - 1) / nbatch_fa;
+    // with a tile list the K/V blocks are logical: block kb is block R*tmap[kb/R] + kb%R of K/V
+    static_assert(FATTN_KQ_STRIDE % nbatch_fa == 0, "bad nbatch_fa");
+    const auto kbp = [&](const int kb) {
+        constexpr int R = FATTN_KQ_STRIDE/nbatch_fa;
+        return bias.tmap ? R*bias.tmap[kb/R] + kb%R : kb;
+    };
     const int nkb_pre  = max(0, min(kb0_stop, kb0_max) - kb0_start);
     const int nkb_post = max(0, min(kb0_stop - iter_k, kb0_max));
     const int nkb      = max(1, nkb_pre + nkb_post);
@@ -1362,10 +1499,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr int  k_VKQ_sup    = nbatch_fa;
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+                (mask_h, tile_mask, stride_mask, kbp(kb0)*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, bias);
         }
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-            (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
+            (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kbp(kb0)*nbatch_fa, k_VKQ_sup, indices);
     }
 
     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
@@ -1376,61 +1513,61 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             constexpr bool last_iter = false;
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
-                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, last_iter, oob_check,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
-                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0_next, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0_next), k_VKQ_sup);
             kb0 = kb0_next;
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
         flash_attn_ext_f16_iter
-            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, last_iter, oob_check,
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
-            (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+            (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0), k_VKQ_sup);
     } else if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
         for (; kb0 < kb0_stop-1; ++kb0) {
             constexpr bool last_iter = false;
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
-                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, last_iter, oob_check,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
-                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0 + 1), k_VKQ_sup);
         }
         constexpr bool last_iter = true;
-        const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+        const     int  k_VKQ_sup = ne11 - kbp(kb0)*nbatch_fa;
         flash_attn_ext_f16_iter
-            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, last_iter, oob_check,
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
-            (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+            (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0), k_VKQ_sup);
     } else {
         constexpr bool oob_check = false;
         for (; kb0 < kb0_stop-1; ++kb0) {
             constexpr bool last_iter = false;
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
-                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, last_iter, oob_check,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
-                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0 + 1), k_VKQ_sup);
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
         flash_attn_ext_f16_iter
-            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, last_iter, oob_check,
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
-            (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+            (Q_f2, K_h2, V_h2, mask_h, indices, bias, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kbp(kb0), kbp(kb0), k_VKQ_sup);
     }
 
     // With multi-stage loading there is no __syncthreads at the end of the iter,
@@ -1825,7 +1962,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dstk_fixup,
+    GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, bias_in, sinks_f, dstk, dstk_fixup,
         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
         jt, kb0_start, kb0_stop, kb0_max);
@@ -1841,7 +1978,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool kq_f16_ok, ggml_type type_K, ggml_type type_V>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const float2 * Q_ptr,
@@ -1866,12 +2003,20 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias) {
-    GGML_UNUSED(bias); // biased ops are never dispatched to the mma kernel
+        const fattn_bias_indexed bias_ix) {
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
+
+    // an indexed bias, or a positional one (n_kv > 0: an F16 table, the indices are the key then the query positions)
+    const char  * bias_table    = (const char *) bias_ix.bias;
+    const char  * bias_idx      = (const char *) bias_ix.bias_idxs;
+    const int32_t bias_n_kv     = bias_ix.n_kv;
+    const int32_t bias_pos_mask = bias_ix.pos_mask;
+    const int64_t bias_tb_nb1   = bias_ix.n_bins      *(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
+    const int64_t bias_tb_nb2   = bias_ix.query_stride*(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
+    const int64_t bias_ix_nb1   = bias_ix.n_keys*sizeof(int32_t);
 
     const float2 * GGML_CUDA_RESTRICT Q              = Q_ptr;
     const T_K    * GGML_CUDA_RESTRICT K              = (const T_K *) K_ptr;
@@ -1989,6 +2134,19 @@ static __global__ void flash_attn_ext_f16(
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
+        fattn_bias bias;
+        if (bias_table) {
+            bias.table        = bias_table + bias_tb_nb1*zt_Q + bias_tb_nb2*(int64_t(sequence)*ne01.z);
+            bias.idx          = (const int32_t *) (bias_idx + bias_ix_nb1*(bias_n_kv > 0 ? int64_t(sequence) : int64_t(sequence)*ne01.z));
+            bias.table_stride = bias_tb_nb2;
+            bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
+            bias.n_kv         = bias_n_kv;
+            bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
+            bias.n_swa        = (bias_pos_mask & 3) ? bias.idx[bias_n_kv + ne01.z] : -1;
+            bias.tmap         = (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
+            bias.seg          = (bias_pos_mask & 4) != 0;
+            bias.k0tab        = bias.seg && (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03*(1 + ne11/FATTN_KQ_STRIDE) + int64_t(sequence)*(ne11/FATTN_BIAS_SEG_KEYS) : nullptr;
+        }
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
         if (use_sparse) {
@@ -2001,13 +2159,13 @@ static __global__ void flash_attn_ext_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
-                (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, T_K, T_V>
+                (Q_f2, K_h2, V_h2, mask_h, indices, bias, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
-                (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, T_K, T_V>
+                (Q_f2, K_h2, V_h2, mask_h, indices, bias, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
         }
 
@@ -2043,6 +2201,19 @@ static __global__ void flash_attn_ext_f16(
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
+    fattn_bias bias;
+    if (bias_table) {
+        bias.table        = bias_table + bias_tb_nb1*zt_Q + bias_tb_nb2*(int64_t(sequence)*ne01.z);
+        bias.idx          = (const int32_t *) (bias_idx + bias_ix_nb1*(bias_n_kv > 0 ? int64_t(sequence) : int64_t(sequence)*ne01.z));
+        bias.table_stride = bias_tb_nb2;
+        bias.idx_stride   = bias_ix_nb1/sizeof(int32_t);
+        bias.n_kv         = bias_n_kv;
+        bias.n_bins       = bias_tb_nb1/(bias_n_kv > 0 ? sizeof(half) : sizeof(float));
+        bias.n_swa        = (bias_pos_mask & 3) ? bias.idx[bias_n_kv + ne01.z] : -1;
+        bias.tmap         = (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03 + int64_t(sequence*iter_j + jt)*(ne11/FATTN_KQ_STRIDE) : nullptr;
+        bias.seg          = (bias_pos_mask & 4) != 0;
+        bias.k0tab        = bias.seg && (bias_pos_mask & 3) == 2 ? KV_max + iter_j*ne03*(1 + ne11/FATTN_KQ_STRIDE) + int64_t(sequence)*(ne11/FATTN_BIAS_SEG_KEYS) : nullptr;
+    }
 
     if (use_sparse) {
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
@@ -2054,8 +2225,8 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
-        (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, kq_f16_ok, needs_fixup, is_fixup, T_K, T_V>
+        (Q_f2, K_h2, V_h2, mask_h, indices, bias, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
@@ -2073,8 +2244,8 @@ static __global__ void flash_attn_ext_f16(
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
 
-template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
-void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template <int DKQ, int DV, int ncols1, int ncols2, bool kq_f16_ok, ggml_type type_K, ggml_type type_V>
+static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
 
@@ -2106,7 +2277,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K,  stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (stride_tile_K + stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQp/2 + 4)                            * sizeof(half2);
-    const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
+    const size_t nbytes_shared_mask      = std::max(ncols1      * (nbatch_fa/2 + 4)                       * sizeof(half2),
+                                                    ncols1*FATTN_BIAS_SEG_STRIDE*sizeof(half) + 16);
     const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
 
     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
@@ -2131,7 +2303,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
             if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
                 constexpr bool use_sparse_kernel = true;
-                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V>;
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, kq_f16_ok, type_K, type_V>;
                 use_sparse = true;
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
@@ -2141,7 +2313,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 }
             } else {
                 constexpr bool use_sparse_kernel = false;
-                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V>;
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, kq_f16_ok, type_K, type_V>;
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
                 if (!shared_memory_limit_raised[id]) {
@@ -2153,7 +2325,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #endif // !defined(GGML_USE_MUSA)
         {
             constexpr bool use_sparse_kernel = false;
-            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V>;
+            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, kq_f16_ok, type_K, type_V>;
 
             static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
             if (!shared_memory_limit_raised[id]) {
@@ -2164,7 +2336,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     } else {
         constexpr bool use_logit_softcap = true;
         constexpr bool use_sparse_kernel = false;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V>;
+        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, kq_f16_ok, type_K, type_V>;
 
         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
         if (!shared_memory_limit_raised[id]) {
@@ -2178,6 +2350,17 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
 }
 
+template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
+void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // FP16 KQ accumulation only for a graph that allows it, and compiled for head size 128 only
+    if constexpr (DKQ == 128 && DV == 128) {
+        if (ggml_prec_get_acc(dst) == GGML_PREC_F16) {
+            ggml_cuda_flash_attn_ext_mma_f16_case_impl<DKQ, DV, ncols1, ncols2, true, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
+    ggml_cuda_flash_attn_ext_mma_f16_case_impl<DKQ, DV, ncols1, ncols2, false, type_K, type_V>(ctx, dst);
+}
 
 #define DECL_FATTN_MMA_F16_CASE(DKQ, DV, ncols1, ncols2, type_K, type_V)                          \
     template void ggml_cuda_flash_attn_ext_mma_f16_case                                           \

@@ -24,7 +24,41 @@ static __global__ void k_compute_out_prod_ptrs(
     ptrs_c[idx] = dst_d  +  i3      *s3  +  i2      *s2;
 }
 
+// a short inner dimension over many batches (a depth mix that no fused kernel takes): one kernel instead of a GEMM
+// per batch; dst[i, j, b] = sum_l src0[i, l, b]*src1[j, l, b]
+static __global__ void out_prod_short_f32(
+        const char * __restrict__ a, const int64_t a_nb1, const int64_t a_nb2,
+        const char * __restrict__ b, const int64_t b_nb0, const int64_t b_nb1, const int64_t b_nb2,
+        char * __restrict__ d, const int64_t d_nb1, const int64_t d_nb2, const int64_t ne0, const int nl) {
+    const int64_t i  = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    const int     j  = blockIdx.y;
+    const int64_t bz = blockIdx.z;
+    if (i >= ne0) {
+        return;
+    }
+    float sum = 0.0f;
+    for (int l = 0; l < nl; ++l) {
+        sum += ((const float *) (a + l*a_nb1 + bz*a_nb2))[i] * *(const float *) (b + j*b_nb0 + l*b_nb1 + bz*b_nb2);
+    }
+    ((float *) (d + j*d_nb1 + bz*d_nb2))[i] = sum;
+}
+
 void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // an op that requires F32 accumulation (GGML_PREC_F32): no TF32, and short inner dimensions in one kernel
+    const bool f32_acc = ggml_prec_get_acc(dst) == GGML_PREC_F32;
+    if (f32_acc) {
+        const ggml_tensor * a = dst->src[0], * b = dst->src[1];
+        if (a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && a->ne[1] <= 32 &&
+                dst->ne[2] > 16 && dst->ne[3] == 1 && a->ne[2] == dst->ne[2] && b->ne[2] == dst->ne[2] && a->ne[3] == 1 &&
+                b->ne[3] == 1 && a->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && dst->ne[1] <= 65535) {
+            const dim3 blocks((dst->ne[0] + 255)/256, dst->ne[1], dst->ne[2]);
+            out_prod_short_f32<<<blocks, 256, 0, ctx.stream()>>>(
+                (const char *) a->data, a->nb[1], a->nb[2], (const char *) b->data, b->nb[0], b->nb[1], b->nb[2],
+                (char *) dst->data, dst->nb[1], dst->nb[2], dst->ne[0], (int) a->ne[1]);
+            return;
+        }
+    }
+
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
@@ -50,6 +84,20 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t   stream = ctx.stream();
     cublasHandle_t handle = ctx.cublas_handle();
+
+    // F32 accumulation: no TF32 for the GEMM, the handle is restored to the TF32 default from common.cuh on return
+    struct restore_math_mode {
+        cublasHandle_t handle;
+        bool           set;
+        ~restore_math_mode() {
+            if (set) {
+                cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH);
+            }
+        }
+    } restore { handle, f32_acc };
+    if (f32_acc) {
+        CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
+    }
 
     const float alpha = 1.0f;
     const float beta = 0.0f;

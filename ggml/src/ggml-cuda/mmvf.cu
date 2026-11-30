@@ -700,8 +700,111 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+// BF16 weights with short rows times one column, e.g. the DSpark Markov projection (K = 256, 200k rows): the generic
+// kernel takes a block per row, each loading 512 bytes, and the 200k blocks cap it at ~640 GB/s. Here a warp keeps the
+// column in registers and walks rows four at a time, a 16-byte load per lane and row.
+template <int nchunks>
+static __global__ void mul_mat_vec_bf16_short_k(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, const float * __restrict__ bias,
+        float * __restrict__ dst, const int64_t nrows, const int64_t stride_row) {
+    constexpr int nrows_warp = 4;
+
+    const int     lane   = threadIdx.x % WARP_SIZE;
+    const int64_t warp   = ((int64_t) blockIdx.x*blockDim.x + threadIdx.x) / WARP_SIZE;
+    const int64_t nwarps = ((int64_t) gridDim.x*blockDim.x) / WARP_SIZE;
+
+    float yr[nchunks][8];
+#pragma unroll
+    for (int c = 0; c < nchunks; ++c) {
+        const float4 a = *(const float4 *) (y + c*256 + lane*8);
+        const float4 b = *(const float4 *) (y + c*256 + lane*8 + 4);
+        yr[c][0] = a.x; yr[c][1] = a.y; yr[c][2] = a.z; yr[c][3] = a.w;
+        yr[c][4] = b.x; yr[c][5] = b.y; yr[c][6] = b.z; yr[c][7] = b.w;
+    }
+
+    for (int64_t row0 = warp*nrows_warp; row0 < nrows; row0 += nwarps*nrows_warp) {
+        uint4 v[nrows_warp][nchunks];
+#pragma unroll
+        for (int r = 0; r < nrows_warp; ++r) {
+            const int64_t row = min(row0 + r, nrows - 1);
+#pragma unroll
+            for (int c = 0; c < nchunks; ++c) {
+                v[r][c] = *(const uint4 *) (x + row*stride_row + c*256 + lane*8);
+            }
+        }
+
+        float sum[nrows_warp];
+#pragma unroll
+        for (int r = 0; r < nrows_warp; ++r) {
+            sum[r] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < nchunks; ++c) {
+                const nv_bfloat162 * h = (const nv_bfloat162 *) &v[r][c];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __bfloat1622float2(h[j]);
+                    sum[r] += f.x*yr[c][2*j] + f.y*yr[c][2*j + 1];
+                }
+            }
+            sum[r] = warp_reduce_sum(sum[r]);
+        }
+
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < nrows_warp; ++r) {
+                if (row0 + r < nrows) {
+                    dst[row0 + r] = sum[r] + (bias ? bias[row0 + r] : 0.0f);
+                }
+            }
+        }
+    }
+}
+
+// true if it handled dst
+static bool mul_mat_vec_bf16_short_k_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+
+    const int64_t K = src0->ne[0];
+    const bool fusion_ok = !fusion || (!fusion->gate && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+        !fusion->shared_up && !fusion->shared_gate &&
+        (!fusion->x_bias || (fusion->x_bias->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->x_bias))));
+    if (ids || !fusion_ok || src0->type != GGML_TYPE_BF16 || K % 256 != 0 || K > 1024 ||
+            dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            !ggml_is_contiguous(src1) || (src0->nb[1] % 16) != 0 || ((uintptr_t) src0->data % 16) != 0 ||
+            ((uintptr_t) src1->data % 16) != 0) {
+        return false;
+    }
+
+    const nv_bfloat16 * x    = (const nv_bfloat16 *) src0->data;
+    const float       * y    = (const float *) src1->data;
+    const float       * bias = fusion && fusion->x_bias ? (const float *) fusion->x_bias->data : nullptr;
+    float             * d    = (float *) dst->data;
+
+    const int64_t nrows      = src0->ne[1];
+    const int64_t stride_row = src0->nb[1] / sizeof(nv_bfloat16);
+
+    const int    nsm     = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const int    nthr    = 256;
+    const int64_t nwarps_needed = (nrows + 3) / 4;
+    const int    nblocks = (int) std::min<int64_t>((nwarps_needed + nthr/WARP_SIZE - 1) / (nthr/WARP_SIZE), (int64_t) nsm*8);
+    cudaStream_t stream  = ctx.stream();
+
+    switch (K / 256) {
+        case 1: mul_mat_vec_bf16_short_k<1><<<nblocks, nthr, 0, stream>>>(x, y, bias, d, nrows, stride_row); break;
+        case 2: mul_mat_vec_bf16_short_k<2><<<nblocks, nthr, 0, stream>>>(x, y, bias, d, nrows, stride_row); break;
+        case 3: mul_mat_vec_bf16_short_k<3><<<nblocks, nthr, 0, stream>>>(x, y, bias, d, nrows, stride_row); break;
+        case 4: mul_mat_vec_bf16_short_k<4><<<nblocks, nthr, 0, stream>>>(x, y, bias, d, nrows, stride_row); break;
+        default: GGML_ABORT("fatal error");
+    }
+    return true;
+}
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (mul_mat_vec_bf16_short_k_cuda(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
+
     // a BF16 src1 only for BF16 and FP8 weights
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 ||
                        (src1->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3)));
