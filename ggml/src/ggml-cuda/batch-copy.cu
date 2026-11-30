@@ -3,6 +3,8 @@
 #include "ggml-cpp.h"
 
 #include <climits>
+#include <cstring>
+#include <mutex>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -82,6 +84,113 @@ struct ggml_cuda_batch_copy_mapping {
 };
 #endif
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// large transfers through two pinned staging buffers made once per device: DMA into (or out of) one while the CPU copies
+// the other. Registering the caller's pageable span instead is slow on WSL2 (~0.3 GB/s into registered memory, and
+// ~150 ms to unregister 160 MiB), against ~3 GB/s for memory pinned at allocation
+static constexpr size_t GGML_CUDA_STAGE_BYTES = 4u << 20;
+
+static bool ggml_cuda_copy_tensor_n_staged(int device, bool to_host,
+        const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
+        const size_t * sizes, size_t n_tensors) {
+    // two sets, so a copy on one thread does not wait for one in the background (a deferred state copy) to finish
+    static std::mutex  mutexes  [2];
+    static char *      stage_set[2][GGML_CUDA_MAX_DEVICES][2] = {};
+    static cudaEvent_t done_set [2][GGML_CUDA_MAX_DEVICES][2] = {};
+
+    int set = 0;
+    if (!mutexes[0].try_lock()) {
+        set = mutexes[1].try_lock() ? 1 : 0;
+        if (set == 0) {
+            mutexes[0].lock();
+        }
+    }
+    std::lock_guard<std::mutex> lock(mutexes[set], std::adopt_lock);
+    auto & stage = stage_set[set];
+    auto & done  = done_set[set];
+    ggml_cuda_set_device(device);
+    if (stage[device][0] == nullptr) {
+        for (int b = 0; b < 2; ++b) {
+            if (cudaMallocHost((void **) &stage[device][b], GGML_CUDA_STAGE_BYTES) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (int k = 0; k < b; ++k) {
+                    CUDA_CHECK(cudaFreeHost(stage[device][k]));
+                    stage[device][k] = nullptr;
+                }
+                return false;
+            }
+            CUDA_CHECK(cudaEventCreateWithFlags(&done[device][b], cudaEventDisableTiming));
+        }
+    }
+    cudaStream_t stream = cudaStreamPerThread;
+
+    struct piece { char * host; size_t at; size_t n; };
+    std::vector<piece> pending[2];
+    size_t fill[2] = { 0, 0 };
+    bool   busy[2] = { false, false };
+    int    cur     = 0;
+
+    // to host: wait for the DMA into buffer b, then copy it out
+    const auto drain = [&](int b) {
+        if (busy[b]) {
+            CUDA_CHECK(cudaEventSynchronize(done[device][b]));
+            busy[b] = false;
+        }
+        for (const auto & pc : pending[b]) {
+            memcpy(pc.host, stage[device][b] + pc.at, pc.n);
+        }
+        pending[b].clear();
+        fill[b] = 0;
+    };
+    // the current buffer is full: its transfers are queued, continue in the other one once it is free
+    const auto swap = [&]() {
+        CUDA_CHECK(cudaEventRecord(done[device][cur], stream));
+        busy[cur] = true;
+        cur ^= 1;
+        if (to_host) {
+            drain(cur);
+        } else if (busy[cur]) {
+            CUDA_CHECK(cudaEventSynchronize(done[device][cur]));
+            busy[cur] = false;
+            fill[cur] = 0;
+        } else {
+            fill[cur] = 0;
+        }
+    };
+
+    for (size_t i = 0; i < n_tensors; ++i) {
+        size_t done_bytes = 0;
+        while (done_bytes < sizes[i]) {
+            if (fill[cur] == GGML_CUDA_STAGE_BYTES) {
+                swap();
+            }
+            const size_t n   = std::min(sizes[i] - done_bytes, GGML_CUDA_STAGE_BYTES - fill[cur]);
+            char * dev       = (char *) tensors[i]->data + offsets[i] + done_bytes;
+            char * host      = (char *) data[i] + done_bytes;
+            char * stg       = stage[device][cur] + fill[cur];
+            if (to_host) {
+                CUDA_CHECK(cudaMemcpyAsync(stg, dev, n, cudaMemcpyDeviceToHost, stream));
+                pending[cur].push_back({ host, fill[cur], n });
+            } else {
+                memcpy(stg, host, n);
+                CUDA_CHECK(cudaMemcpyAsync(dev, stg, n, cudaMemcpyHostToDevice, stream));
+            }
+            fill[cur]  += n;
+            done_bytes += n;
+        }
+    }
+    CUDA_CHECK(cudaEventRecord(done[device][cur], stream));
+    busy[cur] = true;
+    if (to_host) {
+        drain(cur ^ 1);
+        drain(cur);
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    return true;
+}
+#endif
+
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
         const size_t * sizes, size_t n_tensors) {
@@ -96,6 +205,15 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     return false;
 #else
     const bool to_host = direction == cudaMemcpyDeviceToHost;
+    {
+        size_t total = 0;
+        for (size_t i = 0; i < n_tensors; ++i) {
+            total += sizes[i];
+        }
+        if (total >= (4u << 20) && ggml_cuda_copy_tensor_n_staged(device, to_host, tensors, data, offsets, sizes, n_tensors)) {
+            return true;
+        }
+    }
     // Provisional dispatch values based on experiments.
     constexpr size_t min_batch_reads = 128;
     constexpr size_t max_kernel_read_bytes = 128 * 1024;

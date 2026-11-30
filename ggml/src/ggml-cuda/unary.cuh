@@ -122,7 +122,15 @@ __device__ __forceinline__ float ggml_cuda_op_swiglu_clamp_single(float gate, fl
     return ggml_cuda_op_silu_single(gate) * up;
 }
 
-__device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float gate, float up, float limit) {
+// situ(gate, up) = b*tanh(gate/b)*sigmoid(gate) * lb*tanh(up/lb), b in limit and lb in param (CUDA only, fused MMQ)
+#define GGML_CUDA_GLU_OP_SITU ((ggml_glu_op) (GGML_GLU_OP_COUNT + 1))
+
+__device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float gate, float up, float limit, float param = 0.0f) {
+    if (op == GGML_CUDA_GLU_OP_SITU) {
+        // as situ_fused_f32, with the reciprocals that the graph computes on the host
+        const float act = (tanhf(gate*__frcp_rn(limit))*limit) * (1.0f/(1.0f + expf(-gate)));
+        return act * (tanhf(up*__frcp_rn(param))*param);
+    }
     switch (op) {
         case GGML_GLU_OP_SWIGLU:
             return up * ggml_cuda_op_silu_single(gate);
