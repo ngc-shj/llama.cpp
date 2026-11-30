@@ -678,12 +678,14 @@ llama_context::llama_context(
     }
 }
 
-void llama_context::state_defer(std::function<void()> job) {
+void llama_context::state_defer(std::function<void()> job, std::vector<std::function<void()>> unpins) {
     // a few at a time: the oldest finishes first
     while (state_jobs.size() >= 4) {
         state_job_join(0);
     }
-    state_jobs.push_back({ std::thread(std::move(job)), 0, g_llama_memory_epoch.load(), state_stage_cur });
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    state_jobs.push_back({ std::thread([job = std::move(job), done]() { job(); done->store(true); }), 0,
+            g_llama_memory_epoch.load(), state_stage_cur, std::move(unpins), done });
     state_stage_cur = -1;
 }
 
@@ -694,13 +696,28 @@ void llama_context::state_job_join(size_t i) const {
     if (state_jobs[i].slot >= 0) {
         state_stage_slots[state_jobs[i].slot].busy = false;
     }
+    for (auto & unpin : state_jobs[i].unpins) {
+        unpin();
+    }
     state_jobs.erase(state_jobs.begin() + i);
 }
 
+void llama_context::state_reap() const {
+    for (size_t i = 0; i < state_jobs.size(); ) {
+        if (state_jobs[i].done && state_jobs[i].done->load()) {
+            state_job_join(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
 void llama_context::state_wait_hazard() {
+    state_reap();
     const uint64_t epoch = g_llama_memory_epoch.load();
     for (size_t i = 0; i < state_jobs.size(); ) {
-        if (state_jobs[i].ubatches >= 1 || state_jobs[i].epoch != epoch) {
+        // the KV cells a job reads are pinned (find_slot leaves them alone); a memory change may still move their data
+        if (state_jobs[i].epoch != epoch) {
             state_job_join(i);
         } else {
             ++i;
@@ -710,6 +727,7 @@ void llama_context::state_wait_hazard() {
 
 bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes) {
     state_stage_cur = -1;
+    state_reap();
     if (tensors.empty()) {
         return false;
     }
@@ -2565,6 +2583,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    // cells pinned by background state copies are freed when they end
+                    if (!state_jobs.empty()) {
+                        state_wait();
+                        continue;
+                    }
                     if (!did_optimize) {
                         did_optimize = true;
 
@@ -3670,6 +3693,12 @@ public:
             }
             now = {};
         }
+        if (!(defer_ctx && (staged || !later.tensors.empty()))) {
+            for (auto & unpin : unpins) {
+                unpin();
+            }
+            unpins.clear();
+        }
         if (defer_ctx && (staged || !later.tensors.empty())) {
             uint8_t * base = base_ptr;
             ggml_backend_event_t ev = staged ? defer_ctx->state_stage_event() : nullptr;
@@ -3684,12 +3713,20 @@ public:
                     ggml_backend_event_synchronize(ev);
                 }
                 ggml_backend_tensor_get_n(later.tensors.data(), base, later.offsets.data(), later.sizes.data(), later.data_offsets.data(), later.tensors.size());
-            });
+            }, std::move(unpins));
         }
     }
 
     void set_deferrable(bool deferrable) override {
         this->deferrable = deferrable && defer_ctx != nullptr && !stage_all;
+    }
+
+    bool defers() const override {
+        return deferrable;
+    }
+
+    void add_unpin(std::function<void()> unpin) override {
+        unpins.push_back(std::move(unpin));
     }
 
     void write(const void * src, size_t size) override {
@@ -3728,6 +3765,7 @@ private:
     llama_context * defer_ctx = nullptr;
     bool stage_all  = false;
     bool deferrable = false;
+    std::vector<std::function<void()>> unpins;
 
     struct write_info {
         ggml_tensor * tensor;
@@ -5295,7 +5333,7 @@ bool llama_memory_seq_rm(
           llama_seq_id seq_id,
              llama_pos p0,
              llama_pos p1) {
-    g_llama_memory_epoch++;
+    // metadata only: the pinned cells keep their data, see state_wait_hazard()
     if (!mem) {
         return true;
     }

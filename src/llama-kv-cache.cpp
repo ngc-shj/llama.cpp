@@ -932,6 +932,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+bool llama_kv_cache::is_pinned(uint32_t strm, uint32_t idx) const {
+    return strm < v_pins.size() && idx < v_pins[strm].size() && v_pins[strm][idx] > 0;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1095,6 +1099,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             can_use = true;
                         }
                     }
+                }
+
+                // a background state copy still reads this cell
+                if (can_use && (other ? other : this)->is_pinned(seq_to_stream[seq_id], idx)) {
+                    can_use = false;
                 }
 
                 if (can_use) {
@@ -2321,6 +2330,29 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         state_write_meta(io, cr, seq_id);
         io.set_deferrable(true);
+        if (io.defers()) {
+            if (v_pins.size() < n_stream) {
+                v_pins.resize(n_stream);
+            }
+            auto & pins = v_pins[s];
+            if (pins.size() < cells.size()) {
+                pins.resize(cells.size(), 0);
+            }
+            for (const auto & [i0, i1] : cr.data) {
+                for (uint32_t i = i0; i < i1; ++i) {
+                    GGML_ASSERT(pins[i] < UINT8_MAX);
+                    pins[i]++;
+                }
+            }
+            io.add_unpin([this, s, ranges = cr.data]() {
+                auto & p = v_pins[s];
+                for (const auto & [i0, i1] : ranges) {
+                    for (uint32_t i = i0; i < i1; ++i) {
+                        p[i]--;
+                    }
+                }
+            });
+        }
         state_write_data(io, cr);
         io.set_deferrable(false);
     }

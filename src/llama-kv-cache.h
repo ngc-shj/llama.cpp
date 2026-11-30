@@ -332,6 +332,10 @@ private:
 
     llama_kv_cells_vec & v_cells;
 
+    // per stream and cell: background state copies reading it, see llama_io_write_i::defers(); find_slot skips such cells
+    mutable std::vector<std::vector<uint8_t>> v_pins;
+    bool is_pinned(uint32_t strm, uint32_t idx) const;
+
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 

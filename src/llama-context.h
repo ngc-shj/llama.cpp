@@ -12,6 +12,8 @@
 #include "ggml-cpp.h"
 
 #include <functional>
+#include <atomic>
+#include <memory>
 #include <thread>
 #include "ggml-opt.h"
 
@@ -52,7 +54,7 @@ struct llama_context {
     // stream in between (input uploads) wait for the other context's batch
     std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>> pending_waits;
 
-    void state_defer(std::function<void()> job);
+    void state_defer(std::function<void()> job, std::vector<std::function<void()>> unpins = {});
     void state_wait() const;
 
     // copies the ranges into a device buffer behind the queued work and records an event after them: the tensors and
@@ -76,7 +78,11 @@ struct llama_context {
         int         ubatches = 0; // ubatches run since it started
         uint64_t    epoch    = 0; // memory changes counted when it started
         int         slot     = -1;
+        std::vector<std::function<void()>> unpins; // releases the KV cells the job reads, see llama_io_write_i::add_unpin()
+        std::shared_ptr<std::atomic<bool>> done;
     };
+    // join the jobs that have ended, without waiting for the others
+    void state_reap() const;
     mutable std::vector<state_stage_slot> state_stage_slots;
     mutable std::vector<state_job_info>   state_jobs;
     int state_stage_cur = -1; // the slot of the last state_stage, taken by the next state_defer
