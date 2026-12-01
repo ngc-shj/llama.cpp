@@ -448,10 +448,30 @@ void ggml_cuda_mul_mat_id_tiled(ggml_backend_cuda_context & ctx, const ggml_tens
                 src1_d = src1_copy.get();
             }
         }
+        // the same for the ids and the expert scales: a block reads them after others may have written dst over them
+        const char * d0 = (const char *) dst->data;
+        const size_t nd = ggml_nbytes(dst);
+        const int32_t * ids_d = (const int32_t *) ids->data;
+        int ids_s1 = si1;
+        ggml_cuda_pool_alloc<int32_t> ids_copy(ctx.pool());
+        if (d0 < (const char *) ids->data + ggml_nbytes(ids) && (const char *) ids->data < d0 + nd) {
+            ids_copy.alloc(n_pairs);
+            CUDA_CHECK(cudaMemcpy2DAsync(ids_copy.get(), n_used*sizeof(int32_t), ids->data, ids->nb[1], n_used*sizeof(int32_t), n_tok,
+                cudaMemcpyDeviceToDevice, stream));
+            ids_d  = ids_copy.get();
+            ids_s1 = n_used;
+        }
+        const float * es_d = es;
+        ggml_cuda_pool_alloc<float> es_copy(ctx.pool());
+        if (es && d0 < (const char *) es + ggml_nbytes(escale) && (const char *) es < d0 + nd) {
+            es_copy.alloc(ggml_nelements(escale));
+            ggml_cuda_memcpy_2d_d2d(es_copy.get(), 0, es, 0, ggml_nbytes(escale), 1, stream);
+            es_d = es_copy.get();
+        }
         const dim3 grid(N / MV_ROWS, n_pairs);
         const size_t smem = K*sizeof(__half);
 #define MV(G, SI) moe_tiled_gemv<G, SI><<<grid, MV_ROWS*MV_KG, smem, stream>>>((const uint8_t *) src0->data, src0->nb[2], K, \
-            src1_d, src1->nb[1], src1->nb[2], ne11, (const int32_t *) ids->data, si1, n_used, es, (float *) dst->data, dst->nb[1], n_ff, b, lb)
+            src1_d, src1->nb[1], src1->nb[2], ne11, ids_d, ids_s1, n_used, es_d, (float *) dst->data, dst->nb[1], n_ff, b, lb)
         if (situ)     { MV(true, true); }
         else if (glu) { MV(true, false); }
         else          { MV(false, false); }
