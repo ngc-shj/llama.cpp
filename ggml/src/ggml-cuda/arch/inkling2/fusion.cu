@@ -9,6 +9,10 @@
 #include "rel-bias-mask.cuh"
 #include "mul-l2-norm.cuh"
 #include "qkvr-tail.cuh"
+#include "l2-prefetch.cuh"
+
+#include <map>
+#include <mutex>
 #include "../../moe-tiled.cuh"
 #include "../../cpy.cuh"
 #include "../../mmq.cuh"
@@ -1045,7 +1049,91 @@ static bool ggml_cuda_match_qkvr_tail(const ggml_cgraph * cgraph, int i, int idx
 
 
 // listed in the generated table of ggml-cuda (arch-fusions.cu), see fusion.cuh
+// A few tokens: at the attention of a layer pass, the dense weights of the next pass (from the end of this pass's MoE to
+// the next pass's MoE: controls, projections, output, router) are prefetched into L2 on a side stream, which runs while
+// this pass's attention, output and MoE chains do. The side stream forks from the main one there and joins it at the
+// next pass's attention, so every fork has its join within the same graph.
+struct ggml_cuda_l2_prefetch_state {
+    cudaEvent_t fork    = nullptr;
+    cudaEvent_t join    = nullptr;
+    bool        pending = false;
+    uint64_t    epoch   = 0;
+};
+
+static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static std::mutex mutex;
+    static std::map<const ggml_backend_cuda_context *, ggml_cuda_l2_prefetch_state> states;
+    std::lock_guard<std::mutex> lock(mutex);
+    ggml_cuda_l2_prefetch_state & st = states[&ctx];
+    if (st.fork == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.join, cudaEventDisableTiming));
+    }
+    if (ctx.curr_stream_no != 0) {
+        return;
+    }
+    cudaStream_t main_stream = ctx.stream();
+    if (st.pending) {
+        if (st.epoch == ctx.graph_epoch) {
+            CUDA_CHECK(cudaStreamWaitEvent(main_stream, st.join, 0));
+        }
+        ctx.graph_forks_open--;
+    }
+    st.pending = false;
+
+    int j = i + 1;
+    for (; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_MUL_MAT_ID; ++j) {}
+    ggml_cuda_l2_ranges r;
+    int64_t total = 0;
+    bool next_attn = false;
+    for (++j; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+            next_attn = true;
+        } else if (n->op == GGML_OP_MUL_MAT_ID && next_attn) {
+            break;
+        }
+        if (n->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        const ggml_tensor * w = n->src[0];
+        if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        const int64_t size = ggml_nbytes(w);
+        bool seen = false;
+        for (int k = 0; k < r.n && !seen; ++k) {
+            seen = r.ptr[k] == (const char *) w->data;
+        }
+        // 48 MiB at most: the MoE of this pass streams through the rest of L2 meanwhile
+        if (seen || r.n == GGML_CUDA_L2_PREFETCH_MAX_RANGES || total + size > (48 << 20)) {
+            continue;
+        }
+        r.ptr[r.n]  = (const char *) w->data;
+        r.size[r.n] = size;
+        r.n++;
+        total += size;
+    }
+    if (!next_attn || r.n == 0) {
+        return;
+    }
+    cudaStream_t side = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 1);
+    CUDA_CHECK(cudaEventRecord(st.fork, main_stream));
+    CUDA_CHECK(cudaStreamWaitEvent(side, st.fork, 0));
+    ggml_cuda_l2_prefetch(r, side);
+    CUDA_CHECK(cudaEventRecord(st.join, side));
+    st.pending = true;
+    st.epoch   = ctx.graph_epoch;
+    ctx.graph_forks_open++;
+}
+
 int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT && cgraph->nodes[i]->src[0]->ne[1] <= 4) {
+        static const bool off = getenv("GGML_INKLING_NO_L2_PREFETCH") != nullptr;
+        if (!off) {
+            ggml_cuda_l2_prefetch_next_pass(*cuda_ctx, cgraph, i);
+        }
+    }
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_MUL_MAT) {
