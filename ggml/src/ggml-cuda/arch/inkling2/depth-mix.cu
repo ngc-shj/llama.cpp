@@ -366,7 +366,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx,
     const char * norm_lo = (const char *) norm->data, * out_lo = (const char *) out->data;
     const bool write_norm = norm_lo + ggml_nbytes(norm) <= out_lo || out_lo + ggml_nbytes(out) <= norm_lo;
 
-    if ((!nout || n_t > 1) && depth_mix2_launch(ctx.stream(), n_t, nb, nq, (const float *) x->data, eps,
+    if (depth_mix2_launch(ctx.stream(), n_t, nb, nq, (const float *) x->data, eps,
             write_norm ? (float *) norm->data : nullptr, nullptr, x->nb[2], norm->nb[2], 0,
             (const char *) stack->data, stack->nb[1], stack->nb[2], (const char *) q->data, q->nb[1], scale,
             (char *) out->data, out->nb[1], out->nb[2], n,
@@ -398,7 +398,7 @@ void ggml_cuda_op_depth_mix_normed(ggml_backend_cuda_context & ctx,
     const float scale = ggml_get_op_params_f32(softmax, 0);
 
     const int n_t = (int) out->ne[2];
-    if (n_t > 1 && nout && depth_mix2_launch(ctx.stream(), n_t, nb, nq, nullptr, 0.0f, nullptr, (const float *) xn->data,
+    if (nout && depth_mix2_launch(ctx.stream(), n_t, nb, nq, nullptr, 0.0f, nullptr, (const float *) xn->data,
             0, 0, xn->nb[2], (const char *) stack->data, stack->nb[1], stack->nb[2], (const char *) q->data, q->nb[1], scale,
             (char *) out->data, out->nb[1], out->nb[2], n, (const float *) nw->data, neps, (float *) nout->data, nout->nb[1])) {
         return;
