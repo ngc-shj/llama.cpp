@@ -427,6 +427,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         for (int j = 0; j < 3; ++j) {
             inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
         }
+        // decoding a few tokens: the three controls next to each other in the graph, before their projections, so that the
+        // CUDA backend runs them as one launch each for the down projection and the mix (a prefill batch gains nothing)
+        if (n_tokens <= 64) {
+            for (int j = 0; j < 3; ++j) {
+                ggml_build_forward_expand(gf, inputs[j]);
+            }
+        }
     }
 
     if (is_swa && messages) {
