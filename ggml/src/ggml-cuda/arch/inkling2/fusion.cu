@@ -1120,7 +1120,9 @@ static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, con
     cudaStream_t side = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 1);
     CUDA_CHECK(cudaEventRecord(st.fork, main_stream));
     CUDA_CHECK(cudaStreamWaitEvent(side, st.fork, 0));
-    ggml_cuda_l2_prefetch(r, side);
+    // the prefetch shares DRAM with the attention it overlaps: one token gains from a slower trickle (16 blocks, tg128
+    // 114.2 -> 117.5), a verify batch of a few tokens from the full rate (pp4 321 with 64 blocks, 313 with 16)
+    ggml_cuda_l2_prefetch(r, side, cgraph->nodes[i]->src[0]->ne[1] == 1 ? 16 : 64);
     CUDA_CHECK(cudaEventRecord(st.join, side));
     st.pending = true;
     st.epoch   = ctx.graph_epoch;

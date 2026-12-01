@@ -12,5 +12,5 @@ struct ggml_cuda_l2_ranges {
     int          n = 0;
 };
 
-// prefetch.global.L2::evict_last over every 128-byte line of the ranges, on stream
-void ggml_cuda_l2_prefetch(const ggml_cuda_l2_ranges & r, cudaStream_t stream);
+// prefetch.global.L2::evict_last over every 128-byte line of the ranges, on stream, with blocks blocks
+void ggml_cuda_l2_prefetch(const ggml_cuda_l2_ranges & r, cudaStream_t stream, int blocks);
