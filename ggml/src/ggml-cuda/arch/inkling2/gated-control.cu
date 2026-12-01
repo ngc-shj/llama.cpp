@@ -7,6 +7,21 @@
 
 static constexpr int GATED_CONTROL_THREADS = 256;
 
+// controls of the same shape launched together, job j in blockIdx.z: the q, k and v controls of a looped layer are small
+// grids each (rank blocks per token), so three launches leave the GPU mostly idle
+struct gated_control_jobs {
+    const float * cur[GATED_CONTROL_MAX_JOBS];
+    const float * msg[GATED_CONTROL_MAX_JOBS];
+    const char  * down[GATED_CONTROL_MAX_JOBS];
+    int64_t       down_nb1[GATED_CONTROL_MAX_JOBS];
+    float       * h[GATED_CONTROL_MAX_JOBS];
+    const char  * forget[GATED_CONTROL_MAX_JOBS];
+    int64_t       forget_nb1[GATED_CONTROL_MAX_JOBS];
+    const char  * gain[GATED_CONTROL_MAX_JOBS];
+    int64_t       gain_nb1[GATED_CONTROL_MAX_JOBS];
+    float       * out[GATED_CONTROL_MAX_JOBS];
+};
+
 template <int nthreads>
 static __device__ float block_reduce_sum(float v, float * red) {
     const int lane = threadIdx.x % WARP_SIZE;
@@ -23,16 +38,16 @@ static __device__ float block_reduce_sum(float v, float * red) {
 }
 
 // one block per output r of the down projection and token; every block normalizes both inputs itself
-static __global__ void gated_control_down_f32(
-        const float * __restrict__ cur, const float * __restrict__ msg, const float eps,
-        const char * __restrict__ down, const int64_t down_nb1,
-        float * __restrict__ h, const int n) {
+static __global__ void gated_control_down_f32(const gated_control_jobs jobs, const float eps, const int n) {
     __shared__ float red[32];
     const int r    = blockIdx.x;
     const int rank = gridDim.x;
-    cur += (int64_t) blockIdx.y*n;
-    msg += (int64_t) blockIdx.y*n;
-    h   += (int64_t) blockIdx.y*rank;
+    const int j    = blockIdx.z;
+    const float * cur = jobs.cur[j] + (int64_t) blockIdx.y*n;
+    const float * msg = jobs.msg[j] + (int64_t) blockIdx.y*n;
+    float       * h   = jobs.h[j]   + (int64_t) blockIdx.y*rank;
+    const char  * down     = jobs.down[j];
+    const int64_t down_nb1 = jobs.down_nb1[j];
 
     float sc = 0.0f, sm = 0.0f;
     for (int i = threadIdx.x; i < n; i += GATED_CONTROL_THREADS) {
@@ -56,22 +71,19 @@ static __global__ void gated_control_down_f32(
 }
 
 // one warp per channel e: the forget and gain rows of e are contiguous over the rank, read coalesced by the lanes
-static __global__ void gated_control_mix_f32(
-        const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ h,
-        const char * __restrict__ forget, const int64_t forget_nb1,
-        const char * __restrict__ gain,   const int64_t gain_nb1,
-        float * __restrict__ out, const int n, const int rank) {
+static __global__ void gated_control_mix_f32(const gated_control_jobs jobs, const int n, const int rank) {
     const int e    = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (e >= n) {
         return;
     }
-    cur += (int64_t) blockIdx.y*n;
-    msg += (int64_t) blockIdx.y*n;
-    out += (int64_t) blockIdx.y*n;
-    h   += (int64_t) blockIdx.y*rank;
-    const float * wf = (const float *) (forget + e*forget_nb1);
-    const float * wg = (const float *) (gain   + e*gain_nb1);
+    const int j = blockIdx.z;
+    const float * cur = jobs.cur[j] + (int64_t) blockIdx.y*n;
+    const float * msg = jobs.msg[j] + (int64_t) blockIdx.y*n;
+    float       * out = jobs.out[j] + (int64_t) blockIdx.y*n;
+    const float * h   = jobs.h[j]   + (int64_t) blockIdx.y*rank;
+    const float * wf = (const float *) (jobs.forget[j] + e*jobs.forget_nb1[j]);
+    const float * wg = (const float *) (jobs.gain[j]   + e*jobs.gain_nb1[j]);
     float f = 0.0f, g = 0.0f;
     for (int r = lane; r < rank; r += WARP_SIZE) {
         const float hr = h[r];
@@ -336,6 +348,45 @@ static void ggml_cuda_op_gated_control_tok(ggml_backend_cuda_context & ctx,
         cur, msg, h, forget_t.get(), gain_t.get(), out, n, rank, n_t);
 }
 
+void ggml_cuda_op_gated_control_n(ggml_backend_cuda_context & ctx, const int n_jobs,
+        const ggml_tensor * const * cur, const ggml_tensor * const * msg, float eps,
+        const ggml_tensor * const * down, ggml_tensor * const * h,
+        const ggml_tensor * const * forget, const ggml_tensor * const * gain, ggml_tensor * const * out) {
+    GGML_ASSERT(n_jobs >= 1 && n_jobs <= GATED_CONTROL_MAX_JOBS);
+    const int n    = (int) cur[0]->ne[0];
+    const int rank = (int) down[0]->ne[1];
+    const int n_t  = (int) (ggml_nelements(cur[0])/n);
+
+    ggml_cuda_pool_alloc<float> h_scratch(ctx.pool());
+    if (n_jobs > 1) {
+        h_scratch.alloc((size_t) n_jobs*rank*n_t);
+    }
+
+    gated_control_jobs jobs = {};
+    for (int j = 0; j < n_jobs; ++j) {
+        GGML_ASSERT(ggml_is_contiguous(cur[j]) && ggml_is_contiguous(msg[j]) && ggml_is_contiguous(h[j]) && ggml_is_contiguous(out[j]));
+        GGML_ASSERT(cur[j]->ne[0] == n && ggml_nelements(cur[j]) == (int64_t) n*n_t && down[j]->ne[1] == rank);
+        GGML_ASSERT(down[j]->ne[0] == 2*n && forget[j]->ne[0] == rank && gain[j]->ne[0] == rank && forget[j]->ne[1] == n && gain[j]->ne[1] == n);
+        jobs.cur[j]        = (const float *) cur[j]->data;
+        jobs.msg[j]        = (const float *) msg[j]->data;
+        jobs.down[j]       = (const char *) down[j]->data;
+        jobs.down_nb1[j]   = down[j]->nb[1];
+        jobs.h[j]          = n_jobs > 1 ? h_scratch.get() + (size_t) j*rank*n_t : (float *) h[j]->data;
+        jobs.forget[j]     = (const char *) forget[j]->data;
+        jobs.forget_nb1[j] = forget[j]->nb[1];
+        jobs.gain[j]       = (const char *) gain[j]->data;
+        jobs.gain_nb1[j]   = gain[j]->nb[1];
+        jobs.out[j]        = (float *) out[j]->data;
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    gated_control_down_f32<<<dim3(rank, n_t, n_jobs), GATED_CONTROL_THREADS, 0, stream>>>(jobs, eps, n);
+
+    const int warps = 8;
+    gated_control_mix_f32<<<dim3((n + warps - 1)/warps, n_t, n_jobs), warps*WARP_SIZE, 0, stream>>>(jobs, n, rank);
+}
+
 void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
         const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * down, ggml_tensor * h,
@@ -354,17 +405,5 @@ void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
         return;
     }
 
-    cudaStream_t stream = ctx.stream();
-
-    gated_control_down_f32<<<dim3(rank, n_t), GATED_CONTROL_THREADS, 0, stream>>>(
-        (const float *) cur->data, (const float *) msg->data, eps,
-        (const char *) down->data, down->nb[1],
-        (float *) h->data, n);
-
-    const int warps = 8;
-    gated_control_mix_f32<<<dim3((n + warps - 1)/warps, n_t), warps*WARP_SIZE, 0, stream>>>(
-        (const float *) cur->data, (const float *) msg->data, (const float *) h->data,
-        (const char *) forget->data, forget->nb[1],
-        (const char *) gain->data,   gain->nb[1],
-        (float *) out->data, n, rank);
+    ggml_cuda_op_gated_control_n(ctx, 1, &cur, &msg, eps, &down, &h, &forget, &gain, &out);
 }
