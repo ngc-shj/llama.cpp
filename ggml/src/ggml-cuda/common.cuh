@@ -1579,6 +1579,8 @@ struct ggml_backend_cuda_context {
     void * mmvq_q8_buf = nullptr;
     // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
     const ggml_tensor * mmvq_node_src1 = nullptr;
+    // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile
+    int graph_forks_open = 0;
 };
 
 struct ggml_cuda_mm_fusion_args_host {
