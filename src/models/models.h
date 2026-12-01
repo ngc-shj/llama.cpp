@@ -2736,6 +2736,9 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
 
+        // the column of the messages of build_layer() where this layer's q, k, v and ffn messages start
+        int64_t msg_col0 = 0;
+
         // the normalized state stacks of mix(), keyed by their tensors
         ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
@@ -2752,6 +2755,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void post_load_tensors() override;
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
@@ -2765,6 +2769,10 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;
+
+    // the message queries of all looped layers side by side [n_embd, LOOP_CTRL_COUNT*(core_end - core_start)]: the
+    // messages of a pass depend on the previous pass alone, so they are mixed at once when the pass starts
+    ggml_tensor * msg_query_all = nullptr;
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);

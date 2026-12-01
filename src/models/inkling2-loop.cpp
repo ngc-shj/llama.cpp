@@ -69,6 +69,16 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2_loop::post_load_tensors() {
+    llama_model_inkling2::post_load_tensors();
+
+    std::vector<ggml_tensor *> parts;
+    for (const auto & l : loop_layers) {
+        parts.push_back(l.msg_query);
+    }
+    msg_query_all = stack_rows(parts, "loop_msg_query_all.weight");
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -102,6 +112,9 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             cur = prelude;
             blocks = prelude_blocks;
         }
+        // all the messages of the pass in one mix, before its first layer
+        static const bool per_layer = getenv("LLAMA_INKLING_PER_LAYER_MSG") != nullptr;
+        ggml_tensor * messages = pass > 0 && m.msg_query_all && !per_layer ? mix(bank, bank_out, m.msg_query_all) : nullptr;
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
             res->t_layer_inp[visit++] = cur;
@@ -110,7 +123,13 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            if (messages) {
+                msg_col0 = (int64_t) LOOP_CTRL_COUNT*(ip - start);
+                cur = build_layer(il, ip, cur, blocks, messages, &loop);
+                msg_col0 = 0;
+            } else {
+                cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            }
         }
     }
 

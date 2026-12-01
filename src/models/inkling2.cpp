@@ -404,7 +404,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return mix_column(messages, ctrl);
+        return mix_column(messages, msg_col0 + ctrl);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
