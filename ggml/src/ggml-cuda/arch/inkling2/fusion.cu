@@ -447,6 +447,9 @@ struct ggml_cuda_gated_control_match {
     const ggml_tensor * gain   = nullptr;
     ggml_tensor       * out    = nullptr;
     int                 last   = -1;
+    const ggml_tensor * nw     = nullptr; // the norm taken in, see ggml_cuda_gated_control_take_norm
+    float               neps   = 0.0f;
+    ggml_tensor       * nout   = nullptr;
 };
 
 static bool ggml_cuda_match_gated_control(const ggml_cgraph * cgraph, int i, ggml_cuda_gated_control_match & m) {
@@ -513,6 +516,40 @@ static bool ggml_cuda_match_gated_control(const ggml_cgraph * cgraph, int i, ggm
         return false;
     }
     m = { cur, msg, ggml_get_op_params_f32(norm, 0), h->src[0], n[2], mf->src[0], mg->src[0], n[10], idx[10] };
+    return true;
+}
+
+// the rms_norm(out)*w right after a control (the norm before the attention projections or the MoE): taken into the
+// control's mix kernel for a few tokens, m.last moves past it
+static bool ggml_cuda_gated_control_take_norm(const ggml_cgraph * cgraph, ggml_cuda_gated_control_match & m) {
+    auto next = [cgraph](int j) {
+        for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
+        return j;
+    };
+    const int i_norm = next(m.last);
+    const int i_mul  = i_norm < cgraph->n_nodes ? next(i_norm) : cgraph->n_nodes;
+    if (i_mul >= cgraph->n_nodes || ggml_nelements(m.out)/m.out->ne[0] > 64) {
+        return false;
+    }
+    const ggml_tensor * norm = cgraph->nodes[i_norm];
+    ggml_tensor       * mul  = cgraph->nodes[i_mul];
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != m.out || mul->op != GGML_OP_MUL || mul->src[0] != norm ||
+            norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, m.out) ||
+            !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    const ggml_tensor * w = mul->src[1];
+    if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != m.out->ne[0] || ggml_nelements(w) != w->ne[0]) {
+        return false;
+    }
+    // out becomes the scratch of the norm: the norm's output may lie on it exactly, not shifted
+    if (ggml_cuda_tensors_overlap(mul, m.out) && mul->data != m.out->data) {
+        return false;
+    }
+    m.nw   = w;
+    m.neps = ggml_get_op_params_f32(norm, 0);
+    m.nout = mul;
+    m.last = i_mul;
     return true;
 }
 
@@ -1137,13 +1174,19 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_CONCAT) {
         ggml_cuda_gated_control_match m;
         if (ggml_cuda_match_gated_control(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.h, m.out })) {
+            {
+                ggml_cuda_gated_control_match mn = m;
+                if (ggml_cuda_gated_control_take_norm(cgraph, mn) && ggml_cuda_fusion_range_ok(cgraph, i, mn.last, { mn.h, mn.nout })) {
+                    m = mn;
+                }
+            }
             // the q, k and v controls of a looped layer follow one another, each reading nothing the others write: for a
             // few tokens they run as one launch each for the down projection and the mix
             ggml_cuda_gated_control_match ms[GATED_CONTROL_MAX_JOBS] = { m };
             int n_jobs = 1;
             const int n_t = (int) (ggml_nelements(m.cur)/m.cur->ne[0]);
             // batched, h is not written (see ggml_cuda_op_gated_control_n): each control's h must be read only inside it
-            const bool can_batch = n_t <= 64 && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out });
+            const bool can_batch = n_t <= 64 && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.nout ? m.nout : m.out });
             while (can_batch && n_jobs < GATED_CONTROL_MAX_JOBS) {
                 int j = ms[n_jobs - 1].last + 1;
                 while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
@@ -1151,16 +1194,24 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 ggml_cuda_gated_control_match mj;
                 if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_CONCAT || !ggml_cuda_match_gated_control(cgraph, j, mj) ||
-                        !ggml_cuda_fusion_range_ok(cgraph, j, mj.last, { mj.out }) || !ggml_are_same_shape(mj.cur, m.cur) ||
-                        mj.down->ne[1] != m.down->ne[1]) {
+                        !ggml_are_same_shape(mj.cur, m.cur) || mj.down->ne[1] != m.down->ne[1]) {
+                    break;
+                }
+                {
+                    ggml_cuda_gated_control_match mn = mj;
+                    if (ggml_cuda_gated_control_take_norm(cgraph, mn) && ggml_cuda_fusion_range_ok(cgraph, j, mn.last, { mn.nout })) {
+                        mj = mn;
+                    }
+                }
+                if (!ggml_cuda_fusion_range_ok(cgraph, j, mj.last, { mj.nout ? mj.nout : mj.out })) {
                     break;
                 }
                 // run at once, no job may write where another reads or writes: in the unfused order the allocator may
                 // give a later control the memory of an earlier one's dead scratch
                 const auto clash = [](const ggml_cuda_gated_control_match & x, const ggml_cuda_gated_control_match & y) {
-                    for (const ggml_tensor * w : { (const ggml_tensor *) x.out }) {
-                        for (const ggml_tensor * t : { y.cur, y.msg, (const ggml_tensor *) y.out }) {
-                            if (ggml_cuda_tensors_overlap(w, t)) {
+                    for (const ggml_tensor * w : { (const ggml_tensor *) x.out, (const ggml_tensor *) x.nout }) {
+                        for (const ggml_tensor * t : { y.cur, y.msg, (const ggml_tensor *) y.out, (const ggml_tensor *) y.nout }) {
+                            if (w && t && ggml_cuda_tensors_overlap(w, t)) {
                                 return true;
                             }
                         }
@@ -1180,12 +1231,21 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 const ggml_tensor * cur[GATED_CONTROL_MAX_JOBS], * msg[GATED_CONTROL_MAX_JOBS], * down[GATED_CONTROL_MAX_JOBS];
                 const ggml_tensor * forget[GATED_CONTROL_MAX_JOBS], * gain[GATED_CONTROL_MAX_JOBS];
                 ggml_tensor * h[GATED_CONTROL_MAX_JOBS], * out[GATED_CONTROL_MAX_JOBS];
+                const ggml_tensor * nw[GATED_CONTROL_MAX_JOBS];
+                ggml_tensor * nout[GATED_CONTROL_MAX_JOBS];
+                float neps[GATED_CONTROL_MAX_JOBS];
                 for (int k = 0; k < n_jobs; ++k) {
                     cur[k] = ms[k].cur; msg[k] = ms[k].msg; down[k] = ms[k].down; h[k] = ms[k].h;
                     forget[k] = ms[k].forget; gain[k] = ms[k].gain; out[k] = ms[k].out;
+                    nw[k] = ms[k].nw; neps[k] = ms[k].neps; nout[k] = ms[k].nout;
                 }
-                ggml_cuda_op_gated_control_n(*cuda_ctx, n_jobs, cur, msg, m.eps, down, h, forget, gain, out);
+                ggml_cuda_op_gated_control_n(*cuda_ctx, n_jobs, cur, msg, m.eps, down, h, forget, gain, out, nw, neps, nout);
                 return ms[n_jobs - 1].last - i;
+            }
+            if (m.nout) {
+                ggml_cuda_op_gated_control_n(*cuda_ctx, 1, &m.cur, &m.msg, m.eps, &m.down, &m.h, &m.forget, &m.gain, &m.out,
+                    &m.nw, &m.neps, &m.nout);
+                return m.last - i;
             }
             ggml_cuda_op_gated_control(*cuda_ctx, m.cur, m.msg, m.eps, m.down, m.h, m.forget, m.gain, m.out);
             return m.last - i;
