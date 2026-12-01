@@ -1,5 +1,8 @@
 #include "gated-control.cuh"
 
+#include <map>
+#include <mutex>
+
 // a low-rank gate on two vectors, per token:
 //   h   = down^T [rms_norm(cur); rms_norm(msg)]           down [2n, rank]
 //   out = cur - tanh(forget^T h)*cur + tanh(gain^T h)*msg  forget, gain [rank, n]
@@ -20,6 +23,12 @@ struct gated_control_jobs {
     const char  * gain[GATED_CONTROL_MAX_JOBS];
     int64_t       gain_nb1[GATED_CONTROL_MAX_JOBS];
     float       * out[GATED_CONTROL_MAX_JOBS];
+    // the norm after the control, see gated_control_mix_f32; nw[j] null: none
+    const float * nw[GATED_CONTROL_MAX_JOBS];
+    float         neps[GATED_CONTROL_MAX_JOBS];
+    float       * nout[GATED_CONTROL_MAX_JOBS];
+    float        * part;  // [job][token][block] sums of squares
+    unsigned int * count; // [job][token] blocks done, zero between launches
 };
 
 template <int nthreads>
@@ -70,31 +79,105 @@ static __global__ void gated_control_down_f32(const gated_control_jobs jobs, con
     }
 }
 
-// one warp per channel e: the forget and gain rows of e are contiguous over the rank, read coalesced by the lanes
+// one warp per channel e: the forget and gain rows of e are contiguous over the rank, read coalesced by the lanes.
+// With the norm, the row of a token is spread over the blocks: each block adds up the squares of its channels, and the
+// last block of the row to finish (a counter per row) sums those in block order and writes the normalized row; the
+// counter goes back to zero for the next launch
 static __global__ void gated_control_mix_f32(const gated_control_jobs jobs, const int n, const int rank) {
-    const int e    = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    __shared__ float red[32];
+    __shared__ bool  last;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int e    = blockIdx.x*(blockDim.x/WARP_SIZE) + warp;
     const int lane = threadIdx.x % WARP_SIZE;
-    if (e >= n) {
-        return;
-    }
     const int j = blockIdx.z;
     const float * cur = jobs.cur[j] + (int64_t) blockIdx.y*n;
     const float * msg = jobs.msg[j] + (int64_t) blockIdx.y*n;
     float       * out = jobs.out[j] + (int64_t) blockIdx.y*n;
     const float * h   = jobs.h[j]   + (int64_t) blockIdx.y*rank;
-    const float * wf = (const float *) (jobs.forget[j] + e*jobs.forget_nb1[j]);
-    const float * wg = (const float *) (jobs.gain[j]   + e*jobs.gain_nb1[j]);
-    float f = 0.0f, g = 0.0f;
-    for (int r = lane; r < rank; r += WARP_SIZE) {
-        const float hr = h[r];
-        f += wf[r]*hr;
-        g += wg[r]*hr;
+    float v = 0.0f;
+    if (e < n) {
+        const float * wf = (const float *) (jobs.forget[j] + e*jobs.forget_nb1[j]);
+        const float * wg = (const float *) (jobs.gain[j]   + e*jobs.gain_nb1[j]);
+        float f = 0.0f, g = 0.0f;
+        for (int r = lane; r < rank; r += WARP_SIZE) {
+            const float hr = h[r];
+            f += wf[r]*hr;
+            g += wg[r]*hr;
+        }
+        f = warp_reduce_sum(f);
+        g = warp_reduce_sum(g);
+        v = cur[e] - tanhf(f)*cur[e] + tanhf(g)*msg[e];
+        if (lane == 0) {
+            out[e] = v;
+        }
     }
-    f = warp_reduce_sum(f);
-    g = warp_reduce_sum(g);
+    const float * nw = jobs.nw[j];
+    if (nw == nullptr) {
+        return;
+    }
+
+    __threadfence();
     if (lane == 0) {
-        out[e] = cur[e] - tanhf(f)*cur[e] + tanhf(g)*msg[e];
+        red[warp] = v*v;
     }
+    __syncthreads();
+    const int64_t row = (int64_t) j*gridDim.y + blockIdx.y;
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < blockDim.x/WARP_SIZE; ++w) {
+            s += red[w];
+        }
+        jobs.part[row*gridDim.x + blockIdx.x] = s;
+        __threadfence();
+        last = atomicAdd(jobs.count + row, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    __threadfence();
+
+    // the other blocks wrote through L2, read past L1
+    float s = 0.0f;
+    for (int b = threadIdx.x; b < gridDim.x; b += blockDim.x) {
+        s += __ldcg(jobs.part + row*gridDim.x + b);
+    }
+    s = warp_reduce_sum(s);
+    __syncthreads();
+    if (lane == 0) {
+        red[warp] = s;
+    }
+    __syncthreads();
+    s = 0.0f;
+    for (int w = 0; w < blockDim.x/WARP_SIZE; ++w) {
+        s += red[w];
+    }
+    const float scale = rsqrtf(s/n + jobs.neps[j]);
+    float * nout = jobs.nout[j] + (int64_t) blockIdx.y*n;
+    // nout may be out itself: each element is read before it is written, by the same thread
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        nout[c] = scale*__ldcg(out + c)*nw[c];
+    }
+    if (threadIdx.x == 0) {
+        jobs.count[row] = 0;
+    }
+}
+
+// the row counters of the norm, per device and stream; zeroed once when they are made, after that each launch leaves
+// them at zero (inside a graph capture the memset becomes part of the graph, which is harmless)
+static unsigned int * gated_control_counters(cudaStream_t stream) {
+    static std::mutex mutex;
+    static std::map<std::pair<int, cudaStream_t>, unsigned int *> counters;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto key = std::make_pair(ggml_cuda_get_device(), stream);
+    auto it = counters.find(key);
+    if (it == counters.end()) {
+        unsigned int * p = nullptr;
+        CUDA_CHECK(cudaMalloc(&p, GATED_CONTROL_MAX_JOBS*64*sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(p, 0, GATED_CONTROL_MAX_JOBS*64*sizeof(unsigned int), stream));
+        it = counters.emplace(key, p).first;
+    }
+    return it->second;
 }
 
 // many tokens (a prefill batch): the per-token kernels above would normalize both inputs once per output of the down
@@ -351,7 +434,8 @@ static void ggml_cuda_op_gated_control_tok(ggml_backend_cuda_context & ctx,
 void ggml_cuda_op_gated_control_n(ggml_backend_cuda_context & ctx, const int n_jobs,
         const ggml_tensor * const * cur, const ggml_tensor * const * msg, float eps,
         const ggml_tensor * const * down, ggml_tensor * const * h,
-        const ggml_tensor * const * forget, const ggml_tensor * const * gain, ggml_tensor * const * out) {
+        const ggml_tensor * const * forget, const ggml_tensor * const * gain, ggml_tensor * const * out,
+        const ggml_tensor * const * nw, const float * neps, ggml_tensor * const * nout) {
     GGML_ASSERT(n_jobs >= 1 && n_jobs <= GATED_CONTROL_MAX_JOBS);
     const int n    = (int) cur[0]->ne[0];
     const int rank = (int) down[0]->ne[1];
@@ -377,14 +461,29 @@ void ggml_cuda_op_gated_control_n(ggml_backend_cuda_context & ctx, const int n_j
         jobs.gain[j]       = (const char *) gain[j]->data;
         jobs.gain_nb1[j]   = gain[j]->nb[1];
         jobs.out[j]        = (float *) out[j]->data;
+        if (nout && nout[j]) {
+            GGML_ASSERT(n_t <= 64 && ggml_is_contiguous(nout[j]) && ggml_nelements(nout[j]) == (int64_t) n*n_t);
+            GGML_ASSERT(ggml_is_contiguous(nw[j]) && ggml_nelements(nw[j]) == n && nw[j]->type == GGML_TYPE_F32);
+            jobs.nw[j]   = (const float *) nw[j]->data;
+            jobs.neps[j] = neps[j];
+            jobs.nout[j] = (float *) nout[j]->data;
+        }
     }
 
     cudaStream_t stream = ctx.stream();
+    const int warps = 8;
+    const int n_blocks = (n + warps - 1)/warps;
+
+    ggml_cuda_pool_alloc<float> part(ctx.pool());
+    if (nout) {
+        part.alloc((size_t) n_jobs*n_t*n_blocks);
+        jobs.part  = part.get();
+        jobs.count = gated_control_counters(stream);
+    }
 
     gated_control_down_f32<<<dim3(rank, n_t, n_jobs), GATED_CONTROL_THREADS, 0, stream>>>(jobs, eps, n);
 
-    const int warps = 8;
-    gated_control_mix_f32<<<dim3((n + warps - 1)/warps, n_t, n_jobs), warps*WARP_SIZE, 0, stream>>>(jobs, n, rank);
+    gated_control_mix_f32<<<dim3(n_blocks, n_t, n_jobs), warps*WARP_SIZE, 0, stream>>>(jobs, n, rank);
 }
 
 void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
