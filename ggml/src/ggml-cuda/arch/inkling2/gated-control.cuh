@@ -11,8 +11,11 @@ void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
 
 // n_jobs controls of the same shape (n, rank, tokens) in one launch each for the down projection and the mix, for a few
 // tokens; each job computes exactly what a single control does. With more than one job, h goes to a pool buffer and the
-// h tensors are left unwritten: the caller makes sure nothing outside the controls reads them
+// h tensors are left unwritten: the caller makes sure nothing outside the controls reads them.
+// A job with nout[j] also applies the rms_norm(out)*nw[j] that follows the control, into nout[j]; out[j] is then only
+// scratch and nout[j] may share its memory exactly, but not overlap it otherwise (nw, neps and nout may be null)
 void ggml_cuda_op_gated_control_n(ggml_backend_cuda_context & ctx, int n_jobs,
         const ggml_tensor * const * cur, const ggml_tensor * const * msg, float eps,
         const ggml_tensor * const * down, ggml_tensor * const * h,
-        const ggml_tensor * const * forget, const ggml_tensor * const * gain, ggml_tensor * const * out);
+        const ggml_tensor * const * forget, const ggml_tensor * const * gain, ggml_tensor * const * out,
+        const ggml_tensor * const * nw = nullptr, const float * neps = nullptr, ggml_tensor * const * nout = nullptr);
