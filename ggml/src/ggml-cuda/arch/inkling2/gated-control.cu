@@ -46,36 +46,54 @@ static __device__ float block_reduce_sum(float v, float * red) {
     return v;
 }
 
-// one block per output r of the down projection and token; every block normalizes both inputs itself
+// one block per output r of the down projection and token, one pass: the norms factor out of the two halves of the
+// dot product, so the sums of squares and the two half dots are gathered together and reduced once
 static __global__ void gated_control_down_f32(const gated_control_jobs jobs, const float eps, const int n) {
-    __shared__ float red[32];
+    constexpr int NW = GATED_CONTROL_THREADS/WARP_SIZE;
+    __shared__ float red[4][NW];
     const int r    = blockIdx.x;
     const int rank = gridDim.x;
     const int j    = blockIdx.z;
+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
     const float * cur = jobs.cur[j] + (int64_t) blockIdx.y*n;
     const float * msg = jobs.msg[j] + (int64_t) blockIdx.y*n;
     float       * h   = jobs.h[j]   + (int64_t) blockIdx.y*rank;
-    const char  * down     = jobs.down[j];
-    const int64_t down_nb1 = jobs.down_nb1[j];
+    const float * w   = (const float *) (jobs.down[j] + r*jobs.down_nb1[j]);
 
-    float sc = 0.0f, sm = 0.0f;
-    for (int i = threadIdx.x; i < n; i += GATED_CONTROL_THREADS) {
-        sc += cur[i]*cur[i];
-        sm += msg[i]*msg[i];
+    float sc = 0.0f, sm = 0.0f, dc = 0.0f, dm = 0.0f;
+    if (n % 4 == 0 && uintptr_t(cur) % 16 == 0 && uintptr_t(msg) % 16 == 0 && uintptr_t(w) % 16 == 0) {
+        const int n4 = n/4;
+        for (int i = threadIdx.x; i < n4; i += GATED_CONTROL_THREADS) {
+            const float4 c = ((const float4 *) cur)[i], m = ((const float4 *) msg)[i];
+            const float4 wc = ((const float4 *) w)[i], wm = ((const float4 *) (w + n))[i];
+            sc += c.x*c.x + c.y*c.y + c.z*c.z + c.w*c.w;
+            sm += m.x*m.x + m.y*m.y + m.z*m.z + m.w*m.w;
+            dc += wc.x*c.x + wc.y*c.y + wc.z*c.z + wc.w*c.w;
+            dm += wm.x*m.x + wm.y*m.y + wm.z*m.z + wm.w*m.w;
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += GATED_CONTROL_THREADS) {
+            sc += cur[i]*cur[i];
+            sm += msg[i]*msg[i];
+            dc += w[i]*cur[i];
+            dm += w[n + i]*msg[i];
+        }
     }
-    sc = block_reduce_sum<GATED_CONTROL_THREADS>(sc, red);
-    sm = block_reduce_sum<GATED_CONTROL_THREADS>(sm, red);
-    const float rc = rsqrtf(sc/n + eps);
-    const float rm = rsqrtf(sm/n + eps);
-
-    const float * w = (const float *) (down + r*down_nb1);
-    float dot = 0.0f;
-    for (int i = threadIdx.x; i < n; i += GATED_CONTROL_THREADS) {
-        dot += w[i]*cur[i]*rc + w[n + i]*msg[i]*rm;
+    sc = warp_reduce_sum(sc);
+    sm = warp_reduce_sum(sm);
+    dc = warp_reduce_sum(dc);
+    dm = warp_reduce_sum(dm);
+    if (lane == 0) {
+        red[0][warp] = sc; red[1][warp] = sm; red[2][warp] = dc; red[3][warp] = dm;
     }
-    dot = block_reduce_sum<GATED_CONTROL_THREADS>(dot, red);
+    __syncthreads();
     if (threadIdx.x == 0) {
-        h[r] = dot;
+        sc = sm = dc = dm = 0.0f;
+#pragma unroll
+        for (int k = 0; k < NW; ++k) {
+            sc += red[0][k]; sm += red[1][k]; dc += red[2][k]; dm += red[3][k];
+        }
+        h[r] = dc*rsqrtf(sc/n + eps) + dm*rsqrtf(sm/n + eps);
     }
 }
 
