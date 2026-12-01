@@ -1,6 +1,5 @@
 #include "l2-prefetch.cuh"
 
-static constexpr int L2_PREFETCH_BLOCKS  = 64;
 static constexpr int L2_PREFETCH_THREADS = 256;
 
 static __global__ void __launch_bounds__(L2_PREFETCH_THREADS) l2_prefetch(const ggml_cuda_l2_ranges r) {
@@ -13,9 +12,9 @@ static __global__ void __launch_bounds__(L2_PREFETCH_THREADS) l2_prefetch(const 
     }
 }
 
-void ggml_cuda_l2_prefetch(const ggml_cuda_l2_ranges & r, cudaStream_t stream) {
+void ggml_cuda_l2_prefetch(const ggml_cuda_l2_ranges & r, cudaStream_t stream, int blocks) {
     if (r.n == 0) {
         return;
     }
-    l2_prefetch<<<L2_PREFETCH_BLOCKS, L2_PREFETCH_THREADS, 0, stream>>>(r);
+    l2_prefetch<<<blocks, L2_PREFETCH_THREADS, 0, stream>>>(r);
 }
