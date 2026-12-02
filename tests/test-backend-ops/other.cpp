@@ -4193,6 +4193,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
+    // vocabulary-sized rows, split over blocks
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200064, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200064, 4, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32768, 32, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {40000, 33, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
