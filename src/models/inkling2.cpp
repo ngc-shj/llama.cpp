@@ -1,6 +1,9 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+// the name of the chunked bias table; the CUDA backend skips the REPEAT that makes it (ggml-cuda/arch/inkling2/fusion.cu)
+#define INKLING2_REL_BIAS_CHUNKED "inkling2_rel_bias_chunked"
+
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
@@ -575,22 +578,60 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
         const int64_t n_bin_pad = GGML_PAD(layer.attn_rel_bias->ne[1] + 1, 8);
-        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias ? rel_bias :
-                ggml_pad(ctx0, layer.attn_rel_bias, 0, int(n_bin_pad - layer.attn_rel_bias->ne[1]), 0, 0), Rcur);
-
+        ggml_tensor * w_table = rel_bias ? rel_bias :
+                ggml_pad(ctx0, layer.attn_rel_bias, 0, int(n_bin_pad - layer.attn_rel_bias->ne[1]), 0, 0);
+        ggml_tensor * sinks_3d = ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens);
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        auto table_of = [&](int64_t t0, int64_t nt) {
+            ggml_tensor * r = nt == n_tokens ? Rcur : ggml_view_3d(ctx0, Rcur, Rcur->ne[0], Rcur->ne[1], nt, Rcur->nb[1], Rcur->nb[2], t0*Rcur->nb[2]);
+            ggml_tensor * s = nt == n_tokens ? sinks_3d : ggml_view_3d(ctx0, sinks_3d, 1, n_head, nt, sinks_3d->nb[1], sinks_3d->nb[2], t0*sinks_3d->nb[2]);
+            return ggml_sub(ctx0, ggml_mul_mat(ctx0, w_table, r), s);
+        };
         // prefill with flash attention: the kernel gathers the bias by distance itself, no [n_kv, n_tokens, n_head] mask;
         // a few tokens take the small mask and the vector kernels
         ggml_tensor * kq_b = nullptr;
         if (inp->by_pos) {
             // the last bin is the one past the extent
-            GGML_ASSERT(table->ne[0] == GGML_PAD(int64_t(is_swa ? inp->extent_swa : inp->extent) + 1, 8));
+            GGML_ASSERT(n_bin_pad == GGML_PAD(int64_t(is_swa ? inp->extent_swa : inp->extent) + 1, 8));
             // F16: the kernel rounds mask + bias to F16 anyway, and the mask is 0 or -inf
-            fa_bias_table  = ggml_cast(ctx0, table, GGML_TYPE_F16);
+            static const bool one_table = getenv("LLAMA_INKLING_TABLE_ONE") != nullptr;
+            const int64_t n_chunk = 256; // 512: +18 MiB, 1024: +97 MiB of compute buffer
+            if (one_table || n_tokens <= n_chunk) {
+                fa_bias_table = ggml_cast(ctx0, table_of(0, n_tokens), GGML_TYPE_F16);
+            } else {
+                // in token chunks into one F16 table: the F32 projection of a whole ubatch (twice the table) is never
+                // live, only that of a chunk. The table is a REPEAT the CUDA backend skips (the chunks cover it), and
+                // each chunk writes a view of the previous one, so every view has a consumer and the table is freed
+                // after the attention
+                ggml_tensor * tbl = ggml_repeat_4d(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, 1), n_bin_pad, n_head, n_tokens, 1);
+                ggml_set_name(tbl, INKLING2_REL_BIAS_CHUNKED);
+                fa_bias_table = tbl;
+                // expanded chunk by chunk (not every projection before the first copy), after the q, k and v of the
+                // attention as with the table in one op
+                fa_bias_build = [this, tbl, table_of, n_chunk, n_bin_pad, n_head, Rcur]() {
+                    // r, then the table: neither between the k and v stores and r (one kernel) nor between the
+                    // projection and the copy of the first chunk
+                    ggml_build_forward_expand(gf, Rcur);
+                    ggml_build_forward_expand(gf, tbl);
+                    ggml_tensor * prev = tbl;
+                    size_t prev_offs = 0;
+                    for (int64_t t0 = 0; t0 < n_tokens; t0 += n_chunk) {
+                        const int64_t nt = std::min(n_chunk, n_tokens - t0);
+                        const size_t offs = t0*tbl->nb[2];
+                        prev = ggml_cpy(ctx0, table_of(t0, nt),
+                                ggml_view_3d(ctx0, prev, n_bin_pad, n_head, nt, tbl->nb[1], tbl->nb[2], offs - prev_offs));
+                        prev_offs = offs;
+                        ggml_build_forward_expand(gf, prev);
+                    }
+                    // the whole table again, as a view of the last chunk (offsets are relative to it, modulo 2^64)
+                    fa_bias_table = ggml_view_3d(ctx0, prev, n_bin_pad, n_head, n_tokens, tbl->nb[1], tbl->nb[2], size_t(0) - prev_offs);
+                    GGML_ASSERT(fa_bias_table->view_src == tbl && fa_bias_table->view_offs == 0);
+                };
+            }
             fa_bias_idx    = rel_pos;
             fa_bias_by_pos = true;
         } else {
+            ggml_tensor * table = table_of(0, n_tokens);
             table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
 
             kq_b = ggml_get_rows(ctx0, table, rel_pos);
@@ -611,6 +652,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 Qcur, Kcur, Vcur, nullptr, sinks, qk_clip*qk_clip/sqrtf(n_embd_head), il, kq_b);
         fa_bias_table = fa_bias_idx = nullptr;
         fa_bias_by_pos = false;
+        GGML_ASSERT(!fa_bias_build);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, g_raw));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);

@@ -1139,6 +1139,12 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
     ggml_tensor * node = cgraph->nodes[i];
 
+    // the F16 bias table the graph writes in token chunks (src/models/inkling2.cpp): its REPEAT is only the allocation
+    if (node->op == GGML_OP_REPEAT && node->type == GGML_TYPE_F16 && ggml_nelements(node->src[0]) == 1 &&
+            strcmp(node->name, "inkling2_rel_bias_chunked") == 0) {
+        return 0;
+    }
+
     if (node->op == GGML_OP_MUL_MAT) {
         static const bool router_off = getenv("GGML_INKLING_NO_ROUTER_MM") != nullptr;
         if (!router_off && ggml_cuda_router_mm(*cuda_ctx, node)) {
