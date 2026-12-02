@@ -694,6 +694,7 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    int32_t cache_ram_min_tokens = 0;    // do not save a slot holding fewer tokens to the prompt cache; 0 = save all
 
     // llama-connect params
     bool        server_connect      = false;
