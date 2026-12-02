@@ -1001,6 +1001,9 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+static void ggml_cuda_shared_switch(ggml_backend_cuda_context & ctx);
+static void ggml_cuda_shared_forget(ggml_backend_cuda_context & ctx);
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -1008,13 +1011,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    ggml_cuda_shared_forget(*this);
+    if (done_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(done_event));
+    }
     ggml_cuda_xfer_free(xfer);
     if (mmvq_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmvq_q8_buf));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
-            if (streams[i][j] != nullptr) {
+            if (streams[i][j] != nullptr && !(j == 0 && ggml_cuda_shared_stream_enabled())) {
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
             }
             if (cublas_handles[i][j] != nullptr) {
@@ -3192,6 +3199,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_shared_switch(*cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -3205,6 +3213,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_shared_switch(*cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -3219,6 +3228,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_shared_switch(*cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -3231,6 +3241,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_shared_switch(*cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -3259,6 +3270,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_cuda_buffer_context * buf_ctx_src = (ggml_backend_cuda_buffer_context *) buf_src->context;
     ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
 
+    // the copy is the destination's work
+    ggml_cuda_shared_switch(*cuda_ctx_src);
+    ggml_cuda_shared_switch(*cuda_ctx_dst);
     ggml_cuda_xfer_flush(*cuda_ctx_src);
     ggml_cuda_xfer_flush(*cuda_ctx_dst);
 
@@ -3310,11 +3324,90 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+bool ggml_cuda_shared_stream_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_NO_SHARED_STREAM") == nullptr;
+    return enabled;
+}
+
+cudaStream_t ggml_cuda_shared_stream(int device) {
+    static std::mutex mutex;
+    static cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lock(mutex);
+    if (streams[device] == nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device], cudaStreamNonBlocking));
+    }
+    return streams[device];
+}
+
+// with a shared stream the work of one context ends where another one starts queueing: each context's done event is
+// recorded at that switch (after its batched copies are flushed), and synchronizing a context waits for that event
+// instead of the stream, so the host does not wait for what other contexts queued behind it
+struct ggml_cuda_shared_state {
+    std::mutex mutex;
+    ggml_backend_cuda_context * last[GGML_CUDA_MAX_DEVICES] = {};
+    std::unordered_map<cudaEvent_t, cudaStream_t> event_stream;
+};
+
+static ggml_cuda_shared_state & ggml_cuda_shared() {
+    static ggml_cuda_shared_state state;
+    return state;
+}
+
+static void ggml_cuda_mark_done(ggml_backend_cuda_context & ctx) {
+    if (ctx.done_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ctx.done_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(ctx.done_event, ctx.stream(ctx.device, 0)));
+    ctx.done_event_set = true;
+}
+
+// at every entry that queues work on the shared stream
+static void ggml_cuda_shared_switch(ggml_backend_cuda_context & ctx) {
+    if (!ggml_cuda_shared_stream_enabled()) {
+        return;
+    }
+    ggml_cuda_shared_state & st = ggml_cuda_shared();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    ggml_backend_cuda_context *& last = st.last[ctx.device];
+    if (last != &ctx) {
+        if (last != nullptr) {
+            ggml_cuda_xfer_flush(*last);
+            ggml_cuda_mark_done(*last);
+        }
+        last = &ctx;
+    }
+}
+
+static void ggml_cuda_shared_forget(ggml_backend_cuda_context & ctx) {
+    if (!ggml_cuda_shared_stream_enabled()) {
+        return;
+    }
+    ggml_cuda_shared_state & st = ggml_cuda_shared();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.last[ctx.device] == &ctx) {
+        st.last[ctx.device] = nullptr;
+    }
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_xfer_flush(*cuda_ctx);
-    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    if (ggml_cuda_shared_stream_enabled()) {
+        {
+            ggml_cuda_shared_state & st = ggml_cuda_shared();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            if (st.last[cuda_ctx->device] == cuda_ctx) {
+                ggml_cuda_mark_done(*cuda_ctx); // nothing of another context is queued behind this one's work
+            }
+        }
+        if (cuda_ctx->done_event_set) {
+            CUDA_CHECK(cudaEventSynchronize(cuda_ctx->done_event));
+        }
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    }
 
     GGML_UNUSED(backend);
 }
@@ -3778,6 +3871,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_shared_switch(*cuda_ctx);
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_xfer_flush(*cuda_ctx);
@@ -3856,16 +3950,31 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+    ggml_cuda_shared_switch(*cuda_ctx);
 
     ggml_cuda_xfer_flush(*cuda_ctx);
     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
+    if (ggml_cuda_shared_stream_enabled()) {
+        ggml_cuda_shared_state & st = ggml_cuda_shared();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.event_stream[(cudaEvent_t)event->context] = cuda_ctx->stream();
+    }
 }
 
 static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     if (ggml_backend_is_cuda(backend)) {
+        ggml_cuda_shared_switch(*cuda_ctx);
         ggml_cuda_xfer_flush(*cuda_ctx);
+        if (ggml_cuda_shared_stream_enabled()) {
+            ggml_cuda_shared_state & st = ggml_cuda_shared();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            const auto it = st.event_stream.find((cudaEvent_t)event->context);
+            if (it != st.event_stream.end() && it->second == cuda_ctx->stream()) {
+                return; // recorded on this stream: already in order
+            }
+        }
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
     } else {
 #if 0

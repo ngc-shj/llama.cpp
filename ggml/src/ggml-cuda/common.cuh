@@ -1468,10 +1468,19 @@ struct ggml_cuda_stream_context;
 
 struct ggml_cuda_xfer_batch;
 
+// the main stream of every backend context on a device is one stream (GGML_CUDA_NO_SHARED_STREAM: one each), so work that
+// one context queues behind another (a speculative draft behind its target) needs no cross-stream event wait, ~200 us
+// each under WSL against ~11 us in order on one stream
+bool         ggml_cuda_shared_stream_enabled();
+cudaStream_t ggml_cuda_shared_stream(int device);
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    // the end of this context's work on a shared stream, see ggml_cuda_shared_switch()
+    cudaEvent_t done_event     = nullptr;
+    bool        done_event_set = false;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1514,7 +1523,11 @@ struct ggml_backend_cuda_context {
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            if (stream == 0 && ggml_cuda_shared_stream_enabled()) {
+                streams[device][stream] = ggml_cuda_shared_stream(device);
+            } else {
+                CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            }
         }
         return streams[device][stream];
     }
