@@ -1240,6 +1240,11 @@ extern "C" {
     // of this buffer; rows n_batch and up are zero. An entry may carry a state embedding and a state row: the graph adds them.
     LLAMA_API bool llama_set_embeddings_nextn_dev_self(struct llama_context * ctx, bool value);
 
+    // Keep a second scheduler and compute buffer for the batches with outputs, reserved for n_outputs_max tokens: a
+    // context that alternates batches with and without outputs then reuses both graphs instead of rebuilding and
+    // reallocating one every time.
+    LLAMA_API void llama_set_graph_per_outputs(struct llama_context * ctx, bool value);
+
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
