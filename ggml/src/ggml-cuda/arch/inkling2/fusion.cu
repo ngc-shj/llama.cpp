@@ -1146,7 +1146,99 @@ static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, con
     ctx.graph_forks_open++;
 }
 
+
+// the attention gate of a pass for a verify or decode batch: sigmoid(g)*x (the fused unary-mul, the same formula) read only
+// by the output projection, a quantized GEMV of a few columns that would quantize it to q8_1 first. One kernel writes the
+// product and its q8_1 rows into the GEMV's activation cache (ggml_cuda_mul_mat_vec_q finds them there)
+static __global__ void inkling2_gate_quantize_q8_1(const float * __restrict__ g, const int64_t g_s1, const float * __restrict__ x,
+        const int64_t x_s1, float * __restrict__ dst, const int64_t dst_s1, block_q8_1 * __restrict__ y, const int64_t ne00,
+        const int64_t ne0) {
+    const int64_t i0 = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t i1 = blockIdx.y;
+    const int64_t i_cont = i1*ne0 + i0;
+    const int64_t ib  = i_cont / QK8_1;
+    const int64_t iqs = i_cont % QK8_1;
+    float xi = 0.0f;
+    if (i0 < ne00) {
+        const float s = 1.0f / (1.0f + expf(-g[i1*g_s1 + i0]));
+        xi = s * x[i1*x_s1 + i0];
+        dst[i1*dst_s1 + i0] = xi;
+    }
+    // as quantize_q8_1
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int sum = warp_reduce_sum<QK8_1>((int) q);
+    y[ib].qs[iqs] = q;
+    if (iqs > 0) {
+        return;
+    }
+    y[ib].ds = make_half2(d, d * sum);
+}
+
+// UNARY(sigmoid) at i, MUL at i + 1, the GEMV after views: true when launched
+static bool ggml_cuda_inkling2_gate_quantize(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_INKLING_NO_GATE_QUANT") != nullptr;
+    const ggml_tensor * node = cgraph->nodes[i];
+    ggml_tensor * mul = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+    if (off || ctx.curr_stream_no != 0 || node->op != GGML_OP_UNARY || ggml_get_unary_op(node) != GGML_UNARY_OP_SIGMOID ||
+            mul == nullptr || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node) ||
+            !ggml_node_has_n_uses(cgraph, i, 1)) {
+        return false;
+    }
+    const ggml_tensor * us = node->src[0];
+    const ggml_tensor * os = mul->src[0] == node ? mul->src[1] : mul->src[0];
+    int j = i + 2;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    const ggml_tensor * mm = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    constexpr size_t q8_buf_size = 4u << 20; // ggml_cuda_mul_mat_vec_q
+    const int64_t ne0p = GGML_PAD(mul->ne[0], MATRIX_ROW_PADDING);
+    if (mm == nullptr || mm->op != GGML_OP_MUL_MAT || mm->src[1] != mul || !ggml_is_quantized(mm->src[0]->type) ||
+            !ggml_node_has_n_uses(cgraph, i + 1, 1) || mul->type != GGML_TYPE_F32 || us->type != GGML_TYPE_F32 ||
+            os->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || !ggml_are_same_shape(us, os) || !ggml_are_same_shape(us, mul) ||
+            us->nb[0] != sizeof(float) || os->nb[0] != sizeof(float) || !ggml_is_contiguous_1(us) || !ggml_is_contiguous_1(os) ||
+            mul->ne[1] > 8 || mul->ne[2] != 1 || mul->ne[3] != 1 ||
+            (size_t) (mul->ne[1]*ne0p*sizeof(block_q8_1)/QK8_1) > q8_buf_size) {
+        return false;
+    }
+    if (ctx.mmvq_q8_buf == nullptr) {
+        // under a capture: cudaMalloc is not a stream operation, allowed with the thread in relaxed capture mode
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+        const cudaError_t err = cudaMalloc(&ctx.mmvq_q8_buf, q8_buf_size);
+        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.mmvq_q8_buf = nullptr;
+            return false;
+        }
+    }
+    if (!ggml_cuda_fusion_range_ok(cgraph, i, i + 1, { mul })) {
+        return false;
+    }
+    const dim3 blocks((ne0p + 255)/256, mul->ne[1], 1);
+    inkling2_gate_quantize_q8_1<<<blocks, 256, 0, ctx.stream()>>>((const float *) us->data, us->nb[1]/sizeof(float),
+        (const float *) os->data, os->nb[1]/sizeof(float), (float *) mul->data, mul->nb[1]/sizeof(float),
+        (block_q8_1 *) ctx.mmvq_q8_buf, mul->ne[0], ne0p);
+    auto & cached = ctx.mmvq_q8;
+    cached.src1  = mul;
+    cached.data  = mul->data;
+    cached.epoch = ctx.graph_epoch;
+    std::copy(mul->ne, mul->ne + GGML_MAX_DIMS, cached.ne);
+    std::copy(mul->nb, mul->nb + GGML_MAX_DIMS, cached.nb);
+    return true;
+}
+
 int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_inkling2_gate_quantize(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
     if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT && cgraph->nodes[i]->src[0]->ne[1] <= 4) {
         static const bool off = getenv("GGML_INKLING_NO_L2_PREFETCH") != nullptr;
         if (!off) {
