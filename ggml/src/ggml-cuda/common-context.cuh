@@ -181,6 +181,8 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     return scratch;
 }
 
+struct ggml_cuda_xfer_batch;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -195,6 +197,9 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // small host <-> device copies waiting for the next operation on the stream, see xfer-batch.cu
+    ggml_cuda_xfer_batch * xfer = nullptr;
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
