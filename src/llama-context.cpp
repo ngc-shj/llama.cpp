@@ -252,6 +252,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
+    cparams.embeddings_nextn_dev_self = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1662,7 +1663,8 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
     // the device rows are batch rows of the unmasked extraction
     if (cparams.embeddings_nextn_dev && (!value || masked)) {
-        cparams.embeddings_nextn_dev = false;
+        cparams.embeddings_nextn_dev      = false;
+        cparams.embeddings_nextn_dev_self = false;
         h_nextn_dev_alloc();
     }
 }
@@ -1939,6 +1941,25 @@ bool llama_context::h_nextn_dev_alloc() {
     return true;
 }
 
+bool llama_context::set_embeddings_nextn_dev_self(bool value) {
+    if (cparams.embeddings_nextn_dev_self != value) {
+        sched_need_reserve = true;
+    }
+    cparams.embeddings_nextn_dev_self = value;
+    if (!set_embeddings_nextn_dev(value)) {
+        cparams.embeddings_nextn_dev_self = false;
+        return false;
+    }
+    if (value) {
+        // the zero rows serve the entries without a context state
+        const int64_t row0 = cparams.n_batch;
+        const int64_t n    = h_nextn_dev->ne[1] - row0;
+        std::vector<float> zeros((size_t) n*h_nextn_dev->ne[0], 0.0f);
+        ggml_backend_tensor_set(h_nextn_dev, zeros.data(), row0*h_nextn_dev->nb[1], n*h_nextn_dev->nb[1]);
+    }
+    return true;
+}
+
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1990,6 +2011,11 @@ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
 }
 
 bool llama_context::supports_state_row() const {
+    // the rows of its own injections, see llama_set_embeddings_nextn_dev_self()
+    if (cparams.embeddings_nextn_dev_self && h_nextn_dev != nullptr) {
+        return true;
+    }
+
     // the MTP graphs read the rows, see llm_graph_context::build_inp_embd_state()
     if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
         return false;
@@ -2748,7 +2774,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ev_tok_read_recorded = false;
     }
 
-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    // a context reading its own rows keeps them from its injections, its other decodes extract to host memory
+    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr &&
+        (!cparams.embeddings_nextn_dev_self || batch_inp.tokens[0].has_embd || batch_inp.tokens[0].embd_row >= 0);
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
@@ -3537,8 +3565,9 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
-        /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-        /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev && (!cparams.embeddings_nextn_dev_self || ubatch.embd || ubatch.embd_row) ? h_nextn_dev : nullptr,
+        /*.h_nextn_src   =*/ cparams.embeddings_nextn_dev_self ? h_nextn_dev :
+                             supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.tok_src       =*/ tok_src_cur,
         /*.tok_dev_out   =*/ tok_dev,
         /*.tok_dev_skip  =*/ tok_dev_skip,
@@ -5264,6 +5293,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
+}
+
+bool llama_set_embeddings_nextn_dev_self(llama_context * ctx, bool value) {
+    return ctx->set_embeddings_nextn_dev_self(value);
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {

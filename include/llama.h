@@ -1235,6 +1235,11 @@ extern "C" {
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
 
+    // Same, for a context that reads the rows itself: only embedding batches (injections) write the device buffer, the
+    // other decodes extract h_nextn to host memory, and their state rows (llama_batch_ext_set_embd_state_row()) are rows
+    // of this buffer; rows n_batch and up are zero. An entry may carry a state embedding and a state row: the graph adds them.
+    LLAMA_API bool llama_set_embeddings_nextn_dev_self(struct llama_context * ctx, bool value);
+
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);

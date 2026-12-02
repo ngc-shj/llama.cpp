@@ -84,10 +84,6 @@ bool llama_batch_allocr::init(
     const bool has_row       = batch_inp.tokens[0].embd_row >= 0;
     const bool has_state_row = batch_inp.tokens[0].state_row >= 0;
 
-    if (has_state && has_state_row) {
-        LLAMA_LOG_ERROR("%s: the entries have a state embedding and a state row\n", __func__);
-        return false;
-    }
 
     for (int32_t i = 0; i < n_tok; ++i) {
         const bool is_tok = batch_inp.tokens[i].id != LLAMA_TOKEN_NULL;
@@ -1467,8 +1463,8 @@ bool llama_batch_ext::set_token_state_row(int32_t idx, int32_t row) {
 
     token & t = tokens[idx];
 
-    if (t.has_state || t.state_row >= 0) {
-        LLAMA_LOG_ERROR("%s: entry %d already has a state embedding or a state row\n", __func__, idx);
+    if (t.state_row >= 0) {
+        LLAMA_LOG_ERROR("%s: entry %d already has a state row\n", __func__, idx);
         return false;
     }
 

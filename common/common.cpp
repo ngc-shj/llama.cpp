@@ -2272,7 +2272,7 @@ bool common_batch::set_embd_state(int32_t idx, llama_embd state) {
 }
 
 bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
-    if (idx < 0 || idx >= size() || row < 0 || tokens[idx].state.data != nullptr || tokens[idx].state_row >= 0) {
+    if (idx < 0 || idx >= size() || row < 0 || tokens[idx].state_row >= 0) {
         return false;
     }
     tokens[idx].state_row = row;
