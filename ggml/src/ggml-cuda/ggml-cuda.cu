@@ -5739,6 +5739,42 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // sigmoid(g)*x read only by the next quantized GEMV of a few columns: the q8_1 copy the GEMV would make is made
+    // here with the product (the GEMV finds it in its cache, see ggml_cuda_mul_mat_vec_q); the product is still written
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) && cuda_ctx->curr_stream_no == 0) {
+        static const bool off = getenv("GGML_CUDA_NO_GATED_QUANT") != nullptr;
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        const ggml_tensor * us = node->src[0];
+        const ggml_tensor * os = mul->src[0] == node ? mul->src[1] : mul->src[0];
+        int j = i + 2;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        const ggml_tensor * mm = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+        constexpr size_t q8_buf_size = 4u << 20; // ggml_cuda_mul_mat_vec_q
+        const int64_t ne0p = GGML_PAD(mul->ne[0], MATRIX_ROW_PADDING);
+        if (!off && mm != nullptr && mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul && ggml_is_quantized(mm->src[0]->type) &&
+                ggml_node_has_n_uses(cgraph, i + 1, 1) && mul->type == GGML_TYPE_F32 && us->type == GGML_TYPE_F32 &&
+                os->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) && ggml_are_same_shape(us, os) && ggml_are_same_shape(us, mul) &&
+                us->nb[0] == sizeof(float) && os->nb[0] == sizeof(float) && ggml_is_contiguous_1(us) && ggml_is_contiguous_1(os) &&
+                mul->ne[1] <= 8 && mul->ne[2] == 1 && mul->ne[3] == 1 &&
+                (size_t) (mul->ne[1]*ne0p*sizeof(block_q8_1)/QK8_1) <= q8_buf_size) {
+            if (cuda_ctx->mmvq_q8_buf == nullptr) {
+                CUDA_CHECK(cudaMalloc(&cuda_ctx->mmvq_q8_buf, q8_buf_size));
+            }
+            quantize_row_q8_1_sigmoid_mul_cuda((const float *) us->data, us->nb[1]/sizeof(float), (const float *) os->data,
+                os->nb[1]/sizeof(float), (float *) mul->data, mul->nb[1]/sizeof(float), cuda_ctx->mmvq_q8_buf,
+                mul->ne[0], ne0p, mul->ne[1], cuda_ctx->stream());
+            auto & cached = cuda_ctx->mmvq_q8;
+            cached.src1  = mul;
+            cached.data  = mul->data;
+            cached.epoch = cuda_ctx->graph_epoch;
+            std::copy(mul->ne, mul->ne + GGML_MAX_DIMS, cached.ne);
+            std::copy(mul->nb, mul->nb + GGML_MAX_DIMS, cached.nb);
+            return 1;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
