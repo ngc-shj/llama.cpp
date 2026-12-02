@@ -3216,6 +3216,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
+        // tiled NVFP4 experts of a few tokens with the expert scale fused (ggml_cuda_try_fuse): the kernel writes the scaled
+        // product while blocks still read src1, the ids and the scale, so these stay out of its memory (else it reads copies)
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && ggml_cuda_mmid_tiled(cgraph->nodes[i]->src[0]) &&
+                ggml_node_has_n_uses(cgraph, i, 1) && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i]->src[1]->type == GGML_TYPE_F32 && cgraph->nodes[i]->src[2]->ne[1] <= 16) {
+            const ggml_tensor * scale = nullptr;
+            const int i_mul = ggml_cuda_mmid_scale_mul(cgraph, i, scale);
+            if (i_mul > i) {
+                for (int s = 1; s <= 2; ++s) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[s], cgraph->nodes[i_mul]);
+                }
+                if (scale != nullptr) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(scale), cgraph->nodes[i_mul]);
+                }
+            }
+        }
+
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
