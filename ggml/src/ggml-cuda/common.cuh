@@ -1466,6 +1466,8 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+struct ggml_cuda_xfer_batch;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1480,6 +1482,9 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // small host <-> device copies waiting for the next operation on the stream, see xfer-batch.cu
+    ggml_cuda_xfer_batch * xfer = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
