@@ -63,6 +63,10 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
 }
 
 void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
+    post_arch_tensors_share();
+}
+
+void llama_model_inkling2_loop::post_arch_tensors_share() {
     // share the physical weights, each cache slot keeps its own KV and conv state
     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
         layers[il] = layers[layer_phys(il)];
@@ -71,6 +75,9 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 
 void llama_model_inkling2_loop::post_load_tensors() {
     llama_model_inkling2::post_load_tensors();
+
+    // the physical layers may point at new weights now (views of stacked rows)
+    post_arch_tensors_share();
 
     std::vector<ggml_tensor *> parts;
     for (const auto & l : loop_layers) {
