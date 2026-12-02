@@ -668,6 +668,7 @@ struct common_params {
                                          // the two end breaks; 0 = upstream policy
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    int32_t cache_ram_min_tokens = 0;    // do not save a slot holding fewer tokens to the prompt cache; 0 = save all
 
     // llama-connect params
     bool        server_connect      = false;
