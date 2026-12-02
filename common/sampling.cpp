@@ -170,6 +170,28 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // a backend sampler picked the token: the candidates are read from the context only when asked for, since a
+    // full-vocabulary row is 0.8 MB over the bus
+    // (only until the next decode of that context; a clone or copy does not take them)
+    llama_context * lazy_ctx = nullptr;
+    int             lazy_idx = -1;
+    llama_token     lazy_id  = LLAMA_TOKEN_NULL;
+
+    void materialize() {
+        if (lazy_ctx == nullptr) {
+            return;
+        }
+        llama_context * ctx = lazy_ctx;
+        lazy_ctx = nullptr;
+        set_logits(ctx, lazy_idx);
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            if (cur_p.data[i].id == lazy_id) {
+                cur_p.selected = i;
+                break;
+            }
+        }
+    }
 };
 
 std::string common_params_sampling::print() const {
@@ -555,6 +577,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    // the candidates of a copy are those of its last sample, which a later decode may have overwritten
+    dst->lazy_ctx   = nullptr;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -624,7 +648,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->lazy_ctx = nullptr;
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -637,16 +661,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
-                }
-            }
+            gsmpl->lazy_ctx = ctx;
+            gsmpl->lazy_idx = idx;
+            gsmpl->lazy_id  = id;
 
             return id;
         }
     }
+
+    gsmpl->set_logits(ctx, idx);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
@@ -872,6 +895,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
     const auto tm = gsmpl->tm();
+
+    gsmpl->materialize();
 
     auto * res = &gsmpl->cur_p;
 
