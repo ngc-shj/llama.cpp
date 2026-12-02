@@ -11,10 +11,6 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
-// sigmoid(g)*x into dst and as q8_1 rows into vy, see quantize_row_q8_1_cuda (one channel and sample)
-void quantize_row_q8_1_sigmoid_mul_cuda(const float * g, int64_t g_s1, const float * x, int64_t x_s1,
-        float * dst, int64_t dst_s1, void * vy, int64_t ne00, int64_t ne0, int64_t ne1, cudaStream_t stream);
-
 void quantize_row_q8_1_cuda(
         const float * x, void * vy,
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

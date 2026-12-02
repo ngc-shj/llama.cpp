@@ -556,45 +556,6 @@ static __global__ void quantize_mmq_q8_1(
     GGML_UNUSED(n_expert_used);
 }
 
-// sigmoid(g)*x (the fused unary-mul, op_sigmoid of unary.cu) written to dst and quantized as quantize_q8_1 does, rows
-// of ne00 values padded to ne0
-static __global__ void quantize_q8_1_sigmoid_mul(const float * __restrict__ g, const int64_t g_s1, const float * __restrict__ x,
-        const int64_t x_s1, float * __restrict__ dst, const int64_t dst_s1, void * __restrict__ vy, const int64_t ne00, const int64_t ne0) {
-    const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
-    if (i0 >= ne0) {
-        return;
-    }
-    const int64_t i1 = blockIdx.y;
-    const int64_t i_cont = i1*ne0 + i0;
-    block_q8_1 * y = (block_q8_1 *) vy;
-    const int64_t ib  = i_cont / QK8_1;
-    const int64_t iqs = i_cont % QK8_1;
-
-    float xi = 0.0f;
-    if (i0 < ne00) {
-        const float s = 1.0f / (1.0f + expf(-g[i1*g_s1 + i0]));
-        xi = s * x[i1*x_s1 + i0];
-        dst[i1*dst_s1 + i0] = xi;
-    }
-    float amax = fabsf(xi);
-    amax = warp_reduce_max<QK8_1>(amax);
-    const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-    const int sum = warp_reduce_sum<QK8_1>((int) q);
-    y[ib].qs[iqs] = q;
-    if (iqs > 0) {
-        return;
-    }
-    y[ib].ds = make_half2(d, d * sum);
-}
-
-void quantize_row_q8_1_sigmoid_mul_cuda(const float * g, const int64_t g_s1, const float * x, const int64_t x_s1,
-        float * dst, const int64_t dst_s1, void * vy, const int64_t ne00, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
-    GGML_ASSERT(ne0 % QK8_1 == 0);
-    const dim3 num_blocks((ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE, ne1, 1);
-    quantize_q8_1_sigmoid_mul<<<num_blocks, CUDA_QUANTIZE_BLOCK_SIZE, 0, stream>>>(g, g_s1, x, x_s1, dst, dst_s1, vy, ne00, ne0);
-}
-
 void quantize_row_q8_1_cuda(
         const float * x, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
