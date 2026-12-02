@@ -111,17 +111,24 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         const int64_t n_extent    = hparams.is_swa(i) ? hparams.n_swa : hparams.n_relative_extent;
 
         // attention
-        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_head*n_head}, 0);
+        // q, the relative-position projection and the gate are read through one stacked copy (post_load_tensors()):
+        // the parts stay in host memory, so the device does not hold them twice (~16 MB a layer)
+        static const bool qrg_dev = getenv("LLAMA_INKLING_QRG_ON_DEVICE") != nullptr;
+        auto create_qrg = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & ne) {
+            ggml_tensor * t = qrg_dev ? nullptr : create_tensor_host(name, ne, 0);
+            return t ? t : create_tensor(name, ne, 0);
+        };
+        layer.wq        = create_qrg(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_head*n_head});
         layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
         layer.wv        = create_tensor(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
         layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_head*n_head, n_embd}, 0);
-        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head*n_head}, 0);
+        layer.wqkv_gate = create_qrg(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head*n_head});
 
         layer.attn_q_clip    = create_tensor(tn(LLM_TENSOR_ATTN_Q_CLIP,    "weight", i), {n_embd_head, n_head}, 0);
         layer.attn_sink_proj = create_tensor(tn(LLM_TENSOR_ATTN_SINK_PROJ, "weight", i), {n_embd, n_head}, 0);
 
         // relative-position bias
-        layer.attn_rel      = create_tensor(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head}, 0);
+        layer.attn_rel      = create_qrg(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head});
         layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, TENSOR_NO_SCALE);
         layer.attn_rel_clip = create_tensor(tn(LLM_TENSOR_ATTN_REL_CLIP, "weight", i), {n_rel, n_head}, 0);
 
@@ -202,8 +209,13 @@ void llama_model_inkling2::post_load_tensors() {
 
     for (int il = 0; il < n_layer_phys(); ++il) {
         const auto & layer = layers[il];
-        if (ggml_tensor * t = stack_rows({layer.wq, layer.attn_rel, layer.wqkv_gate}, format("blk.%d.attn_q_rel_gate.weight", il))) {
+        const bool qrg_host = layer.wq && layer.wq->buffer && ggml_backend_buffer_is_host(layer.wq->buffer) && layer.wk &&
+            layer.wk->buffer && !ggml_backend_buffer_is_host(layer.wk->buffer);
+        if (ggml_tensor * t = stack_rows({layer.wq, layer.attn_rel, layer.wqkv_gate}, format("blk.%d.attn_q_rel_gate.weight", il),
+                    qrg_host ? ggml_backend_buffer_get_type(layer.wk->buffer) : nullptr)) {
             stacked[layer.wq] = t;
+        } else if (qrg_host) {
+            LLAMA_LOG_WARN("%s: layer %d: q, rel and gate could not be stacked and stay in host memory\n", __func__, il);
         }
         if (hparams.is_swa(il)) {
             if (ggml_tensor * t = stack_rows({layer.wk, layer.wv}, format("blk.%d.attn_kv.weight", il))) {
