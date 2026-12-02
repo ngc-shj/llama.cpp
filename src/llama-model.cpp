@@ -2756,6 +2756,9 @@ bool llama_model::no_host() const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        if (no_alloc() && bufs.empty()) {
+            continue; // views of other weights (view_rows())
+        }
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
             ggml_backend_buffer_t buf = bufs[0].get();
@@ -4336,6 +4339,39 @@ ggml_tensor * llama_model_base::create_tensor_host(const LLM_TN_IMPL & tn, const
     return ml->create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &pimpl->cpu_buft_list,
         tn, ne, flags);
+}
+
+ggml_tensor * llama_model_base::view_rows(ggml_tensor * t, int64_t row0, int64_t n, const std::string & name, const ggml_tensor * like) {
+    if (t == nullptr || row0 < 0 || row0 + n > t->ne[1] || t->ne[2] != 1 || t->ne[3] != 1) {
+        return nullptr;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        return nullptr;
+    }
+    ggml_tensor * res = ggml_view_2d(ctx.get(), t, t->ne[0], n, t->nb[1], row0*t->nb[1]);
+    ggml_set_name(res, name.c_str());
+    // a leaf like any other weight, not a VIEW node in every graph
+    res->op     = GGML_OP_NONE;
+    res->src[0] = nullptr;
+    if (t->buffer && !no_alloc()) {
+        ggml_backend_view_init(res);
+    } else {
+        res->buffer = t->buffer;
+    }
+    for (auto * m : { &prec_policy.prec_acc, &prec_policy.prec_src1 }) {
+        const auto it = m->find(like);
+        if (it != m->end()) {
+            (*m)[res] = it->second;
+        }
+    }
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>());
+    return res;
 }
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

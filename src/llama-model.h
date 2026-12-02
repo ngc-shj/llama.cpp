@@ -1168,6 +1168,9 @@ struct llama_model_base : public llama_model {
     // device holds the copy alone; nullptr when the layer is not on a GPU (create it the usual way then)
     ggml_tensor * create_tensor_host(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
+    // rows [row0, row0 + n) of a 2D weight as a weight of its own (no copy), with the precision policy of like
+    ggml_tensor * view_rows(ggml_tensor * t, int64_t row0, int64_t n, const std::string & name, const ggml_tensor * like);
+
     // helper: a new 2D F32 weight from host data, in the device buffer type of `like`, or nullptr on a host buffer
     ggml_tensor * new_weight_f32(const ggml_tensor * like, int64_t ne0, int64_t ne1, const std::string & name, const float * data);
     ggml_backend_buffer_t alloc_derived(ggml_context * ctx, ggml_backend_buffer_type_t buft);
