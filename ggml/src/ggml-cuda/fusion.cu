@@ -2594,7 +2594,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     for (const ggml_cuda_fusion_fn fn : ggml_cuda_fusions()) {
         const int n = fn(cuda_ctx, cgraph, i);
         if (n >= 0) {
-            return n;
+            // 0: the node itself was computed, nothing after it skipped
+            return n > 0 ? n : GGML_CUDA_FUSED_ONE;
         }
     }
 
