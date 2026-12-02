@@ -119,8 +119,14 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
             return t ? t : create_tensor(name, ne, 0);
         };
         layer.wq        = create_qrg(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_head*n_head});
-        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
-        layer.wv        = create_tensor(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+        // k and v of a SWA layer are stacked too, and read as views of the stack (post_load_tensors())
+        if (hparams.is_swa(i)) {
+            layer.wk    = create_qrg(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_head*n_head_kv});
+            layer.wv    = create_qrg(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_embd_head*n_head_kv});
+        } else {
+            layer.wk    = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+            layer.wv    = create_tensor(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+        }
         layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_head*n_head, n_embd}, 0);
         layer.wqkv_gate = create_qrg(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head*n_head});
 
@@ -208,18 +214,37 @@ void llama_model_inkling2::post_load_tensors() {
     }
 
     for (int il = 0; il < n_layer_phys(); ++il) {
-        const auto & layer = layers[il];
-        const bool qrg_host = layer.wq && layer.wq->buffer && ggml_backend_buffer_is_host(layer.wq->buffer) && layer.wk &&
-            layer.wk->buffer && !ggml_backend_buffer_is_host(layer.wk->buffer);
+        auto & layer = layers[il];
+        // the device of the layer, from a weight that is never kept in host memory
+        ggml_backend_buffer_type_t buft_dev = layer.wo && layer.wo->buffer && !ggml_backend_buffer_is_host(layer.wo->buffer) ?
+            ggml_backend_buffer_get_type(layer.wo->buffer) : nullptr;
+        auto on_host = [&](const ggml_tensor * t) {
+            return buft_dev && t && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+        };
+        const bool qrg_host = on_host(layer.wq);
         if (ggml_tensor * t = stack_rows({layer.wq, layer.attn_rel, layer.wqkv_gate}, format("blk.%d.attn_q_rel_gate.weight", il),
-                    qrg_host ? ggml_backend_buffer_get_type(layer.wk->buffer) : nullptr)) {
+                    qrg_host ? buft_dev : nullptr)) {
             stacked[layer.wq] = t;
         } else if (qrg_host) {
             LLAMA_LOG_WARN("%s: layer %d: q, rel and gate could not be stacked and stay in host memory\n", __func__, il);
         }
         if (hparams.is_swa(il)) {
-            if (ggml_tensor * t = stack_rows({layer.wk, layer.wv}, format("blk.%d.attn_kv.weight", il))) {
+            const bool kv_host = on_host(layer.wk);
+            if (ggml_tensor * t = stack_rows({layer.wk, layer.wv}, format("blk.%d.attn_kv.weight", il), kv_host ? buft_dev : nullptr)) {
+                if (kv_host) {
+                    // the layers that take k and v from different inputs read them as rows of the stack
+                    ggml_tensor * k = view_rows(t, 0,            layer.wk->ne[1], format("blk.%d.attn_k.weight (stacked)", il), layer.wk);
+                    ggml_tensor * v = view_rows(t, layer.wk->ne[1], layer.wv->ne[1], format("blk.%d.attn_v.weight (stacked)", il), layer.wv);
+                    if (k && v) {
+                        layer.wk = k;
+                        layer.wv = v;
+                    } else {
+                        LLAMA_LOG_WARN("%s: layer %d: k and v stay in host memory for the unstacked products\n", __func__, il);
+                    }
+                }
                 stacked[layer.wk] = t;
+            } else if (kv_host) {
+                LLAMA_LOG_WARN("%s: layer %d: k and v could not be stacked and stay in host memory\n", __func__, il);
             }
         }
 
