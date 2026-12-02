@@ -39,6 +39,7 @@ private:
         bool stop     = false;
         bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
         bool yielding = false; // work() is still running on the start_loop() thread
+        bool active   = false; // the worker is processing tasks, so the end of a yield waits for it
     };
     worker_t worker;
 
