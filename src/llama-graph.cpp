@@ -228,7 +228,10 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     if (h_rows) {
         GGML_ASSERT(ubatch->data && ubatch->data->embd_state_row.size() == (size_t) n_tokens);
         ggml_backend_tensor_set(h_rows, ubatch->data->embd_state_row.data(), 0, n_tokens*ggml_element_size(h_rows));
-        return;
+        // the graph adds the rows to a host state, see llama_set_embeddings_nextn_dev_self()
+        if (h == nullptr) {
+            return;
+        }
     }
 
     GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");

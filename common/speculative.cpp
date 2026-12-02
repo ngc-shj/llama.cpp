@@ -1397,6 +1397,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     size_t ctx_rows = 0;
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
+    // with the rows kept on the device (llama_set_embeddings_nextn_dev_self) the ring holds each position's h_nextn row
+    // of the last injection, and the draft graph reads the state there: no read back, the draft queues behind the injection
+    bool                 ctx_dev = false;
+    std::vector<int32_t> ctx_row;
 
     // per-token state of the block tokens, n_embd_dec wide: the context state on the anchor row, [uniform | 1/temp] on the draft rows, see llama_batch_ext_select_n_embd_state
     // with probabilistic drafting the graph draws each block token from it and returns [token, k, ids, probs] in h_nextn
@@ -1494,6 +1498,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        if (has_markov_context && n_seq == 1 && getenv("LLAMA_DSPARK_HOST_STATE") == nullptr) {
+            ctx_dev = llama_set_embeddings_nextn_dev_self(this->params.ctx_dft, true);
+            ctx_row.assign(ctx_pos.size(), -1);
+        }
+        LOG_INF("%s: DSpark context state on the %s\n", __func__, ctx_dev ? "device" : "host"); // layer-check: allow (DSpark decoder of upstream)
     }
 
 protected:
@@ -1528,6 +1538,23 @@ protected:
     }
 
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk, int32_t n_after) override {
+        if (has_markov_context && ctx_dev) {
+            // each injection writes the device rows from row 0, so only the last one's rows can be read
+            std::fill(ctx_pos.begin(), ctx_pos.end(), -1);
+            if (n_after > 0) {
+                return;
+            }
+            const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                const llama_pos pos = batch_inject.tokens[i].pos[0];
+                if (pos >= pos_min) {
+                    const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
+                    ctx_pos[slot] = pos;
+                    ctx_row[slot] = i;
+                }
+            }
+            return;
+        }
         // the later rows rewrite every slot of the ring
         if (!has_markov_context || n_after >= (int32_t) ctx_rows) {
             return;
@@ -1588,8 +1615,13 @@ public:
             }
 
             // the Markov head reads the context state of the token before the block, no draft without it
-            const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
-            if (has_markov_context && !state) {
+            const float * state = has_markov_context && !ctx_dev ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
+            int32_t state_row = -1;
+            if (has_markov_context && ctx_dev && dp.pos0 > 0) {
+                const size_t slot = (size_t) seq_id * ctx_rows + (size_t) (dp.pos0 - 1) % ctx_rows;
+                state_row = ctx_pos[slot] == dp.pos0 - 1 ? ctx_row[slot] : -1;
+            }
+            if (has_markov_context && !state && state_row < 0) {
                 continue;
             }
 
@@ -1617,15 +1649,19 @@ public:
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
-                if (state) {
+                if (state || state_row >= 0) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
                     float * row = block_state.data() + block_state.size();
-                    if (i == 0) {
+                    if (state_row >= 0) {
+                        // the graph adds the device row: the context state on the anchor, a zero row (n_batch) elsewhere
+                        batch.set_embd_state_row(idx, i == 0 ? state_row : (int32_t) llama_n_batch(params.ctx_dft));
+                    }
+                    if (i == 0 && state) {
                         block_state.insert(block_state.end(), state, state + n_embd_dec);
                     } else {
                         block_state.resize(block_state.size() + n_embd_dec, 0.0f);
-                        if (sampled[seq_id]) {
+                        if (sampled[seq_id] && i > 0) {
                             // u in [0, 1): a draw in double can round up to 1 in float
                             const float u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id]);
                             row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
