@@ -4800,6 +4800,9 @@ int ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml
     return j + 1;
 }
 
+// a registered fusion computed node i alone, see ggml_cuda_try_fuse()
+#define GGML_CUDA_FUSED_ONE (-1)
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -4813,7 +4816,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     for (const ggml_cuda_fusion_fn fn : ggml_cuda_fusions()) {
         const int n = fn(cuda_ctx, cgraph, i);
         if (n >= 0) {
-            return n;
+            // 0: the node itself was computed, nothing after it skipped
+            return n > 0 ? n : GGML_CUDA_FUSED_ONE;
         }
     }
 
@@ -5826,6 +5830,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (nodes_to_skip == GGML_CUDA_FUSED_ONE) {
+                    continue;
+                }
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
