@@ -166,47 +166,58 @@ bool server_queue::process_new_tasks(bool is_yielding) {
 }
 
 void server_queue::worker_loop() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
     while (true) {
-        {
-            std::unique_lock<std::mutex> lock(mutex_tasks);
-            // wait on busy instead of yielding - busy stays set even when the yield already ended
-            worker.cv.wait(lock, [&]{
-                return worker.stop || worker.busy;
-            });
-            if (worker.stop) {
-                return;
-            }
+        // wait on busy instead of yielding - busy stays set even when the yield already ended
+        worker.cv.wait(lock, [&]{
+            return worker.stop || worker.busy;
+        });
+        if (worker.stop) {
+            return;
         }
+        worker.active = true;
 
         // process tasks while the yield is active
+        bool failed = false;
         while (true) {
+            lock.unlock();
             bool terminated = false;
+            std::exception_ptr exception;
             try {
                 // note: do not hold any lock here, the callback may post new tasks
                 terminated = process_new_tasks(true);
             } catch (...) {
-                std::unique_lock<std::mutex> lock(mutex_tasks);
-                worker.exception = std::current_exception();
+                exception = std::current_exception();
+            }
+            lock.lock();
+            if (exception) {
+                worker.exception = exception;
+                failed = true;
                 break;
             }
-
-            std::unique_lock<std::mutex> lock(mutex_tasks);
             if (terminated || worker.stop || !worker.yielding) {
+                failed = terminated;
                 break;
             }
             if (!queue_tasks.empty()) {
                 continue; // a new task arrived in the meantime
             }
+            // idle: a yield that ends now does not wait for this thread, see yield_to_queue()
+            worker.active = false;
             condition_tasks.wait(lock, [&]{
                 return worker.stop || !running || !worker.yielding || !queue_tasks.empty();
             });
+            if (worker.stop || !worker.yielding) {
+                break;
+            }
+            worker.active = true;
         }
 
-        // signal to yield_to_queue() that no more tasks will be processed
-        {
-            std::unique_lock<std::mutex> lock(mutex_tasks);
+        // signal to yield_to_queue() that no more tasks will be processed; a yield that started since keeps busy
+        if (failed || !worker.yielding) {
             worker.busy = false;
         }
+        worker.active = false;
         condition_tasks.notify_all();
     }
 }
@@ -248,12 +259,15 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
 
-        // the yield is over, wait for the worker to finish its current task
+        // the yield is over: wait for the worker only while it processes a task, an idle one is not waited for
+        // (two thread wake-ups, ~150 us on the critical path of every decode step)
         worker.yielding = false;
         condition_tasks.notify_all();
+        static const bool wait_worker = getenv("LLAMA_SERVER_YIELD_WAIT") != nullptr;
         condition_tasks.wait(lock, [&]{
-            return !worker.busy;
+            return wait_worker ? !worker.busy : !worker.active;
         });
+        worker.busy = false;
 
         // put the declined tasks back, keeping their order
         while (!queue_tasks_unhandled.empty()) {
