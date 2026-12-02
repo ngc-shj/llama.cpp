@@ -71,6 +71,7 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_nextn_dev_self; // only embedding batches write it, and the state rows read it, see llama_set_embeddings_nextn_dev_self()
     // options of one architecture, see llama_set_arch_option()
     std::map<std::string, int64_t> arch_options;
 
