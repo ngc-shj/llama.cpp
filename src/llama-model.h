@@ -1161,7 +1161,12 @@ struct llama_model_base : public llama_model {
 
     // helper: a copy of 2D weights of one type and row length stacked by rows, in the buffer type of the first,
     // or nullptr when they cannot be stacked (other types or shapes, host or repacked buffers, scales, Hadamard)
-    ggml_tensor * stack_rows(const std::vector<ggml_tensor *> & parts, const std::string & name);
+    // buft: of the stack; default the buffer type of the parts, which then must not be host memory
+    ggml_tensor * stack_rows(const std::vector<ggml_tensor *> & parts, const std::string & name, ggml_backend_buffer_type_t buft = nullptr);
+
+    // a layer weight read only to build a derived copy on the layer's device (see stack_rows()): in host memory, so the
+    // device holds the copy alone; nullptr when the layer is not on a GPU (create it the usual way then)
+    ggml_tensor * create_tensor_host(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
     // helper: a new 2D F32 weight from host data, in the device buffer type of `like`, or nullptr on a host buffer
     ggml_tensor * new_weight_f32(const ggml_tensor * like, int64_t ne0, int64_t ne1, const std::string & name, const float * data);

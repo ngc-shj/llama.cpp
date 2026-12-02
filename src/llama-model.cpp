@@ -2237,11 +2237,13 @@ ggml_tensor * llama_model_base::new_weight_f32(const ggml_tensor * like, int64_t
     return res;
 }
 
-ggml_tensor * llama_model_base::stack_rows(const std::vector<ggml_tensor *> & parts, const std::string & name) {
+ggml_tensor * llama_model_base::stack_rows(const std::vector<ggml_tensor *> & parts, const std::string & name, ggml_backend_buffer_type_t buft) {
     if (parts.empty() || !hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty()) {
         return nullptr;
     }
     const ggml_tensor * first = parts[0];
+    // host parts only for a stack placed elsewhere
+    const bool host_ok = buft != nullptr && !ggml_backend_buft_is_host(buft);
     // the product of the stack takes the precision of the first part, so every part must have it
     const auto prec_of = [](const std::unordered_map<const ggml_tensor *, ggml_prec> & m, const ggml_tensor * t) {
         const auto it = m.find(t);
@@ -2252,7 +2254,7 @@ ggml_tensor * llama_model_base::stack_rows(const std::vector<ggml_tensor *> & pa
         if (t == nullptr || prec_of(prec_policy.prec_acc, t) != prec_of(prec_policy.prec_acc, first) ||
                 prec_of(prec_policy.prec_src1, t) != prec_of(prec_policy.prec_src1, first) ||
                 t->type != first->type || t->ne[0] != first->ne[0] || t->ne[2] != 1 || t->ne[3] != 1 ||
-                !ggml_is_contiguous(t) || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer) ||
+                !ggml_is_contiguous(t) || t->buffer == nullptr || (ggml_backend_buffer_is_host(t->buffer) && !host_ok) ||
                 ggml_backend_buffer_get_type(t->buffer) != ggml_backend_buffer_get_type(first->buffer) ||
                 get_w_scale(t) != nullptr) {
             return nullptr;
@@ -2272,7 +2274,7 @@ ggml_tensor * llama_model_base::stack_rows(const std::vector<ggml_tensor *> & pa
     ggml_tensor * res = ggml_new_tensor_2d(ctx.get(), first->type, first->ne[0], ne1);
     ggml_set_name(res, name.c_str());
 
-    ggml_backend_buffer_ptr buffer { alloc_derived(ctx.get(), ggml_backend_buffer_get_type(first->buffer)) };
+    ggml_backend_buffer_ptr buffer { alloc_derived(ctx.get(), buft ? buft : ggml_backend_buffer_get_type(first->buffer)) };
     if (!buffer) {
         return nullptr;
     }
@@ -4324,6 +4326,17 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
     TENSOR_ALLOW_RESHAPE  (llama_model_loader::TENSOR_ALLOW_RESHAPE),
     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
     TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
+
+ggml_tensor * llama_model_base::create_tensor_host(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    GGML_ASSERT(ml != nullptr && tn.bid >= 0);
+    if ((size_t) tn.bid >= pimpl->dev_layer.size() || pimpl->dev_layer.at(tn.bid).dev == nullptr ||
+            ggml_backend_dev_type(pimpl->dev_layer.at(tn.bid).dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return nullptr;
+    }
+    return ml->create_tensor(
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &pimpl->cpu_buft_list,
+        tn, ne, flags);
+}
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
