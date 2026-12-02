@@ -13,6 +13,7 @@
 #include "router-mm.cuh"
 
 #include <map>
+#include <atomic>
 #include <mutex>
 #include "../../moe-tiled.cuh"
 #include "../../cpy.cuh"
@@ -1059,13 +1060,21 @@ struct ggml_cuda_l2_prefetch_state {
     cudaEvent_t join    = nullptr;
     bool        pending = false;
     uint64_t    epoch   = 0;
+    int         defer   = -1; // the attention whose prefetch forks at the next node, after a cut
+    uint64_t    defer_epoch = 0;
 };
 
-static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-    static std::mutex mutex;
+static std::mutex l2_prefetch_mutex;
+static std::atomic<int> l2_prefetch_n_deferred { 0 };
+
+static ggml_cuda_l2_prefetch_state & ggml_cuda_l2_prefetch_get(const ggml_backend_cuda_context & ctx) {
     static std::map<const ggml_backend_cuda_context *, ggml_cuda_l2_prefetch_state> states;
-    std::lock_guard<std::mutex> lock(mutex);
-    ggml_cuda_l2_prefetch_state & st = states[&ctx];
+    return states[&ctx];
+}
+
+static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool deferred = false) {
+    std::unique_lock<std::mutex> lock(l2_prefetch_mutex);
+    ggml_cuda_l2_prefetch_state & st = ggml_cuda_l2_prefetch_get(ctx);
     if (st.fork == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&st.fork, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&st.join, cudaEventDisableTiming));
@@ -1081,6 +1090,13 @@ static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, con
         ctx.graph_forks_open--;
     }
     st.pending = false;
+    // a CUDA graph chunk that starts with a fork starts ~100 us late here: fork at the next node then
+    if (!deferred && ctx.graph_forks_open == 0 && ctx.graph_cut_point && ctx.graph_cut_point()) {
+        st.defer       = i;
+        st.defer_epoch = ctx.graph_epoch;
+        l2_prefetch_n_deferred++;
+        return;
+    }
 
     int j = i + 1;
     for (; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_MUL_MAT_ID; ++j) {}
@@ -1135,6 +1151,22 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         static const bool off = getenv("GGML_INKLING_NO_L2_PREFETCH") != nullptr;
         if (!off) {
             ggml_cuda_l2_prefetch_next_pass(*cuda_ctx, cgraph, i);
+        }
+    } else if (l2_prefetch_n_deferred.load(std::memory_order_relaxed) > 0) {
+        int defer = -1;
+        {
+            std::lock_guard<std::mutex> lock(l2_prefetch_mutex);
+            ggml_cuda_l2_prefetch_state & st = ggml_cuda_l2_prefetch_get(*cuda_ctx);
+            if (st.defer >= 0 && st.defer < i && st.defer_epoch == cuda_ctx->graph_epoch && cuda_ctx->curr_stream_no == 0) {
+                defer = st.defer;
+            }
+            if (st.defer >= 0) {
+                l2_prefetch_n_deferred--;
+            }
+            st.defer = -1;
+        }
+        if (defer >= 0) {
+            ggml_cuda_l2_prefetch_next_pass(*cuda_ctx, cgraph, defer, true);
         }
     }
     ggml_tensor * node = cgraph->nodes[i];
