@@ -13468,6 +13468,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
+    // vocabulary-sized rows, split over blocks
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200064, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200064, 4, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32768, 32, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {40000, 33, 1, 1}));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
