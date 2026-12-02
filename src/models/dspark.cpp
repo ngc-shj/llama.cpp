@@ -465,22 +465,27 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     // the Inkling2 rnn head state arrives as the state embedding of the block tokens
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * rnn_state  = nullptr;
-    if (hparams.dspark_f_rnn && ubatch.embd_state) {
+    const bool has_state_rows = ubatch.data && !ubatch.data->embd_state_row.empty();
+    if (hparams.dspark_f_rnn && (ubatch.embd_state || has_state_rows)) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
         res->t_inp_tokens = inp_tokens;
 
         auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
         inp->tokens = inp_tokens;
-        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(inp->h);
-        rnn_state = inp->h;
-        // the context state rows stay on the device: the host rows carry the draws, see llama_set_embeddings_nextn_dev_self()
-        if (ubatch.data && !ubatch.data->embd_state_row.empty()) {
+        if (ubatch.embd_state) {
+            inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(inp->h);
+            rnn_state = inp->h;
+        }
+        // the context state rows stay on the device: host rows, if any, carry the draws, see
+        // llama_set_embeddings_nextn_dev_self()
+        if (has_state_rows) {
             GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd);
             inp->h_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
             ggml_set_input(inp->h_rows);
-            rnn_state = ggml_add(ctx0, rnn_state, ggml_get_rows(ctx0, h_nextn_src, inp->h_rows));
+            ggml_tensor * rows = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+            rnn_state = rnn_state ? ggml_add(ctx0, rnn_state, rows) : rows;
         }
         res->add_input(std::move(inp));
     } else {
