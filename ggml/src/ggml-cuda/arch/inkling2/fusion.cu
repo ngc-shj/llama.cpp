@@ -10,6 +10,7 @@
 #include "mul-l2-norm.cuh"
 #include "qkvr-tail.cuh"
 #include "l2-prefetch.cuh"
+#include "router-mm.cuh"
 
 #include <map>
 #include <mutex>
@@ -1137,6 +1138,13 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        static const bool router_off = getenv("GGML_INKLING_NO_ROUTER_MM") != nullptr;
+        if (!router_off && ggml_cuda_router_mm(*cuda_ctx, node)) {
+            return 0;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT) {
         ggml_cuda_rel_bias_mask_match m;
