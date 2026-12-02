@@ -517,7 +517,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             const int64_t n_q = layer.wq->ne[1], n_r = layer.attn_rel->ne[1];
             q_raw = rows(prod, 0,         n_q);
             r_raw = rows(prod, n_q,       n_r);
-            g_raw = rows(prod, n_q + n_r, layer.wqkv_gate->ne[1], false);
+            g_raw = rows(prod, n_q + n_r, layer.wqkv_gate->ne[1]);
         } else {
             q_raw = build_lora_mm(layer.wq,        inputs[0]);
             r_raw = build_lora_mm(layer.attn_rel,  inputs[0]);
