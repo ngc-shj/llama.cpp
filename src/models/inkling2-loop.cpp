@@ -112,9 +112,12 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             cur = prelude;
             blocks = prelude_blocks;
         }
-        // all the messages of the pass in one mix, before its first layer
+        // all the messages of the pass in one mix, before its first layer; decode and verify batches only: for a
+        // 2048-token ubatch the messages of all layers at once grew the compute buffer by 1.1 GB, which the 131072
+        // context of production does not have
         static const bool per_layer = getenv("LLAMA_INKLING_PER_LAYER_MSG") != nullptr;
-        ggml_tensor * messages = pass > 0 && m.msg_query_all && !per_layer ? mix(bank, bank_out, m.msg_query_all) : nullptr;
+        ggml_tensor * messages = pass > 0 && m.msg_query_all && !per_layer && n_tokens <= 64 ?
+            mix(bank, bank_out, m.msg_query_all) : nullptr;
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
             res->t_layer_inp[visit++] = cur;
