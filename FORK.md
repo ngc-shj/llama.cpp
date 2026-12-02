@@ -54,6 +54,8 @@ each new arch's names to its `MODEL_NAMES`.
 
 - `LLAMA_SPEC_DEV_TOKENS=0`: the draft tokens of a DSpark verify go through the host instead of a device buffer.
 - `GGML_CUDA_NO_HOST_WEIGHT_READ`: GET_ROWS of weights in pinned host memory copies them first instead of reading in place.
+- `GGML_INKLING_NO_GATE_QUANT`: the attention gate of an Inkling 2 verify or decode batch runs as the sigmoid-mul kernel
+  and the quantize of the output projection again, instead of one kernel writing both.
 
 ## Tests
 
