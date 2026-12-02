@@ -3483,7 +3483,8 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE");
-        return env != nullptr ? atoi(env) : 512;
+        // 2048: a verify graph of ~11k nodes in ~6 chunks; 512 cut it into ~21, each boundary ~26 us of GPU idle here
+        return env != nullptr ? atoi(env) : 2048;
     }();
     return chunk_size;
 }
@@ -3615,16 +3616,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+#ifdef USE_CUDA_GRAPH
+            int cut_i = 0;
+            // fused nodes are skipped together, so a cut never splits a fusion
+            // a concurrent region must join before its capture can end
+            const auto cut_point = [&]() {
+                if (use_cuda_graph && chunk_size > 0 && cut_i >= chunk_end && !is_concurrent_event_active && cuda_ctx->graph_forks_open == 0) {
+                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    chunk_end = cut_i + chunk_size;
+                    return true;
+                }
+                return false;
+            };
+            static const bool no_cut_at_join = getenv("GGML_CUDA_NO_CUT_AT_JOIN") != nullptr;
+            if (!no_cut_at_join) {
+                cuda_ctx->graph_cut_point = cut_point;
+            }
+#endif // USE_CUDA_GRAPH
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
-                // fused nodes are skipped together, so a cut never splits a fusion
-                // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && cuda_ctx->graph_forks_open == 0) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
-                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
-                }
+                cut_i = i;
+                cut_point();
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
@@ -3710,6 +3724,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
         }
+
+        cuda_ctx->graph_cut_point = nullptr;
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture

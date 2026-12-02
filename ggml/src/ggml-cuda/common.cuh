@@ -1586,6 +1586,9 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * mmvq_node_src1 = nullptr;
     // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile
     int graph_forks_open = 0;
+    // set while a graph is evaluated: cuts the CUDA graph into a new chunk if one is due, for a fused path that joins
+    // its fork and opens the next one at the same node (else the graph never has a node without an open fork)
+    std::function<bool()> graph_cut_point; // true: cut
 };
 
 struct ggml_cuda_mm_fusion_args_host {
