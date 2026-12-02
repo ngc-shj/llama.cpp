@@ -1150,6 +1150,9 @@ struct llm_graph_context {
     mutable ggml_tensor * s_slot_rev    = nullptr; // the rollback slot order {K-1, ..., 0}, once per graph
     mutable ggml_tensor * fa_bias_idx   = nullptr;
     mutable bool          fa_bias_by_pos = false;
+    // builds fa_bias_table in steps right before the flash attention node, after its q, k and v, so that the graph
+    // keeps the order it has with a table made in one op
+    mutable std::function<void()> fa_bias_build;
 
     // the accumulator precision of the flash attention nodes, see ggml_prec_set_acc(); a model whose Q and K are
     // bounded may allow GGML_PREC_F16
