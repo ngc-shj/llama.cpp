@@ -1825,6 +1825,17 @@ private:
         return res;
     }
 
+    // a slot below cache_ram_min_tokens is not saved: copying its state out can cost more than processing it again
+    bool prompt_save(const server_slot & slot) {
+        if ((int32_t) slot.prompt.tokens.size() < params_base.cache_ram_min_tokens) {
+            SLT_TRC(slot, "not saving %zu tokens to the prompt cache (cache-ram-min-tokens = %d)\n",
+                    slot.prompt.tokens.size(), params_base.cache_ram_min_tokens);
+            return false;
+        }
+
+        return slot.prompt_save(*prompt_cache);
+    }
+
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
@@ -1835,7 +1846,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (prompt_save(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
@@ -1854,7 +1865,7 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        prompt_save(slot);
 
         const auto lora = get_task_lora(task);
 
@@ -2670,7 +2681,7 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
-            if (prompt_cache && slot->prompt_save(*prompt_cache)) {
+            if (prompt_cache && prompt_save(*slot)) {
                 prompt_cache->update();
             }
 
