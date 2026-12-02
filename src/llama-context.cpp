@@ -253,6 +253,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.embeddings_nextn_dev_self = false;
+    cparams.graph_per_outputs        = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1003,6 +1004,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    sched_select(false);
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1013,7 +1015,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = nullptr;
+    gf_res_clear_active();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1154,6 +1156,31 @@ void llama_context::sched_reserve() {
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
 
+    // the graphs with outputs on a scheduler of their own: a context that alternates batches with and without
+    // outputs (a DSpark draft: injections, then a block to draft) reuses both graphs instead of rebuilding,
+    // reallocating and recapturing one every time; reserved for a batch of n_outputs_max_per_seq tokens per sequence
+    sched_other.reset();
+    if (cparams.graph_per_outputs) {
+        sched_other.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes,
+                    false, cparams.op_offload));
+        ggml_backend_sched_set_deferred_uploads(sched_other.get(), true);
+        ggml_backend_sched_set_copy_callback(sched_other.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched_other.get(), sched_graph_realloc, this);
+        sched_select(true);
+        const uint32_t n_tok_out = std::max<uint32_t>(n_seqs, std::min(n_tokens, cparams.n_outputs_max_per_seq*n_seqs));
+        if (!graph_reserve(n_tok_out, n_seqs, n_tok_out, mctx.get(), model.no_alloc())) {
+            throw std::runtime_error("failed to allocate compute buffers of the graphs with outputs");
+        }
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            if (size > 1) {
+                LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB (graphs with outputs)\n", __func__,
+                        ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0);
+            }
+        }
+        sched_select(false);
+    }
+
     const int64_t t_end_us = ggml_time_us();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
@@ -1272,7 +1299,7 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
-        gf_res_prev_active = nullptr;
+        gf_res_clear_active();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1944,6 +1971,24 @@ bool llama_context::h_nextn_dev_alloc() {
     return true;
 }
 
+void llama_context::sched_select(bool outputs) {
+    if (!cparams.graph_per_outputs || !sched_other || outputs == sched_cur_outputs) {
+        return;
+    }
+    std::swap(sched, sched_other);
+    std::swap(gf_res_prev_active, gf_res_other_active);
+    sched_cur_outputs = outputs;
+}
+
+void llama_context::set_graph_per_outputs(bool value) {
+    if (cparams.graph_per_outputs != value) {
+        synchronize();
+        sched_select(false);
+        sched_need_reserve = true;
+    }
+    cparams.graph_per_outputs = value;
+}
+
 bool llama_context::set_embeddings_nextn_dev_self(bool value) {
     if (cparams.embeddings_nextn_dev_self != value) {
         sched_need_reserve = true;
@@ -2191,6 +2236,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     state_wait_hazard();
+    sched_select(n_outputs > 0);
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -3557,7 +3603,7 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
-    gf_res_prev_active = nullptr;
+    gf_res_clear_active();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4954,7 +5000,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
+            gf_res_clear_active();
             res->reset();
 
             auto * gf = model.build_graph(gparams);
@@ -5371,6 +5417,10 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
 
 bool llama_set_embeddings_nextn_dev_self(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev_self(value);
+}
+
+void llama_set_graph_per_outputs(llama_context * ctx, bool value) {
+    ctx->set_graph_per_outputs(value);
 }
 
 

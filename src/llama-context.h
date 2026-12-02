@@ -176,6 +176,7 @@ struct llama_context {
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
     bool set_embeddings_nextn_dev_self(bool value);
+    void set_graph_per_outputs(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
@@ -529,6 +530,15 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // with cparams.graph_per_outputs: the scheduler and graph of the other kind of batch (with or without outputs),
+    // swapped in by sched_select()
+    ggml_backend_sched_ptr sched_other;
+    llm_graph_result *     gf_res_other_active = nullptr;
+    bool                   sched_cur_outputs   = false;
+
+    void sched_select(bool outputs);
+    void gf_res_clear_active() { gf_res_prev_active = nullptr; gf_res_other_active = nullptr; }
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

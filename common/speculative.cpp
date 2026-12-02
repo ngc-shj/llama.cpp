@@ -1499,6 +1499,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .nextn_masked     = */ !has_markov_context,
         });
 
+        // injections (no outputs) and blocks (outputs) alternate on the draft context every step
+        if (getenv("LLAMA_DSPARK_ONE_GRAPH") == nullptr) {
+            llama_set_graph_per_outputs(this->params.ctx_dft, true);
+        }
+
         if (has_markov_context && n_seq == 1 && getenv("LLAMA_DSPARK_HOST_STATE") == nullptr) {
             ctx_dev = llama_set_embeddings_nextn_dev_self(this->params.ctx_dft, true);
             ctx_row.assign(ctx_pos.size(), -1);
