@@ -1493,6 +1493,7 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
 
     try {
         const int64_t row = output_resolve_row(idx);
+        sampling_fetch_lazy(row);
         if ((size_t) row >= sampling.probs_count.size() || sampling.probs_count[row] == 0) {
             return nullptr;
         }
@@ -1512,6 +1513,7 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
 
     try {
         const int64_t row = output_resolve_row(idx);
+        sampling_fetch_lazy(row);
         if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
             return nullptr;
         }
@@ -1527,6 +1529,7 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 
     try {
         const int64_t row = output_resolve_row(idx);
+        sampling_fetch_lazy(row);
         if (sampling.candidates.has_data() &&
             (size_t) row < sampling.candidates_count.size() &&
             sampling.candidates_count[row] > 0) {
@@ -2784,6 +2787,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     do {
         const auto & ubatch = mctx->get_ubatch();
 
+        // the next ubatch reuses the compute buffer: the rows left on the device come back now
+        sampling_issue_lazy_async();
+
         // count the outputs in this ubatch
         {
             int32_t n_outputs_new = 0;
@@ -2984,10 +2990,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 copy_tensor_async_rows(res->t_sampled,    sampling.sampled,    1,      n_outputs_prev, sched.get());
             }
             if (!sampled_token_only) {
-                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+                // full-vocabulary rows stay on the device until asked for, see sampling_fetch_lazy()
+                std::vector<ggml_tensor *> t_logits = res->t_sampled_logits;
+                std::vector<ggml_tensor *> t_probs  = res->t_sampled_probs;
+                std::vector<ggml_tensor *> t_cand   = res->t_candidates;
+                for (size_t i = 0; i < t_probs.size(); ++i) {
+                    ggml_tensor * big = t_probs[i] ? t_probs[i] : t_logits[i];
+                    static const bool eager = getenv("LLAMA_EAGER_SAMPLING") != nullptr;
+                    if (big == nullptr || ggml_nelements(big) < 4096 || eager) {
+                        continue;
+                    }
+                    const int64_t row = n_outputs_prev + (int64_t) i;
+                    sampling.lazy.push_back({ row, t_logits[i], t_probs[i], t_cand[i] });
+                    sampling.logits_count[row]     = t_logits[i] ? ggml_nelements(t_logits[i]) : 0;
+                    sampling.probs_count[row]      = t_probs[i]  ? ggml_nelements(t_probs[i])  : 0;
+                    sampling.candidates_count[row] = t_cand[i]   ? ggml_nelements(t_cand[i])   : 0;
+                    t_logits[i] = t_probs[i] = t_cand[i] = nullptr;
+                }
+                copy_tensor_async_rows(t_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(t_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(t_cand,   sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
             }
+
 
             // the graph wrote the ids of the outputs from tok_dev_skip on, see build_sampling()
             if (token_only && (int64_t) res->t_sampled.size() > tok_dev_skip) {
@@ -3001,6 +3025,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
 
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
@@ -3217,6 +3242,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.candidates.size * sizeof(llama_token);
 
+        sampling.lazy.clear();
+
         // The count vectors keep track of the actual number of logits/probs/candidates
         // copied from the backend for each output row.
 
@@ -3234,6 +3261,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.probs      = {nullptr, 0};
         sampling.sampled    = {nullptr, 0};
         sampling.candidates = {nullptr, 0};
+        sampling.lazy.clear();
 
         sampling.logits_count.clear();
         sampling.probs_count.clear();
@@ -3286,7 +3314,53 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
     return extracted;
 }
 
+void llama_context::sampling_fetch_lazy(int64_t row) {
+    for (size_t k = 0; k < sampling.lazy.size(); ++k) {
+        const auto & e = sampling.lazy[k];
+        if (e.row != row) {
+            continue;
+        }
+        synchronize();
+        const size_t stride = model.vocab.n_tokens();
+        if (e.logits) {
+            ggml_backend_tensor_get(e.logits, sampling.logits.data + row*stride, 0, ggml_nbytes(e.logits));
+        }
+        if (e.probs) {
+            ggml_backend_tensor_get(e.probs, sampling.probs.data + row*stride, 0, ggml_nbytes(e.probs));
+        }
+        if (e.candidates) {
+            ggml_backend_tensor_get(e.candidates, sampling.candidates.data + row*stride, 0, ggml_nbytes(e.candidates));
+        }
+        sampling.lazy.erase(sampling.lazy.begin() + k);
+        return;
+    }
+}
+
+void llama_context::sampling_fetch_lazy_all() {
+    while (!sampling.lazy.empty()) {
+        sampling_fetch_lazy(sampling.lazy.front().row);
+    }
+}
+
+void llama_context::sampling_issue_lazy_async() {
+    const size_t stride = model.vocab.n_tokens();
+    for (const auto & e : sampling.lazy) {
+        ggml_tensor * ts[3] = { e.logits, e.probs, e.candidates };
+        void * dst[3] = { sampling.logits.data + e.row*stride, sampling.probs.data + e.row*stride, sampling.candidates.data + e.row*stride };
+        for (int j = 0; j < 3; ++j) {
+            if (ts[j]) {
+                ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), ts[j]), ts[j], dst[j], 0, ggml_nbytes(ts[j]));
+            }
+        }
+    }
+    sampling.lazy.clear();
+}
+
 void llama_context::output_reorder() {
+    // the swaps below move host rows, so the rows still on the device come back first
+    if (!output_swaps.empty()) {
+        sampling_fetch_lazy_all();
+    }
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
@@ -5298,6 +5372,7 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
 bool llama_set_embeddings_nextn_dev_self(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev_self(value);
 }
+
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {
     return ctx->get_h_nextn_rows(row0, n_rows, out);

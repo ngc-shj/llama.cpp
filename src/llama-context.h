@@ -436,9 +436,22 @@ private:
 
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
+
+        // full-vocabulary rows of the last decode left on the device, read when asked for (0.8 MB each on the bus)
+        struct lazy_row {
+            int64_t       row;
+            ggml_tensor * logits;
+            ggml_tensor * probs;
+            ggml_tensor * candidates;
+        };
+        std::vector<lazy_row> lazy;
     };
 
     sampling_info sampling;
+
+    void sampling_fetch_lazy(int64_t row);
+    void sampling_fetch_lazy_all();
+    void sampling_issue_lazy_async();
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
