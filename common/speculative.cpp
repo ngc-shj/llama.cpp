@@ -1668,7 +1668,10 @@ public:
                             row[1] = 1.0f / dp.temp;
                         }
                     }
-                    batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
+                    // a greedy block with the state on the device has all-zero host rows: none go up
+                    if (state_row < 0 || sampled[seq_id]) {
+                        batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
+                    }
                 }
             }
         }
