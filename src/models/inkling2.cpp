@@ -630,6 +630,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
             fa_bias_idx    = rel_pos;
             fa_bias_by_pos = true;
+        } else if (cparams.flash_attn && cparams.fa_pos_bias && n_tokens > 1) {
+            // a verify: the dense distances as an indexed bias of the flash attention, which gathers the bias and adds the
+            // mask as the per-head mask held it (no n_kv x n_tokens x n_head mask of 20 MB per pass at 105k). The devices
+            // that gather a positional bias take the indexed one too; one token stays on the materialized mask, where the
+            // vector kernel runs (the indexed bias would move it to the MMA kernel and change its rounding)
+            fa_bias_table  = table_of(0, n_tokens);
+            fa_bias_idx    = rel_pos;
+            fa_bias_by_pos = false;
         } else {
             ggml_tensor * table = table_of(0, n_tokens);
             table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
