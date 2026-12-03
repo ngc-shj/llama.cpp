@@ -3451,8 +3451,38 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// the first node alone is shared by every graph built in the same metadata arena (a prompt and the verify that
+// follows it), so each would recapture the other; add the node count and shapes, hashed once per graph uid
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // the target and the draft graphs alternate, so remember a few uids
+    static thread_local uint64_t     uids[8] = {};
+    static thread_local const void * keys[8] = {};
+    static thread_local int          next    = 0;
+    if (cgraph->uid != 0) {
+        for (int i = 0; i < 8; i++) {
+            if (uids[i] == cgraph->uid) {
+                return keys[i];
+            }
+        }
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix((uint64_t) (uintptr_t) cgraph->nodes[0]);
+    mix((uint64_t) cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        mix((uint64_t) t->op);
+        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+            mix((uint64_t) t->ne[d]);
+        }
+    }
+    const void * key = (const void *) (uintptr_t) h;
+    if (cgraph->uid != 0) {
+        uids[next] = cgraph->uid;
+        keys[next] = key;
+        next = (next + 1) % 8;
+    }
+    return key;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
