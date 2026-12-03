@@ -861,6 +861,7 @@ struct ggml_cuda_rel_bias_mask_match {
     const ggml_tensor * mask  = nullptr;
     ggml_tensor       * out   = nullptr;
     int                 last  = -1;
+    ggml_tensor       * cast  = nullptr; // the F32 copy of the input mask, run first (see below)
 };
 
 static bool ggml_cuda_match_rel_bias_mask(const ggml_cgraph * cgraph, int i, ggml_cuda_rel_bias_mask_match & m) {
@@ -875,12 +876,30 @@ static bool ggml_cuda_match_rel_bias_mask(const ggml_cgraph * cgraph, int i, ggm
             return false;
         }
     }
+    // the first layer of each kind casts the shared input mask to F32 right before its add (the graph casts it once
+    // and the later layers reuse it): the cast stays a node of its own, run before the fused kernel
+    ggml_tensor * cast = nullptr;
+    {
+        ggml_tensor * n4 = cgraph->nodes[idx[4]];
+        if (n4->op == GGML_OP_CPY && n4->type == GGML_TYPE_F32 && n4->src[0]->type == GGML_TYPE_F16 && idx[5] + 1 <= cgraph->n_nodes) {
+            const int i6 = next(idx[5]);
+            if (i6 >= cgraph->n_nodes) {
+                return false;
+            }
+            cast   = n4;
+            idx[4] = idx[5];
+            idx[5] = i6;
+        }
+    }
     const ggml_tensor * sub  = cgraph->nodes[idx[0]];
     const ggml_tensor * c1   = cgraph->nodes[idx[1]];
     const ggml_tensor * gr   = cgraph->nodes[idx[2]];
     const ggml_tensor * c2   = cgraph->nodes[idx[3]];
     const ggml_tensor * add  = cgraph->nodes[idx[4]];
     ggml_tensor       * cpy  = cgraph->nodes[idx[5]];
+    if (cast && add->src[0] != cast && add->src[1] != cast) {
+        return false;
+    }
     if (sub->op != GGML_OP_SUB || c1->op != GGML_OP_CONT || gr->op != GGML_OP_GET_ROWS || c2->op != GGML_OP_CONT ||
             add->op != GGML_OP_ADD || cpy->op != GGML_OP_CPY) {
         return false;
@@ -901,7 +920,7 @@ static bool ggml_cuda_match_rel_bias_mask(const ggml_cgraph * cgraph, int i, ggm
             return false;
         }
     }
-    m = { table, sinks, gr->src[1], mask, cpy, idx[5] };
+    m = { table, sinks, gr->src[1], mask, cpy, idx[5], cast };
     return true;
 }
 
@@ -1287,13 +1306,17 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_SUB) {
         ggml_cuda_rel_bias_mask_match m;
-        if (ggml_cuda_match_rel_bias_mask(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
-            // the allocator may have placed the output over inputs that are dead in the unfused order: copy those first
+        if (ggml_cuda_match_rel_bias_mask(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out, m.cast })) {
+            // the allocator may have placed the output, or the mask cast that runs first here, over inputs that are dead
+            // in the unfused order (the cast comes after the gather there): copy those first
             ggml_tensor ins[3] = { *m.table, *m.sinks, *m.mask };
             ggml_cuda_pool_alloc<char> moved[3] = { ggml_cuda_pool_alloc<char>(cuda_ctx->pool()), ggml_cuda_pool_alloc<char>(cuda_ctx->pool()),
                                                     ggml_cuda_pool_alloc<char>(cuda_ctx->pool()) };
             for (int k = 0; k < 3; ++k) {
-                if (ins[k].buffer && ggml_cuda_tensors_overlap(m.out, &ins[k])) {
+                if (k == 2 && m.cast) {
+                    ggml_cuda_cpy(*cuda_ctx, m.cast->src[0], m.cast);
+                }
+                if (ins[k].buffer && (ggml_cuda_tensors_overlap(m.out, &ins[k]) || (k < 2 && m.cast && ggml_cuda_tensors_overlap(m.cast, &ins[k])))) {
                     GGML_ASSERT(ggml_is_contiguous(&ins[k]));
                     moved[k].alloc(ggml_nbytes(&ins[k]));
                     ggml_cuda_memcpy_2d_d2d(moved[k].get(), 0, ins[k].data, 0, ggml_nbytes(&ins[k]), 1, cuda_ctx->stream());
