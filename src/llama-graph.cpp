@@ -44,7 +44,12 @@ static ggml_tensor * build_attn_inp_kq_mask(
     const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
-    ggml_set_input(res);
+    // a decode step changes a few columns of the mask, a prompt batch most of it
+    if (n_tokens <= 16) {
+        ggml_set_input_kept(res);
+    } else {
+        ggml_set_input(res);
+    }
     ggml_set_name(res, "attn_inp_kq_mask");
 
     return res;
@@ -4646,7 +4651,12 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp->self_rel_pos     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
         inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(),  ubatch.n_tokens);
     }
-    ggml_set_input(inp->self_rel_pos);
+    // the distances past the extent clamp to it, so a decode step changes the last extent cells of each row
+    if (!inp->by_pos && ubatch.n_tokens <= 16) {
+        ggml_set_input_kept(inp->self_rel_pos);
+    } else {
+        ggml_set_input(inp->self_rel_pos);
+    }
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
     ggml_set_input(inp->self_rel_pos_swa);

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 #include <vector>
 
 #ifdef __APPLE__
@@ -1199,8 +1200,27 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+struct ggml_backend_sched;
+static void ggml_backend_sched_keep_input(ggml_backend_sched * sched, int backend_id, const ggml_tensor * src, ggml_tensor * copy, const ggml_cgraph * graph);
+
+// a user input that a decode step changes only in a few places (the attention mask, a distance index clamped to an
+// extent) but that grows with the context: its device copy lives in a buffer of its own that only uploads write, and
+// the host keeps what was last uploaded, so the next upload sends only the 4 KiB chunks that changed
+struct ggml_backend_sched_kept_input {
+    ggml_backend_buffer_t buffer = nullptr;
+    int64_t               pass   = 0;  // split pass that bound it, to keep two inputs of one key apart
+    std::vector<uint8_t>  shadow;      // the device contents, empty until the first upload
+    bool                  dense  = false; // most of it changed last time (a prompt batch): plain uploads
+};
+
 struct ggml_backend_sched {
     bool user_inputs_queued = false; // user inputs of the current split queued with set_tensor_async
+
+    // the struct is calloc-ed, so the maps are made on first use
+    int64_t split_pass;
+    std::unordered_map<std::string, ggml_backend_sched_kept_input> * kept_inputs;   // by backend, type and name
+    std::unordered_map<const ggml_tensor *, ggml_backend_sched_kept_input *> * kept_bound; // input copies of this pass
+    std::vector<ggml_backend_buffer_t> * kept_retired; // outgrown buffers, freed with the scheduler (each 2/3 of the next)
 
     bool deferred_uploads = false;
     ggml_backend_event_t upload_events [GGML_SCHED_MAX_BACKENDS] = {};
@@ -1537,6 +1557,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     ggml_free(sched->ctx);
 
     sched->ctx = ggml_init(params);
+    sched->split_pass++;
+    if (sched->kept_bound) {
+        sched->kept_bound->clear();
+    }
     if (sched->ctx == NULL) {
         GGML_ABORT("%s: failed to initialize context\n", __func__);
     }
@@ -1855,6 +1879,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             if (sched->n_copies > 1) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                            } else {
+                                ggml_backend_sched_keep_input(sched, cur_backend_id, src, tensor_copy, graph);
                             }
                             tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
                             SET_CAUSE(tensor_copy, "4.cpy");
@@ -2195,7 +2221,105 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
-// returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+// give the copy of a kept user input its own device buffer (see ggml_backend_sched_kept_input), unless
+// the graph writes into the input or another input of this pass has the same key
+static void ggml_backend_sched_keep_input(ggml_backend_sched_t sched, int backend_id, const ggml_tensor * src, ggml_tensor * copy, const ggml_cgraph * graph) {
+    static const bool disabled = getenv("GGML_SCHED_NO_KEPT_INPUTS") != nullptr;
+    const size_t n = ggml_nbytes(src);
+    if (disabled || !(src->flags & GGML_TENSOR_FLAG_INPUT_KEPT) || src->view_src != nullptr || n < 64*1024) {
+        return;
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (graph->nodes[i]->view_src == src) {
+            return;
+        }
+    }
+    ggml_backend_buffer_type_t buft = sched->bufts[backend_id];
+    if (ggml_backend_buft_is_host(buft)) {
+        return;
+    }
+    if (sched->kept_inputs == nullptr) {
+        sched->kept_inputs = new std::unordered_map<std::string, ggml_backend_sched_kept_input>();
+        sched->kept_bound  = new std::unordered_map<const ggml_tensor *, ggml_backend_sched_kept_input *>();
+        sched->kept_retired = new std::vector<ggml_backend_buffer_t>();
+    }
+    // no size in the key: the input grows with the context, and its buffer grows with it
+    const std::string key = std::to_string(backend_id) + "/" + ggml_type_name(src->type) + "/" + src->name;
+    ggml_backend_sched_kept_input & kept = (*sched->kept_inputs)[key];
+    if (kept.pass == sched->split_pass) {
+        return;
+    }
+    const size_t size = ggml_backend_buft_get_alloc_size(buft, copy);
+    if (kept.buffer == nullptr || ggml_backend_buffer_get_size(kept.buffer) < size) {
+        // queued work may still read the old buffer: retire it instead of waiting for the backends
+        const size_t cap = kept.buffer ? std::max(size, ggml_backend_buffer_get_size(kept.buffer)*3/2) : size;
+        if (kept.buffer) {
+            sched->kept_retired->push_back(kept.buffer);
+        }
+        kept.buffer = ggml_backend_buft_alloc_buffer(buft, cap);
+        kept.shadow.clear();
+        kept.dense = false;
+        if (kept.buffer == nullptr) {
+            return;
+        }
+    }
+    if (ggml_backend_tensor_alloc(kept.buffer, copy, ggml_backend_buffer_get_base(kept.buffer)) != GGML_STATUS_SUCCESS) {
+        return;
+    }
+    kept.pass = sched->split_pass;
+    (*sched->kept_bound)[copy] = &kept;
+}
+
+// upload a host user input to its device copy, by changed chunks for a kept copy
+static void ggml_backend_sched_upload_input(ggml_backend_sched_t sched, ggml_backend_t backend, const ggml_tensor * input, ggml_tensor * input_cpy) {
+    const size_t n = ggml_nbytes(input);
+    const uint8_t * src = (const uint8_t *) input->data;
+    ggml_backend_sched_kept_input * kept = nullptr;
+    if (sched->kept_bound) {
+        auto it = sched->kept_bound->find(input_cpy);
+        kept = it != sched->kept_bound->end() ? it->second : nullptr;
+    }
+    if (kept == nullptr || kept->dense || kept->shadow.size() != n) {
+        ggml_backend_tensor_set_async(backend, input_cpy, src, 0, n);
+        if (kept && !kept->dense) {
+            kept->shadow.assign(src, src + n);
+        }
+        return;
+    }
+    size_t n_sent = 0;
+    const size_t chunk = 4096;
+    for (size_t off = 0; off < n; ) {
+        if (memcmp(src + off, kept->shadow.data() + off, std::min(chunk, n - off)) == 0) {
+            off += chunk;
+            continue;
+        }
+        const size_t start = off;
+        while (off < n && memcmp(src + off, kept->shadow.data() + off, std::min(chunk, n - off)) != 0) {
+            off += chunk;
+        }
+        off = std::min(off, n);
+        ggml_backend_tensor_set_async(backend, input_cpy, src + start, start, off - start);
+        memcpy(kept->shadow.data() + start, src + start, off - start);
+        n_sent += off - start;
+    }
+    if (n_sent > n/2) {
+        kept->dense = true;
+        kept->shadow.clear();
+        kept->shadow.shrink_to_fit();
+    }
+    static const bool verify = getenv("GGML_SCHED_INPUT_VERIFY") != nullptr;
+    if (verify) {
+        std::vector<uint8_t> dev(n);
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_get(input_cpy, dev.data(), 0, n);
+        if (memcmp(dev.data(), src, n) != 0) {
+            GGML_ABORT("%s: kept input %s (%zu bytes) differs from the host after the upload", __func__, input->name, n);
+        }
+    }
+}
+
+// returns true if the copy is reading asynchronously from host memory and the caller must synchronize the split backend;
+// the user inputs queued here are tracked by user_inputs_queued instead
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2230,7 +2354,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // deferred: the upload queues behind the work that reads the previous inputs on the same backend
             sched->user_inputs_queued = true;
         }
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        ggml_backend_sched_upload_input(sched, split_backend, input, input_cpy);
         return false;
     }
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -2241,6 +2365,12 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_synchronize(split_backend);
         }
         ggml_backend_tensor_copy(input, input_cpy);
+        if (sched->kept_bound) {
+            auto it = sched->kept_bound->find(input_cpy);
+            if (it != sched->kept_bound->end()) {
+                it->second->shadow.assign((const uint8_t *) input->data, (const uint8_t *) input->data + ggml_nbytes(input));
+            }
+        }
         return false;
     }
 
@@ -2557,6 +2687,19 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         return;
     }
     ggml_backend_sched_wait_uploads(sched);
+    if (sched->kept_inputs) {
+        for (auto & kv : *sched->kept_inputs) {
+            ggml_backend_buffer_free(kv.second.buffer);
+        }
+    }
+    if (sched->kept_retired) {
+        for (ggml_backend_buffer_t b : *sched->kept_retired) {
+            ggml_backend_buffer_free(b);
+        }
+    }
+    delete sched->kept_inputs;
+    delete sched->kept_bound;
+    delete sched->kept_retired;
     for (int b = 0; b < sched->n_backends; b++) {
         if (sched->upload_events[b]) {
             ggml_backend_event_free(sched->upload_events[b]);

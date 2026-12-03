@@ -8290,6 +8290,11 @@ void ggml_set_input(struct ggml_tensor * tensor) {
     tensor->flags |= GGML_TENSOR_FLAG_INPUT;
 }
 
+void ggml_set_input_kept(struct ggml_tensor * tensor) {
+    ggml_set_input(tensor);
+    tensor->flags |= GGML_TENSOR_FLAG_INPUT_KEPT;
+}
+
 void ggml_set_output(struct ggml_tensor * tensor) {
     for (struct ggml_tensor * cur = tensor; cur != NULL; cur = cur->view_src) {
         cur->flags |= GGML_TENSOR_FLAG_OUTPUT;

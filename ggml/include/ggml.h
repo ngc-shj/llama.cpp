@@ -508,6 +508,9 @@ extern "C" {
         // ...and the rows of a [gate; up] weight interleaved by 8 within each 16 (tile t, row r, w = r % 16:
         // logical row (w < 8 ? 0 : N/2) + t*128 + (r/16)*8 + w % 8)
         GGML_TENSOR_FLAG_NVFP4_TILED_GLU = 64,
+        // ...is an input that changes in few places between graph runs: the scheduler keeps its device copy in a buffer
+        // of its own and uploads only the changed bytes (a decode-step attention mask over a long cache)
+        GGML_TENSOR_FLAG_INPUT_KEPT      = 128,
     };
 
     enum ggml_tri_type {
@@ -734,6 +737,7 @@ extern "C" {
     // Tensor flags
     GGML_API void ggml_set_input(struct ggml_tensor * tensor);
     GGML_API void ggml_set_output(struct ggml_tensor * tensor);
+    GGML_API void ggml_set_input_kept(struct ggml_tensor * tensor); // an input, see GGML_TENSOR_FLAG_INPUT_KEPT
     GGML_API void ggml_set_param(struct ggml_tensor * tensor);
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
 
