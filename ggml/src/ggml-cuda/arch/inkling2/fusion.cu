@@ -1,3 +1,4 @@
+#include <string>
 // The fused kernels of Inkling 2 subgraphs (short convolutions with their state, depth mixes, gated controls, situ MoE
 // activations, relative-position biases, q/k/v/r tails), matched in the graph and registered with ggml_cuda_try_fuse
 
@@ -183,18 +184,8 @@ static bool ggml_cuda_match_ssm_conv_update_res(const ggml_cgraph * cgraph, int 
             !ggml_node_has_n_uses(cgraph, i_add, 1)) {
         return false;
     }
-    // one thread reads and then writes the same element of res and out, so out may alias res exactly, nothing else
-    const ggml_tensor * out = cgraph->nodes[i_scale];
-    const bool in_place = out->data == res->data && out->nb[1] == res->nb[1];
-    const ggml_tensor * ins[5] = { past, xt, conv->src[1], res, dyn ? dyn : res };
-    for (const ggml_tensor * t : ins) {
-        if (t->buffer && ggml_cuda_tensors_overlap(out, t) && !(in_place && (t == res || t->data == res->data))) {
-            return false;
-        }
-        if (t->buffer && ggml_cuda_tensors_overlap(state_dst, t)) {
-            return false;
-        }
-    }
+    // where the allocator put the inputs does not decide here: the dispatcher reads overlapped ones from copies
+    // (ggml_inkling2_conv_needs_staging)
     m = { state_dst, conv, res, cgraph->nodes[i_scale], i_scale, cgraph->nodes[i_scale], 0, 0.0f, nullptr, dyn, head_size,
           kw, slot_nb, chan_nb, seq_nb };
 
@@ -204,15 +195,8 @@ static bool ggml_cuda_match_ssm_conv_update_res(const ggml_cgraph * cgraph, int 
         ggml_tensor * nn = cgraph->nodes[i_norm];
         if ((nn->op == GGML_OP_L2_NORM || nn->op == GGML_OP_RMS_NORM) && nn->type == GGML_TYPE_F32 &&
                 nn->src[0]->view_src == m.scale && nn->src[0]->ne[0] == 128 && xt->ne[1] % 128 == 0 &&
-                ggml_is_contiguous(nn) && ggml_is_contiguous(nn->src[0]) && ggml_nelements(nn) == ggml_nelements(m.scale) &&
-                (!ggml_cuda_tensors_overlap(nn, res) || (nn->data == res->data && nn->nb[1]*nn->ne[1] == res->nb[1]))) {
-            bool ok = true;
-            for (const ggml_tensor * t : ins) {
-                if (t != res && t->buffer && ggml_cuda_tensors_overlap(nn, t)) {
-                    ok = false;
-                }
-            }
-            if (ok) {
+                ggml_is_contiguous(nn) && ggml_is_contiguous(nn->src[0]) && ggml_nelements(nn) == ggml_nelements(m.scale)) {
+            {
                 m.out  = nn;
                 m.last = i_norm;
                 m.norm = nn->op == GGML_OP_L2_NORM ? 1 : 2;
@@ -225,17 +209,6 @@ static bool ggml_cuda_match_ssm_conv_update_res(const ggml_cgraph * cgraph, int 
             const ggml_tensor * r2 = nn->src[0] == m.scale ? nn->src[1] : nn->src[0];
             bool ok = r2->type == GGML_TYPE_F32 && ggml_are_same_shape(r2, nn) && r2->nb[0] == sizeof(float) &&
                       !(nn->flags & GGML_TENSOR_FLAG_OUTPUT);
-            // one thread reads and then writes its own element of res, r2 and the sum
-            const bool ip_res = nn->data == res->data && nn->nb[1] == res->nb[1];
-            const bool ip_r2  = nn->data == r2->data  && nn->nb[1] == r2->nb[1];
-            for (const ggml_tensor * t : ins) {
-                if (t->buffer && ggml_cuda_tensors_overlap(nn, t) && !(t == res && ip_res)) {
-                    ok = false;
-                }
-            }
-            if (r2->buffer && ggml_cuda_tensors_overlap(nn, r2) && !ip_r2) {
-                ok = false;
-            }
             if (ok) {
                 m.out  = nn;
                 m.last = i_norm;
@@ -325,11 +298,6 @@ static void ggml_cuda_depth_mix_take_norm(const ggml_cgraph * cgraph, ggml_cuda_
             !ggml_is_contiguous(w) || ggml_nelements(w) != m.out->ne[0] || !ggml_are_same_shape(mw, nn) ||
             mw->type != GGML_TYPE_F32 || !ggml_is_contiguous(mw) || ggml_nelements(mw) != m.out->ne[0]*m.out->ne[2]) {
         return;
-    }
-    for (const ggml_tensor * t : { m.stack, m.q, w }) {
-        if (t->buffer && ggml_cuda_tensors_overlap(mw, t)) {
-            return;
-        }
     }
     m.nw   = w;
     m.neps = ggml_get_op_params_f32(nn, 0);
@@ -423,9 +391,6 @@ static bool ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cu
     if (ggml_node_get_use_count(cgraph, i_cat) != 2 || !ggml_cuda_match_depth_mix_tail(cgraph, i_cat, n_t, q, i_op)) {
         return false;
     }
-    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, i_op - i + 1, &i_op, 1)) {
-        return false;
-    }
     {
         ggml_tensor * last = cgraph->nodes[i_op];
         ggml_tensor * prod = last->op == GGML_OP_CONT ? last->src[0]->view_src : last;
@@ -517,10 +482,6 @@ static bool ggml_cuda_match_gated_control(const ggml_cgraph * cgraph, int i, ggm
             return false;
         }
     }
-    const int outs[2] = { idx[2], idx[10] };
-    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, idx[10] - i + 1, outs, 2)) {
-        return false;
-    }
     m = { cur, msg, ggml_get_op_params_f32(norm, 0), h->src[0], n[2], mf->src[0], mg->src[0], n[10], idx[10] };
     return true;
 }
@@ -548,10 +509,7 @@ static bool ggml_cuda_gated_control_take_norm(const ggml_cgraph * cgraph, ggml_c
     if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != m.out->ne[0] || ggml_nelements(w) != w->ne[0]) {
         return false;
     }
-    // out becomes the scratch of the norm: the norm's output may lie on it exactly, not shifted
-    if (ggml_cuda_tensors_overlap(mul, m.out) && mul->data != m.out->data) {
-        return false;
-    }
+    // out becomes the scratch of the norm: a norm output on it shifted is written to a copy (see the dispatcher)
     m.nw   = w;
     m.neps = ggml_get_op_params_f32(norm, 0);
     m.nout = mul;
@@ -970,8 +928,7 @@ static bool ggml_cuda_match_depth_mix_normed(const ggml_cgraph * cgraph, int i, 
     }
     const ggml_tensor * q = nullptr;
     int i_op = -1;
-    if (ggml_node_get_use_count(cgraph, i) != 2 || !ggml_cuda_match_depth_mix_tail(cgraph, i, n_t, q, i_op) ||
-            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, i_op - i + 1, &i_op, 1)) {
+    if (ggml_node_get_use_count(cgraph, i) != 2 || !ggml_cuda_match_depth_mix_tail(cgraph, i, n_t, q, i_op)) {
         return false;
     }
     {
@@ -1254,8 +1211,125 @@ static bool ggml_cuda_inkling2_gate_quantize(ggml_backend_cuda_context & ctx, co
     return true;
 }
 
+
+// GGML_INKLING_FUSION_OFF=name,... turns single fusions off, to find the ones that are not bit-identical to their chain
+static bool ggml_inkling2_fusion_on(const char * name) {
+    static const std::string off = getenv("GGML_INKLING_FUSION_OFF") ? "," + std::string(getenv("GGML_INKLING_FUSION_OFF")) + "," : "";
+    return off.empty() || off.find("," + std::string(name) + ",") == std::string::npos;
+}
+
+
+
+// GGML_INKLING_FORCE_STAGING: take the staged paths everywhere (copies of every input, the norm through a copy), for
+// the test that they give the same output as the direct ones
+static bool ggml_inkling2_force_staging() {
+    static const bool on = getenv("GGML_INKLING_FORCE_STAGING") != nullptr;
+    return on;
+}
+
+// GGML_INKLING_FUSION_STATS: counts of the placement-independent fusions and of their staged copies, printed at exit
+// (they run when a graph is captured or run without a CUDA graph)
+struct ggml_inkling2_stats {
+    std::map<std::string, std::pair<long, size_t>> n;
+    ~ggml_inkling2_stats() {
+        for (const auto & kv : n) {
+            fprintf(stderr, "inkling2 fusion stats: %-24s %8ld  %12zu bytes\n", kv.first.c_str(), kv.second.first, kv.second.second);
+        }
+    }
+};
+
+static void ggml_inkling2_count(const char * name, size_t bytes = 0) {
+    static const bool on = getenv("GGML_INKLING_FUSION_STATS") != nullptr;
+    if (!on) {
+        return;
+    }
+    static ggml_inkling2_stats stats;
+    auto & e = stats.n[name];
+    e.first++;
+    e.second += bytes;
+}
+
+// a conv chain input placed over the chain's output or state (res and r2 may alias the output element for element)
+static bool ggml_inkling2_conv_input_needs_copy(const ggml_cuda_ssm_conv_update_res_match & m, const ggml_tensor * t, bool may_alias) {
+    if (t == nullptr || t->buffer == nullptr) {
+        return false;
+    }
+    if (ggml_cuda_tensors_overlap(m.state, t)) {
+        return true;
+    }
+    // the element-for-element aliases each kernel mode allows (as the matcher checked them before): the scale output and
+    // the residual-add output on res (or r2) with the same row stride, the per-head norm output over the rows of res
+    bool aliases_out = false;
+    if (may_alias && t->data == m.out->data) {
+        if (m.norm != 0) {
+            aliases_out = t == m.res && m.out->nb[1]*m.out->ne[1] == t->nb[1];
+        } else if (m.res2 != nullptr) {
+            aliases_out = (t == m.res || t == m.res2) && m.out->nb[1] == t->nb[1];
+        } else {
+            aliases_out = t == m.res && m.out->nb[1] == t->nb[1];
+        }
+    }
+    return ggml_cuda_tensors_overlap(m.out, t) && !aliases_out;
+}
+
+static bool ggml_inkling2_conv_needs_staging(const ggml_tensor * concat, const ggml_cuda_ssm_conv_update_res_match & m) {
+    return ggml_inkling2_force_staging() || ggml_inkling2_conv_input_needs_copy(m, concat->src[0], false) || ggml_inkling2_conv_input_needs_copy(m, concat->src[1], false) ||
+           ggml_inkling2_conv_input_needs_copy(m, m.conv->src[1], false) || ggml_inkling2_conv_input_needs_copy(m, m.res, true) ||
+           ggml_inkling2_conv_input_needs_copy(m, m.dyn, false) || ggml_inkling2_conv_input_needs_copy(m, m.res2, true);
+}
+
+// a control whose inputs the allocator placed over its outputs, or whose norm output lies on out shifted (out is the
+// scratch of the norm): it runs alone, from copies of those inputs and with the norm written to a copy first
+static bool ggml_inkling2_gc_input_overlaps(const ggml_cuda_gated_control_match & m, const ggml_tensor * t) {
+    return t && t->buffer && (ggml_cuda_tensors_overlap(m.h, t) || ggml_cuda_tensors_overlap(m.out, t) ||
+                              (m.nout && ggml_cuda_tensors_overlap(m.nout, t)));
+}
+
+static bool ggml_inkling2_gc_nout_shifted(const ggml_cuda_gated_control_match & m) {
+    return (m.nout && ggml_inkling2_force_staging()) || (m.nout && ggml_cuda_tensors_overlap(m.nout, m.out) && m.nout->data != m.out->data);
+}
+
+static bool ggml_inkling2_gc_needs_staging(const ggml_cuda_gated_control_match & m) {
+    return ggml_inkling2_force_staging() || ggml_inkling2_gc_input_overlaps(m, m.cur) || ggml_inkling2_gc_input_overlaps(m, m.msg) ||
+           ggml_inkling2_gc_input_overlaps(m, m.down) || ggml_inkling2_gc_input_overlaps(m, m.forget) ||
+           ggml_inkling2_gc_input_overlaps(m, m.gain) || ggml_inkling2_gc_input_overlaps(m, m.nw) || ggml_inkling2_gc_nout_shifted(m);
+}
+
+// a fused kernel reads its inputs while it writes its outputs, so an input the allocator placed over an output (dead in
+// the unfused order) is read from a copy: the fusion then never depends on where the allocator put the tensors, and the
+// same nodes are fused whatever the rest of the graph looks like (several fusions are not bit-identical to the chain)
+struct ggml_inkling2_staging {
+    ggml_cuda_pool_alloc<char> buf[6];
+    ggml_tensor                t[6];
+    int                        n = 0;
+    explicit ggml_inkling2_staging(ggml_cuda_pool & pool) :
+        buf{ ggml_cuda_pool_alloc<char>(pool), ggml_cuda_pool_alloc<char>(pool), ggml_cuda_pool_alloc<char>(pool),
+             ggml_cuda_pool_alloc<char>(pool), ggml_cuda_pool_alloc<char>(pool), ggml_cuda_pool_alloc<char>(pool) } {}
+};
+
+static const ggml_tensor * ggml_inkling2_stage(ggml_backend_cuda_context & ctx, ggml_inkling2_staging & st, const ggml_tensor * in,
+        std::initializer_list<const ggml_tensor *> outs) {
+    if (in == nullptr || in->buffer == nullptr) {
+        return in;
+    }
+    bool overlap = ggml_inkling2_force_staging();
+    for (const ggml_tensor * o : outs) {
+        overlap = overlap || (o && o->buffer && ggml_cuda_tensors_overlap(o, in));
+    }
+    if (!overlap) {
+        return in;
+    }
+    GGML_ASSERT(st.n < 6); // the bytes from the first to the last element, strides kept
+    st.buf[st.n].alloc(ggml_nbytes(in));
+    ggml_cuda_memcpy_2d_d2d(st.buf[st.n].get(), 0, in->data, 0, ggml_nbytes(in), 1, ctx.stream());
+    ggml_inkling2_count("staged copy", ggml_nbytes(in));
+    st.t[st.n] = *in;
+    st.t[st.n].data = st.buf[st.n].get();
+    return &st.t[st.n++];
+}
+
 int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_inkling2_gate_quantize(*cuda_ctx, cgraph, i)) {
+    if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_inkling2_fusion_on("gate_quant") && ggml_cuda_inkling2_gate_quantize(*cuda_ctx, cgraph, i)) {
         return 1;
     }
     if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT && cgraph->nodes[i]->src[0]->ne[1] <= 4) {
@@ -1298,7 +1372,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_MUL_MAT) {
         ggml_cuda_rel_bias_mask_match m;
         const ggml_tensor * rb, * r, * ws, * x;
-        if (ggml_cuda_match_rel_bias_mask_direct(cgraph, i, m, rb, r, ws, x) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
+        if (ggml_inkling2_fusion_on("rel_direct") && ggml_cuda_match_rel_bias_mask_direct(cgraph, i, m, rb, r, ws, x) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
             ggml_cuda_op_rel_bias_mask_direct(*cuda_ctx, rb, r, ws, x, m.idx, m.mask, m.out);
             return m.last - i;
         }
@@ -1306,7 +1380,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_SUB) {
         ggml_cuda_rel_bias_mask_match m;
-        if (ggml_cuda_match_rel_bias_mask(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out, m.cast })) {
+        if (ggml_inkling2_fusion_on("rel_mask") && ggml_cuda_match_rel_bias_mask(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out, m.cast })) {
             // the allocator may have placed the output, or the mask cast that runs first here, over inputs that are dead
             // in the unfused order (the cast comes after the gather there): copy those first
             ggml_tensor ins[3] = { *m.table, *m.sinks, *m.mask };
@@ -1336,7 +1410,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         for (; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
         ggml_cuda_situ_match m;
         if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_MUL && cgraph->nodes[j]->src[1] == node &&
-                ggml_cuda_match_situ(cgraph, j, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
+                ggml_inkling2_fusion_on("situ_rows") && ggml_cuda_match_situ(cgraph, j, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
             ggml_cuda_op_situ_fused(*cuda_ctx, &m.gate, &m.up, nullptr, m.inv_b, m.b, m.inv_lb, m.lb, m.out, node->src[0], node->src[1]);
             return m.last - i;
         }
@@ -1344,7 +1418,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL) {
         int t[4];
-        if (ggml_cuda_match_qkvr_tail(cgraph, i, t) && ggml_cuda_fusion_range_ok(cgraph, i, t[3],
+        if (ggml_inkling2_fusion_on("qkvr_tail") && ggml_cuda_match_qkvr_tail(cgraph, i, t) && ggml_cuda_fusion_range_ok(cgraph, i, t[3],
                     { cgraph->nodes[t[0]], cgraph->nodes[t[1]], cgraph->nodes[t[2]], cgraph->nodes[t[3]] })) {
             ggml_tensor * q = cgraph->nodes[t[0]];
             ggml_tensor * r = cgraph->nodes[t[3]];
@@ -1358,7 +1432,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL) {
         int last = -1;
-        if (ggml_cuda_match_mul_l2_norm(cgraph, i, last) && ggml_cuda_fusion_range_ok(cgraph, i, last, { cgraph->nodes[last] })) {
+        if (ggml_inkling2_fusion_on("mul_l2_norm") && ggml_cuda_match_mul_l2_norm(cgraph, i, last) && ggml_cuda_fusion_range_ok(cgraph, i, last, { cgraph->nodes[last] })) {
             ggml_tensor * nn = cgraph->nodes[last];
             ggml_cuda_op_mul_l2_norm(*cuda_ctx, node->src[0], node->src[1], ggml_get_op_params_f32(nn, 0), nn);
             return last - i;
@@ -1367,7 +1441,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_situ_match m;
-        if (ggml_cuda_match_situ(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
+        if (ggml_inkling2_fusion_on("situ") && ggml_cuda_match_situ(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
             ggml_cuda_op_situ_fused(*cuda_ctx, &m.gate, &m.up, m.s, m.inv_b, m.b, m.inv_lb, m.lb, m.out);
             return m.last - i;
         }
@@ -1375,7 +1449,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_SCALE) {
         ggml_cuda_situ_match m;
-        if (ggml_cuda_match_situ_noscale(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
+        if (ggml_inkling2_fusion_on("situ_noscale") && ggml_cuda_match_situ_noscale(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
             ggml_cuda_op_situ_fused(*cuda_ctx, &m.gate, &m.up, nullptr, m.inv_b, m.b, m.inv_lb, m.lb, m.out);
             return m.last - i;
         }
@@ -1390,7 +1464,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL_MAT) {
         int last;
-        if (ggml_cuda_match_rel_bias_table(cgraph, i, last) && ggml_cuda_fusion_range_ok(cgraph, i, last, { cgraph->nodes[last] })) {
+        if (ggml_inkling2_fusion_on("rel_table") && ggml_cuda_match_rel_bias_table(cgraph, i, last) && ggml_cuda_fusion_range_ok(cgraph, i, last, { cgraph->nodes[last] })) {
             ggml_cuda_op_rel_bias_table_f16(*cuda_ctx, node->src[0], node->src[1], cgraph->nodes[last]->src[0]->src[1], cgraph->nodes[last]);
             return last - i;
         }
@@ -1398,38 +1472,83 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_RMS_NORM) {
         ggml_cuda_depth_mix_match m;
-        if (ggml_cuda_match_depth_mix(cgraph, i, m)) {
+        if (ggml_inkling2_fusion_on("depth_mix") && ggml_cuda_match_depth_mix(cgraph, i, m)) {
             ggml_cuda_depth_mix_take_norm(cgraph, m);
             if (!ggml_cuda_fusion_range_ok(cgraph, i, m.last, { node, m.out, m.nout })) {
                 return -1;
             }
-            ggml_cuda_op_depth_mix(*cuda_ctx, node, m.stack, m.q, m.softmax, &m.out_view, m.nw, m.neps, m.nout);
+            ggml_inkling2_staging st(cuda_ctx->pool());
+            const std::initializer_list<const ggml_tensor *> outs = { node, m.out, m.nout, m.softmax };
+            ggml_tensor norm = *node;
+            norm.src[0] = const_cast<ggml_tensor *>(ggml_inkling2_stage(*cuda_ctx, st, node->src[0], outs));
+            const ggml_tensor * stack = ggml_inkling2_stage(*cuda_ctx, st, m.stack, outs);
+            const ggml_tensor * q     = ggml_inkling2_stage(*cuda_ctx, st, m.q, outs);
+            const ggml_tensor * nw    = ggml_inkling2_stage(*cuda_ctx, st, m.nw, outs);
+            ggml_cuda_op_depth_mix(*cuda_ctx, &norm, stack, q, m.softmax, &m.out_view, nw, m.neps, m.nout);
+            ggml_inkling2_count(m.nout ? "depth_mix+norm" : "depth_mix");
             return m.last - i;
         }
     }
 
     if (node->op == GGML_OP_CONCAT) {
         ggml_cuda_depth_mix_match m;
-        if (ggml_cuda_match_depth_mix_normed(cgraph, i, m)) {
-            if (ggml_cuda_tensors_overlap(m.out, node->src[1]) == false) {
-                ggml_cuda_depth_mix_take_norm(cgraph, m);
-            }
+        if (ggml_inkling2_fusion_on("depth_mix_normed") && ggml_cuda_match_depth_mix_normed(cgraph, i, m)) {
+            ggml_cuda_depth_mix_take_norm(cgraph, m);
             if (!ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out, m.nout })) {
                 return -1;
             }
-            ggml_cuda_op_depth_mix_normed(*cuda_ctx, node->src[1], m.stack, m.q, m.softmax, &m.out_view, m.nw, m.neps, m.nout);
+            ggml_inkling2_staging st(cuda_ctx->pool());
+            const std::initializer_list<const ggml_tensor *> outs = { m.out, m.nout, m.softmax };
+            const ggml_tensor * xn    = ggml_inkling2_stage(*cuda_ctx, st, node->src[1], outs);
+            const ggml_tensor * stack = ggml_inkling2_stage(*cuda_ctx, st, m.stack, outs);
+            const ggml_tensor * q     = ggml_inkling2_stage(*cuda_ctx, st, m.q, outs);
+            const ggml_tensor * nw    = ggml_inkling2_stage(*cuda_ctx, st, m.nw, outs);
+            ggml_cuda_op_depth_mix_normed(*cuda_ctx, xn, stack, q, m.softmax, &m.out_view, nw, m.neps, m.nout);
+            ggml_inkling2_count(m.nout ? "depth_mix_normed+norm" : "depth_mix_normed");
             return m.last - i;
         }
     }
 
     if (node->op == GGML_OP_CONCAT) {
         ggml_cuda_gated_control_match m;
-        if (ggml_cuda_match_gated_control(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.h, m.out })) {
+        if (ggml_inkling2_fusion_on("gated_control") && ggml_cuda_match_gated_control(cgraph, i, m) && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.h, m.out })) {
             {
                 ggml_cuda_gated_control_match mn = m;
-                if (ggml_cuda_gated_control_take_norm(cgraph, mn) && ggml_cuda_fusion_range_ok(cgraph, i, mn.last, { mn.h, mn.nout })) {
+                if (ggml_inkling2_fusion_on("gc_norm") && ggml_cuda_gated_control_take_norm(cgraph, mn) && ggml_cuda_fusion_range_ok(cgraph, i, mn.last, { mn.h, mn.nout })) {
                     m = mn;
                 }
+            }
+            ggml_inkling2_count(m.nout ? "gated_control+norm" : "gated_control");
+            if (ggml_inkling2_gc_needs_staging(m)) {
+                ggml_inkling2_count("gated_control staged");
+                ggml_inkling2_staging st(cuda_ctx->pool());
+                const std::initializer_list<const ggml_tensor *> outs = { m.h, m.out, m.nout };
+                ggml_cuda_gated_control_match ss = m;
+                ss.cur    = ggml_inkling2_stage(*cuda_ctx, st, m.cur, outs);
+                ss.msg    = ggml_inkling2_stage(*cuda_ctx, st, m.msg, outs);
+                ss.down   = ggml_inkling2_stage(*cuda_ctx, st, m.down, outs);
+                ss.forget = ggml_inkling2_stage(*cuda_ctx, st, m.forget, outs);
+                ss.gain   = ggml_inkling2_stage(*cuda_ctx, st, m.gain, outs);
+                ss.nw     = ggml_inkling2_stage(*cuda_ctx, st, m.nw, outs);
+                if (!m.nout) {
+                    ggml_cuda_op_gated_control(*cuda_ctx, ss.cur, ss.msg, ss.eps, ss.down, ss.h, ss.forget, ss.gain, ss.out);
+                    return m.last - i;
+                }
+                ggml_cuda_pool_alloc<char> tmp(cuda_ctx->pool());
+                ggml_tensor nout_tmp = *m.nout;
+                const bool shifted = ggml_inkling2_gc_nout_shifted(m);
+                if (shifted) {
+                    GGML_ASSERT(ggml_is_contiguous(m.nout));
+                    tmp.alloc(ggml_nbytes(m.nout));
+                    nout_tmp.data = tmp.get();
+                    ss.nout = &nout_tmp;
+                }
+                ggml_cuda_op_gated_control_n(*cuda_ctx, 1, &ss.cur, &ss.msg, ss.eps, &ss.down, &ss.h, &ss.forget, &ss.gain, &ss.out,
+                    &ss.nw, &ss.neps, &ss.nout);
+                if (shifted) {
+                    ggml_cuda_memcpy_2d_d2d(m.nout->data, 0, tmp.get(), 0, ggml_nbytes(m.nout), 1, cuda_ctx->stream());
+                }
+                return m.last - i;
             }
             // the q, k and v controls of a looped layer follow one another, each reading nothing the others write: for a
             // few tokens they run as one launch each for the down projection and the mix
@@ -1437,7 +1556,7 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             int n_jobs = 1;
             const int n_t = (int) (ggml_nelements(m.cur)/m.cur->ne[0]);
             // batched, h is not written (see ggml_cuda_op_gated_control_n): each control's h must be read only inside it
-            const bool can_batch = n_t <= 64 && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.nout ? m.nout : m.out });
+            const bool can_batch = ggml_inkling2_fusion_on("gc_batch") && n_t <= 64 && ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.nout ? m.nout : m.out });
             while (can_batch && n_jobs < GATED_CONTROL_MAX_JOBS) {
                 int j = ms[n_jobs - 1].last + 1;
                 while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
@@ -1450,11 +1569,11 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 {
                     ggml_cuda_gated_control_match mn = mj;
-                    if (ggml_cuda_gated_control_take_norm(cgraph, mn) && ggml_cuda_fusion_range_ok(cgraph, j, mn.last, { mn.nout })) {
+                    if (ggml_inkling2_fusion_on("gc_norm") && ggml_cuda_gated_control_take_norm(cgraph, mn) && ggml_cuda_fusion_range_ok(cgraph, j, mn.last, { mn.nout })) {
                         mj = mn;
                     }
                 }
-                if (!ggml_cuda_fusion_range_ok(cgraph, j, mj.last, { mj.nout ? mj.nout : mj.out })) {
+                if (!ggml_cuda_fusion_range_ok(cgraph, j, mj.last, { mj.nout ? mj.nout : mj.out }) || ggml_inkling2_gc_needs_staging(mj)) {
                     break;
                 }
                 // run at once, no job may write where another reads or writes: in the unfused order the allocator may
@@ -1505,14 +1624,43 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_CONCAT) {
         ggml_cuda_ssm_conv_update_res_match m;
-        if (ggml_cuda_match_ssm_conv_update_res(cgraph, i, m)) {
+        if (ggml_inkling2_fusion_on("conv") && ggml_cuda_match_ssm_conv_update_res(cgraph, i, m)) {
+            // inputs the allocator placed over an output or the state are read from copies (res and r2 may alias the
+            // output element for element); a chain with copies runs alone
+            const auto needs_copy = [&](const ggml_tensor * t, bool may_alias) {
+                return (t && t->buffer && ggml_inkling2_force_staging()) || ggml_inkling2_conv_input_needs_copy(m, t, may_alias);
+            };
+            ggml_inkling2_count(m.norm ? "conv+norm" : m.res2 ? "conv+res2" : "conv");
+            if (ggml_inkling2_conv_needs_staging(node, m)) {
+                ggml_inkling2_count("conv staged");
+                if (!ggml_cuda_fusion_range_ok(cgraph, i, m.last, { m.out })) {
+                    return -1;
+                }
+                ggml_inkling2_staging st(cuda_ctx->pool());
+                const auto stage = [&](const ggml_tensor * t, bool may_alias) {
+                    return needs_copy(t, may_alias) ? ggml_inkling2_stage(*cuda_ctx, st, t, { t }) : t;
+                };
+                ggml_tensor concat = *node;
+                ggml_tensor conv   = *m.conv;
+                concat.src[0] = const_cast<ggml_tensor *>(stage(node->src[0], false));
+                concat.src[1] = const_cast<ggml_tensor *>(stage(node->src[1], false));
+                conv.src[1]   = const_cast<ggml_tensor *>(stage(m.conv->src[1], false));
+                conv.src[0]   = &concat;
+                const ggml_tensor * res  = stage(m.res, true);
+                const ggml_tensor * dyn  = stage(m.dyn, false);
+                const ggml_tensor * res2 = stage(m.res2, true);
+                ggml_cuda_op_ssm_conv_update_res(*cuda_ctx, &concat, m.state, &conv, res, m.out, ggml_get_op_params_f32(m.scale, 0), m.norm, m.eps, res2, dyn,
+                        m.head_size, m.kw, m.slot_nb, m.chan_nb, m.seq_nb);
+                return m.last - i;
+            }
             // the next chain right after it, reading nothing this one writes: both in one launch
             int j = m.last + 1;
             while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
                 ++j;
             }
             ggml_cuda_ssm_conv_update_res_match m2;
-            if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CONCAT && ggml_cuda_match_ssm_conv_update_res(cgraph, j, m2) &&
+            if (ggml_inkling2_fusion_on("conv_pair") && j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CONCAT && ggml_cuda_match_ssm_conv_update_res(cgraph, j, m2) &&
+                    !ggml_inkling2_conv_needs_staging(cgraph->nodes[j], m2) &&
                     ggml_cuda_ssm_conv_chains_independent(cgraph->nodes[i], m, cgraph->nodes[j], m2) &&
                     ggml_cuda_fusion_range_ok(cgraph, i, m2.last, { m.out, m2.out })) {
                 const auto chain = [](const ggml_tensor * concat, const ggml_cuda_ssm_conv_update_res_match & mm) {
