@@ -1989,7 +1989,36 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
-        if (dst->type == GGML_TYPE_F16) {
+        // one sequence that owns every used cell, causal, no SWA: a column is kept when its cell is used and not after
+        // the token, the values of the general path without its per-cell sequence and SWA checks (a decode step at
+        // 105k context spent ~275 us here, on the critical path of the step)
+        bool fast = causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !ubatch->is_pos_2d() &&
+            rows == nullptr && !attn_mask.block_uniform && n_stream == 1 && dst->type == GGML_TYPE_F16 && ggml_is_contiguous(dst);
+        const llama_seq_id seq0 = ubatch->seq_id[0][0];
+        for (uint32_t i = 0; fast && i < n_tokens; ++i) {
+            fast = ubatch->seq_id[i][0] == seq0;
+        }
+        if (fast) {
+            const auto & cells = v_cells.at(seq_to_stream[seq0]);
+            fast = n_kv <= (int64_t) cells.size() && cells.only_seq(seq0);
+            if (fast) {
+                const llama_pos * pos = cells.pos_data();
+                const ggml_fp16_t keep = llama_cast<ggml_fp16_t>(0.0f);
+                const ggml_fp16_t drop = llama_cast<ggml_fp16_t>(-INFINITY);
+                ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const llama_pos p1 = ubatch->pos[i];
+                    ggml_fp16_t * row = data + (int64_t) i*n_kv;
+                    for (int64_t j = 0; j < n_kv; ++j) {
+                        const llama_pos p0 = pos[j];
+                        row[j] = p0 != -1 && p0 <= p1 ? keep : drop;
+                    }
+                }
+            }
+        }
+        if (fast) {
+            // done
+        } else if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
@@ -2154,15 +2183,27 @@ bool llama_kv_cache::has_cell_ext() const {
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+    // a host buffer is written in place (a temporary and its copy cost ~280 us per decode step at 105k context)
+    const bool in_place = dst->buffer && ggml_backend_buffer_is_host(dst->buffer) && ggml_is_contiguous(dst);
+    std::vector<int32_t> tmp;
+    if (!in_place) {
+        tmp.resize(n_kv * ubatch->n_tokens);
+    }
+    int32_t * data = in_place ? (int32_t *) dst->data : tmp.data();
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+        GGML_ASSERT(n_kv <= (int64_t) cells.size());
+        const llama_pos * pos = cells.pos_data();
+        const int64_t     p1  = ubatch->pos[i];
+        int32_t         * row = data + i*n_kv;
         for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+            const int64_t distance = pos[j] == -1 ? -1 : p1 - pos[j];
+            row[j] = distance >= 0 && distance < extent ? distance : extent;
         }
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    if (!in_place) {
+        ggml_backend_tensor_set(dst, tmp.data(), 0, ggml_nbytes(dst));
+    }
 }
 
 // tail >= 0: one more value per stream after the positions (ggml_flash_attn_ext_add_positional_bias reads it as the window)
