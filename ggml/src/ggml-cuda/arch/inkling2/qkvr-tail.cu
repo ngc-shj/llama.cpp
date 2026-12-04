@@ -11,6 +11,7 @@ struct qkvr_l2_task {
     const char * w; int64_t w_nb1, w_ne1;
     char * out;     int64_t o_nb1, o_nb2;
     int ne0; int64_t ne1, ne2; float eps;
+    const float * scale;  // per i2 after the norm, or nullptr
     int blocks;
 };
 
@@ -41,7 +42,8 @@ static __device__ void qkvr_l2(const qkvr_l2_task & t, int b) {
     sq = warp_reduce_sum(sq);
     const float s = rsqrtf(fmaxf(sq, t.eps*t.eps));
     for (int i = lane; i < t.ne0; i += WARP_SIZE) {
-        o[i] = xr[i]*wr[i]*s;
+        const float y = xr[i]*wr[i]*s;
+        o[i] = t.scale ? y*t.scale[i2] : y;
     }
 }
 
@@ -64,11 +66,12 @@ static __global__ void qkvr_tail_kernel(const qkvr_l2_task q, const qkvr_rows_ta
     qkvr_l2(r, b);
 }
 
-static qkvr_l2_task make_l2(const ggml_tensor * x, const ggml_tensor * w, float eps, ggml_tensor * out) {
+static qkvr_l2_task make_l2(const ggml_tensor * x, const ggml_tensor * w, float eps, const ggml_tensor * scale, ggml_tensor * out) {
     GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32);
     GGML_ASSERT(x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) && out->nb[0] == sizeof(float) && out->ne[3] == 1);
     qkvr_l2_task t = { (const char *) x->data, x->nb[1], x->nb[2], (const char *) w->data, w->nb[1], w->ne[1],
-                       (char *) out->data, out->nb[1], out->nb[2], (int) out->ne[0], out->ne[1], out->ne[2], eps, 0 };
+                       (char *) out->data, out->nb[1], out->nb[2], (int) out->ne[0], out->ne[1], out->ne[2], eps,
+                       scale ? (const float *) scale->data : nullptr, 0 };
     t.blocks = (int) ((out->ne[1]*out->ne[2] + QKVR_WARPS - 1)/QKVR_WARPS);
     return t;
 }
@@ -85,13 +88,13 @@ static qkvr_rows_task make_rows(const ggml_tensor * set_rows) {
 }
 
 void ggml_cuda_op_qkvr_tail(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * qx, const ggml_tensor * qw, float q_eps, ggml_tensor * q_out,
+        const ggml_tensor * qx, const ggml_tensor * qw, float q_eps, const ggml_tensor * q_scale, ggml_tensor * q_out,
         ggml_tensor * k_set, ggml_tensor * v_set,
-        const ggml_tensor * rx, const ggml_tensor * rw, float r_eps, ggml_tensor * r_out) {
-    const qkvr_l2_task   q = make_l2(qx, qw, q_eps, q_out);
+        const ggml_tensor * rx, const ggml_tensor * rw, float r_eps, const ggml_tensor * r_scale, ggml_tensor * r_out) {
+    const qkvr_l2_task   q = make_l2(qx, qw, q_eps, q_scale, q_out);
     const qkvr_rows_task k = make_rows(k_set);
     const qkvr_rows_task v = make_rows(v_set);
-    const qkvr_l2_task   r = make_l2(rx, rw, r_eps, r_out);
+    const qkvr_l2_task   r = make_l2(rx, rw, r_eps, r_scale, r_out);
     const int blocks = q.blocks + k.blocks + v.blocks + r.blocks;
     qkvr_tail_kernel<<<blocks, QKVR_THREADS, 0, ctx.stream()>>>(q, k, v, r);
 }

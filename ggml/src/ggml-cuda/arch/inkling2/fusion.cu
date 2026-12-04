@@ -982,18 +982,44 @@ static bool ggml_cuda_match_rel_bias_mask_direct(const ggml_cgraph * cgraph, int
     return true;
 }
 
-// mul -> l2_norm (q), set_rows (k), set_rows (v), mul -> l2_norm (r), views between: four independent tasks
-static bool ggml_cuda_match_qkvr_tail(const ggml_cgraph * cgraph, int i, int idx[4]) {
+// mul -> l2_norm (q), set_rows (k), set_rows (v), mul -> l2_norm (r), views between: four independent tasks; each l2_norm
+// may be followed by a per-token scale (the attention temperature of a full-attention layer), mul(y, s) with s [1, 1, n]
+static bool ggml_cuda_match_qkvr_tail(const ggml_cgraph * cgraph, int i, int idx[4], int l2[2], const ggml_tensor * scale[2]) {
     auto next = [cgraph](int j) {
         for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
         return j;
+    };
+    // a scale of the l2_norm at j: the next node when it multiplies the norm (its only use) by a [1, 1, n] F32 tensor
+    auto scaled = [&](int j, int & last) -> const ggml_tensor * {
+        const int m = next(j);
+        if (m >= cgraph->n_nodes) {
+            return nullptr;
+        }
+        const ggml_tensor * y   = cgraph->nodes[j];
+        const ggml_tensor * mul = cgraph->nodes[m];
+        const ggml_tensor * sc  = mul->src[1];
+        if (mul->op != GGML_OP_MUL || mul->src[0] != y || !ggml_node_has_n_uses(cgraph, j, 1) || mul->type != GGML_TYPE_F32 ||
+                sc->type != GGML_TYPE_F32 || sc->ne[0] != 1 || sc->ne[1] != 1 || sc->ne[2] != y->ne[2] || sc->ne[3] != 1 ||
+                !ggml_is_contiguous(sc) || !ggml_are_same_shape(mul, y) || !ggml_is_contiguous_rows(mul) || y->ne[3] != 1) {
+            return nullptr;
+        }
+        last = m;
+        return sc;
     };
     int q_last = -1, r_last = -1;
     if (!ggml_cuda_match_mul_l2_norm(cgraph, i, q_last)) {
         return false;
     }
+    l2[0] = q_last;
+    scale[0] = scaled(q_last, q_last);
     const int i_k = next(q_last), i_v = next(i_k), i_r = next(i_v);
     if (i_r >= cgraph->n_nodes || !ggml_cuda_match_mul_l2_norm(cgraph, i_r, r_last)) {
+        return false;
+    }
+    l2[1] = r_last;
+    scale[1] = scaled(r_last, r_last);
+    // both or neither: a pass scales q and r alike
+    if ((scale[0] == nullptr) != (scale[1] == nullptr)) {
         return false;
     }
     const ggml_tensor * ks = cgraph->nodes[i_k];
@@ -1010,13 +1036,13 @@ static bool ggml_cuda_match_qkvr_tail(const ggml_cgraph * cgraph, int i, int idx
     const ggml_tensor * q_out = cgraph->nodes[q_last];
     const ggml_tensor * r_out = cgraph->nodes[r_last];
     const ggml_tensor * outs[2] = { q_out, r_out };
-    const ggml_tensor * ins[4]  = { cgraph->nodes[i]->src[0], cgraph->nodes[i_r]->src[0], ks->src[0], vs->src[0] };
+    const ggml_tensor * ins[6]  = { cgraph->nodes[i]->src[0], cgraph->nodes[i_r]->src[0], ks->src[0], vs->src[0], scale[0], scale[1] };
     for (int a = 0; a < 2; ++a) {
-        for (int b = 0; b < 4; ++b) {
+        for (int b = 0; b < 6; ++b) {
             if (b == a) {
                 continue; // each l2 task may run in place on its own input, checked by its matcher
             }
-            if (ins[b]->buffer && ggml_cuda_tensors_overlap(outs[a], ins[b])) {
+            if (ins[b] && ins[b]->buffer && ggml_cuda_tensors_overlap(outs[a], ins[b])) {
                 return false;
             }
         }
@@ -1417,15 +1443,16 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL) {
-        int t[4];
-        if (ggml_inkling2_fusion_on("qkvr_tail") && ggml_cuda_match_qkvr_tail(cgraph, i, t) && ggml_cuda_fusion_range_ok(cgraph, i, t[3],
+        int t[4], l2[2];
+        const ggml_tensor * sc[2] = { nullptr, nullptr };
+        if (ggml_inkling2_fusion_on("qkvr_tail") && ggml_cuda_match_qkvr_tail(cgraph, i, t, l2, sc) && ggml_cuda_fusion_range_ok(cgraph, i, t[3],
                     { cgraph->nodes[t[0]], cgraph->nodes[t[1]], cgraph->nodes[t[2]], cgraph->nodes[t[3]] })) {
-            ggml_tensor * q = cgraph->nodes[t[0]];
-            ggml_tensor * r = cgraph->nodes[t[3]];
-            const ggml_tensor * rm = r->src[0];
-            ggml_cuda_op_qkvr_tail(*cuda_ctx, node->src[0], node->src[1], ggml_get_op_params_f32(q, 0), q,
+            const ggml_tensor * ql = cgraph->nodes[l2[0]];
+            const ggml_tensor * rl = cgraph->nodes[l2[1]];
+            const ggml_tensor * rm = rl->src[0];
+            ggml_cuda_op_qkvr_tail(*cuda_ctx, node->src[0], node->src[1], ggml_get_op_params_f32(ql, 0), sc[0], cgraph->nodes[t[0]],
                     cgraph->nodes[t[1]], cgraph->nodes[t[2]],
-                    rm->src[0], rm->src[1], ggml_get_op_params_f32(r, 0), r);
+                    rm->src[0], rm->src[1], ggml_get_op_params_f32(rl, 0), sc[1], cgraph->nodes[t[3]]);
             return t[3] - i;
         }
     }
