@@ -78,6 +78,8 @@ struct fattn_bias {
     const int32_t * idx          = nullptr; // at the first query of the sequence
     int64_t         table_stride = 0;       // bytes per query
     int64_t         idx_stride   = 0;       // indices per query
+    int64_t         head_stride  = 0;       // bytes per Q head of the table
+    int32_t         n_head_tile  = 1;       // the Q heads of the tile (ncols2 > 1: fewer than ncols2 in the last tile of a group)
     int32_t         n_kv         = 0;       // > 0: idx holds the key then the query positions of the sequence
     int32_t         n_bins       = 0;
     int32_t         n_swa        = -1;      // >= 0: the mask from the positions (causal, empty, window of n_swa if > 0)
@@ -1696,7 +1698,7 @@ void launch_fattn(
     // the stream-k range of each tile (a SWA layer sees a fraction of its cache)
     const bool mask_tiles = !no_mask_tiles && !pos_tiles && stream_k && !use_sparse && bias_indexed &&
         mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && uintptr_t(mask->data) % 16 == 0 && mask->nb[1] % 16 == 0 &&
-        mask->nb[3] % 16 == 0 && Q->ne[1] <= ncols1;
+        mask->nb[3] % 16 == 0 && Q->ne[1] <= 16;
     int * tiles = nullptr;
     if (mask_tiles) {
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);

@@ -280,9 +280,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head
-    // an indexed bias differs per Q head, it is not shared either
+    // an indexed bias differs per Q head: the kernel gathers it per column, only for the dense indices of a few queries
+    // GGML_CUDA_FA_NO_GQA_BIAS turns it off (A/B)
+    static const bool no_gqa_bias = getenv("GGML_CUDA_FA_NO_GQA_BIAS") != nullptr;
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
-        !ggml_flash_attn_ext_has_indexed_bias(KQV);
+        (!ggml_flash_attn_ext_has_indexed_bias(KQV) || (!no_gqa_bias && ggml_get_op_params_i32(KQV, 5) == 1 && Q->ne[1] <= 4));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
