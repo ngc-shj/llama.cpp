@@ -786,29 +786,37 @@ static bool ggml_cuda_try_mmid_situ(ggml_backend_cuda_context * cuda_ctx, const 
     return true;
 }
 
-// mul_mat(w, r) -> sub(., sinks) -> cpy(F16), see ggml_cuda_op_rel_bias_table_f16
+// mul_mat(w, r) -> sub(., sinks) [-> cpy(F16)], see ggml_cuda_op_rel_bias_table
 static bool ggml_cuda_match_rel_bias_table(const ggml_cgraph * cgraph, int i, int & last) {
     auto next = [cgraph](int j) {
         for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
         return j;
     };
-    const int i_sub = next(i), i_cpy = next(i_sub);
-    if (i_cpy >= cgraph->n_nodes) {
+    const int i_sub = next(i), i_cpy = i_sub < cgraph->n_nodes ? next(i_sub) : cgraph->n_nodes;
+    if (i_sub >= cgraph->n_nodes) {
         return false;
     }
-    const ggml_tensor * mm = cgraph->nodes[i], * sub = cgraph->nodes[i_sub], * cpy = cgraph->nodes[i_cpy];
+    const ggml_tensor * mm = cgraph->nodes[i], * sub = cgraph->nodes[i_sub];
     const ggml_tensor * w = mm->src[0], * r = mm->src[1];
-    if (mm->op != GGML_OP_MUL_MAT || sub->op != GGML_OP_SUB || cpy->op != GGML_OP_CPY ||
-            sub->src[0] != mm || cpy->src[0] != sub || cpy->type != GGML_TYPE_F16 || !ggml_is_contiguous(cpy) ||
+    // the F16 table of a prefill ends in a cpy; the F32 table of a verify is the sub itself (a few columns: the dot of
+    // mul_mat_f32_short_k, so the same values)
+    const bool f16 = i_cpy < cgraph->n_nodes && cgraph->nodes[i_cpy]->op == GGML_OP_CPY && cgraph->nodes[i_cpy]->src[0] == sub &&
+        ggml_node_has_n_uses(cgraph, i_sub, 1);
+    const ggml_tensor * cpy = f16 ? cgraph->nodes[i_cpy] : sub;
+    if (!f16 && (sub->type != GGML_TYPE_F32 || r->ne[1]*r->ne[2] > 256)) {
+        return false;
+    }
+    if (mm->op != GGML_OP_MUL_MAT || sub->op != GGML_OP_SUB ||
+            sub->src[0] != mm || (f16 && cpy->type != GGML_TYPE_F16) || !ggml_is_contiguous(cpy) ||
             !ggml_are_same_shape(cpy, mm) || w->type != GGML_TYPE_F32 || w->ne[0] != 16 || !ggml_is_contiguous(w) ||
             w->ne[2] != 1 || w->ne[3] != 1 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[3] != 1 ||
             sub->src[1]->type != GGML_TYPE_F32 || sub->src[1]->ne[0] != 1 || sub->src[1]->ne[1] != r->ne[1] ||
             sub->src[1]->ne[2] != r->ne[2] || sub->src[1]->ne[3] != 1 ||
-            !ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i_sub, 1)) {
+            !ggml_node_has_n_uses(cgraph, i, 1)) {
         return false;
     }
     // r and the sinks may share memory with the output (both are dead after the sub): the op reads copies then
-    last = i_cpy;
+    last = f16 ? i_cpy : i_sub;
     return true;
 }
 
@@ -1492,7 +1500,8 @@ int ggml_cuda_fusion_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_MUL_MAT) {
         int last;
         if (ggml_inkling2_fusion_on("rel_table") && ggml_cuda_match_rel_bias_table(cgraph, i, last) && ggml_cuda_fusion_range_ok(cgraph, i, last, { cgraph->nodes[last] })) {
-            ggml_cuda_op_rel_bias_table_f16(*cuda_ctx, node->src[0], node->src[1], cgraph->nodes[last]->src[0]->src[1], cgraph->nodes[last]);
+            const ggml_tensor * sub = cgraph->nodes[last]->op == GGML_OP_SUB ? cgraph->nodes[last] : cgraph->nodes[last]->src[0];
+            ggml_cuda_op_rel_bias_table(*cuda_ctx, node->src[0], node->src[1], sub->src[1], cgraph->nodes[last]);
             return last - i;
         }
     }
