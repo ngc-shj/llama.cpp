@@ -16446,6 +16446,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // the flash attention of an Inkling 2 verify: 4 queries, 24 Q heads on 8 K/V heads, with and without the indexed bias
+    for (int64_t kv : {512, 3072, 106496}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, 4, 1, 1032, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 4, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));

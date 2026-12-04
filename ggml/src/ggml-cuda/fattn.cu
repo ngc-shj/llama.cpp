@@ -700,6 +700,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    // the MMA kernel pipelines its K/V loads with one Q head per block too in this fork (the indexed bias needs it), which
+    // reads K/V in whole FATTN_KQ_STRIDE blocks of 16-byte aligned rows without bounds checks: upstream sends the calls
+    // that do not have them (an unpadded KV cache, misaligned views) to that kernel, here they go to the tile kernel
+    bool mma_pipeline_ok = n_kv % FATTN_KQ_STRIDE == 0;
+    for (const ggml_tensor * t : {Q, K, V, mask}) {
+        if (t == nullptr || ggml_is_quantized(t->type)) {
+            continue;
+        }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                mma_pipeline_ok = false;
+                break;
+            }
+        }
+    }
+
     const int cc = ggml_cuda_info().devices[device].cc;
 
     switch (K->ne[0]) {
@@ -835,7 +851,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
-        return BEST_FATTN_KERNEL_MMA_F16;
+        return mma_pipeline_ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
     }
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
