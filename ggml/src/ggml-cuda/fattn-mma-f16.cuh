@@ -461,6 +461,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
             if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
                 break;
             }
+            if (j0 + j_sram >= (int) ne01.z) {
+                // a padding column (fewer queries than ncols1): its result is never written, so it needs no gathered
+                // bias; zero keeps its softmax finite
+#pragma unroll
+                for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+                    tile_mask[j_sram*(nbatch_fa + 8) + i0 + threadIdx.x] = __float2half(0.0f);
+                }
+                continue;
+            }
             const char    * tb = bias.table + int64_t(j_vram)*bias.table_stride;
             const int32_t * ix = bias.n_kv > 0 ? bias.idx : bias.idx + int64_t(j_vram)*bias.idx_stride;
             const int32_t qpos = bias.n_kv > 0 ? bias.idx[bias.n_kv + j_vram] : 0;
