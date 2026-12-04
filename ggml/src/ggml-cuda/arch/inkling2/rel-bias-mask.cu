@@ -1,5 +1,6 @@
 #include "rel-bias-mask.cuh"
 #include "../../cpy.cuh"
+#include "../../convert.cuh"
 
 // the attention mask with a relative-position bias gathered from a per-query table, in F16:
 //   out[kv, t, h, s] = mask[kv, t, s] + table[idx[kv, q], h, q] - sinks[h, q]      q = s*n_t + t
@@ -88,17 +89,19 @@ void ggml_cuda_op_rel_bias_mask(ggml_backend_cuda_context & ctx,
 #define REL_BIAS_TABLE_N_REL 16
 #define REL_BIAS_TABLE_COLS  32
 
-// one thread per bin with its w column in registers, a block of columns (head, token) with r and the sink in shared memory
-static __global__ void rel_bias_table_f16(
+// one thread per bin with its w column in registers, a block of columns (head, token) with r and the sink in shared memory;
+// F16 (the positional bias of a prefill) or F32 (the indexed bias of a verify), the dot in the order of mul_mat_f32_short_k
+template <typename T, int COLS>
+static __global__ void rel_bias_table_k(
         const float * __restrict__ w,
         const char * __restrict__ r, const int64_t r_nb1, const int64_t r_nb2,
         const char * __restrict__ sinks, const int64_t s_nb1, const int64_t s_nb2,
-        half * __restrict__ out, const int n_bins, const int n_head, const int64_t n_cols) {
+        T * __restrict__ out, const int n_bins, const int n_head, const int64_t n_cols) {
     constexpr int NR = REL_BIAS_TABLE_N_REL;
-    __shared__ float rs[REL_BIAS_TABLE_COLS][NR + 1];
+    __shared__ float rs[COLS][NR + 1];
 
-    const int64_t col0 = int64_t(blockIdx.y)*REL_BIAS_TABLE_COLS;
-    for (int e = threadIdx.x; e < REL_BIAS_TABLE_COLS*(NR + 1); e += blockDim.x) {
+    const int64_t col0 = int64_t(blockIdx.y)*COLS;
+    for (int e = threadIdx.x; e < COLS*(NR + 1); e += blockDim.x) {
         const int     jc  = e / (NR + 1);
         const int     c   = e % (NR + 1);
         const int64_t col = col0 + jc;
@@ -121,20 +124,20 @@ static __global__ void rel_bias_table_f16(
     for (int c = 0; c < NR; ++c) {
         wr[c] = w[int64_t(bin)*NR + c];
     }
-    for (int jc = 0; jc < REL_BIAS_TABLE_COLS && col0 + jc < n_cols; ++jc) {
+    for (int jc = 0; jc < COLS && col0 + jc < n_cols; ++jc) {
         float dot = 0.0f;
 #pragma unroll
         for (int c = 0; c < NR; ++c) {
             dot += wr[c]*rs[jc][c];
         }
-        out[(col0 + jc)*n_bins + bin] = __float2half(dot - rs[jc][NR]);
+        out[(col0 + jc)*n_bins + bin] = ggml_cuda_cast<T>(dot - rs[jc][NR]);
     }
 }
 
-void ggml_cuda_op_rel_bias_table_f16(ggml_backend_cuda_context & ctx,
+void ggml_cuda_op_rel_bias_table(ggml_backend_cuda_context & ctx,
         const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * sinks, ggml_tensor * out) {
     GGML_ASSERT(w->ne[0] == REL_BIAS_TABLE_N_REL && ggml_is_contiguous(w) && r->nb[0] == sizeof(float));
-    GGML_ASSERT(out->type == GGML_TYPE_F16 && ggml_is_contiguous(out));
+    GGML_ASSERT((out->type == GGML_TYPE_F16 || out->type == GGML_TYPE_F32) && ggml_is_contiguous(out));
     const int     n_bins = (int) w->ne[1];
     const int     n_head = (int) r->ne[1];
     const int64_t n_cols = r->ne[1]*r->ne[2];
@@ -157,9 +160,19 @@ void ggml_cuda_op_rel_bias_table_f16(ggml_backend_cuda_context & ctx,
         s_data = s_copy.get();
     }
 
-    const dim3 blocks((n_bins + 127)/128, (n_cols + REL_BIAS_TABLE_COLS - 1)/REL_BIAS_TABLE_COLS, 1);
-    rel_bias_table_f16<<<blocks, 128, 0, ctx.stream()>>>(
-        (const float *) w->data, r_data, r->nb[1], r->nb[2],
-        s_data, sinks->nb[1], sinks->nb[2],
-        (half *) out->data, n_bins, n_head, n_cols);
+    if (out->type == GGML_TYPE_F16) {
+        const dim3 blocks((n_bins + 127)/128, (n_cols + REL_BIAS_TABLE_COLS - 1)/REL_BIAS_TABLE_COLS, 1);
+        rel_bias_table_k<half, REL_BIAS_TABLE_COLS><<<blocks, 128, 0, ctx.stream()>>>(
+            (const float *) w->data, r_data, r->nb[1], r->nb[2],
+            s_data, sinks->nb[1], sinks->nb[2],
+            (half *) out->data, n_bins, n_head, n_cols);
+    } else {
+        // a verify: few columns, more blocks of fewer columns
+        constexpr int cols = 4;
+        const dim3 blocks((n_bins + 127)/128, (n_cols + cols - 1)/cols, 1);
+        rel_bias_table_k<float, cols><<<blocks, 128, 0, ctx.stream()>>>(
+            (const float *) w->data, r_data, r->nb[1], r->nb[2],
+            s_data, sinks->nb[1], sinks->nb[2],
+            (float *) out->data, n_bins, n_head, n_cols);
+    }
 }
