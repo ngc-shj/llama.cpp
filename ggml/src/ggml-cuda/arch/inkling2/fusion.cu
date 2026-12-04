@@ -1110,6 +1110,17 @@ static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, con
 
     int j = i + 1;
     for (; j < cgraph->n_nodes && cgraph->nodes[j]->op != GGML_OP_MUL_MAT_ID; ++j) {}
+    // a graph without a MoE (the dense draft): the weights from this attention to the next one. Besides the bytes, the
+    // side stream keeps the chain from stalling every 16 kernels on this platform (see ~/work/gapbench)
+    // GGML_INKLING_NO_DENSE_L2_PREFETCH turns it off (A/B)
+    static const bool dense_prefetch = getenv("GGML_INKLING_NO_DENSE_L2_PREFETCH") == nullptr;
+    const bool no_moe = j >= cgraph->n_nodes;
+    if (no_moe) {
+        if (!dense_prefetch) {
+            return;
+        }
+        j = i;
+    }
     ggml_cuda_l2_ranges r;
     int64_t total = 0;
     bool next_attn = false;
@@ -1117,6 +1128,9 @@ static void ggml_cuda_l2_prefetch_next_pass(ggml_backend_cuda_context & ctx, con
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_FLASH_ATTN_EXT) {
             next_attn = true;
+            if (no_moe) {
+                break;
+            }
         } else if (n->op == GGML_OP_MUL_MAT_ID && next_attn) {
             break;
         }
