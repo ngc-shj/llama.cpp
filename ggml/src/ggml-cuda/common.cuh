@@ -1595,6 +1595,20 @@ struct ggml_backend_cuda_context {
         uint64_t            epoch = 0;
     } mmvq_q8;
     void * mmvq_q8_buf = nullptr;
+    // the K/V tile lists of flash attention made from a mask in this graph, see launch_fattn
+    static constexpr size_t fa_tiles_slot = 1u << 14;
+    struct {
+        const ggml_tensor * mask = nullptr;
+        const void * data = nullptr;
+        int64_t      n_q = 0, n_kv = 0;
+        int          ncols1 = 0;
+        int64_t      ne3 = 0;
+        size_t       nb1 = 0, nb3 = 0;
+        uint64_t     epoch = 0;
+        uint64_t     used = 0;
+    } fa_tiles[2];
+    uint64_t fa_tiles_clock = 0;
+    int * fa_tiles_buf = nullptr;
     // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
     const ggml_tensor * mmvq_node_src1 = nullptr;
     // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile

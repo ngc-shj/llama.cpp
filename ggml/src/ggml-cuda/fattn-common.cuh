@@ -1186,6 +1186,72 @@ static __global__ void flash_attn_pos_to_tiles(const int32_t * __restrict__ pos,
     }
 }
 
+// the list of flash_attn_pos_to_tiles from the mask tensor (a few queries, the mask not from positions): for query tile jt
+// the FATTN_KQ_STRIDE blocks of keys not all -inf for one of its queries, then the others; KV_max[t] the number of the
+// first ones times FATTN_KQ_STRIDE
+template <int ncols1>
+static __global__ void flash_attn_mask_to_tiles(const half * __restrict__ mask, const int64_t s31, const int64_t s33, const int n_q,
+        int * __restrict__ KV_max, const int n_blk) {
+    extern __shared__ int vis[];
+    const int jt = blockIdx.x, sequence = blockIdx.y;
+    mask += sequence*s33;
+    const int j_end = min(n_q, (jt + 1)*ncols1);
+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE, n_warps = blockDim.x / WARP_SIZE;
+    // a warp per block of keys, a lane per 8 keys of each query: independent 16-byte loads, four blocks of keys at a time
+    static_assert(FATTN_KQ_STRIDE == 8*WARP_SIZE, "bad FATTN_KQ_STRIDE");
+    constexpr int nb = 4;
+    for (int b0 = warp; b0 < n_blk; b0 += nb*n_warps) {
+        bool any[nb] = {};
+#pragma unroll
+        for (int r = 0; r < nb; ++r) {
+            const int b = b0 + r*n_warps;
+#pragma unroll
+            for (int j = 0; j < ncols1; ++j) {
+                if (b < n_blk && jt*ncols1 + j < j_end) {
+                    const uint4 v = *(const uint4 *) (mask + (jt*ncols1 + j)*s31 + b*FATTN_KQ_STRIDE + 8*lane);
+                    // -inf is 0xFC00 in F16; anything else (NaN too) may be seen
+                    any[r] |= v.x != 0xFC00FC00u || v.y != 0xFC00FC00u || v.z != 0xFC00FC00u || v.w != 0xFC00FC00u;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < nb; ++r) {
+            const bool seen = __any_sync(0xffffffff, any[r]);
+            if (lane == 0 && b0 + r*n_warps < n_blk) {
+                vis[b0 + r*n_warps] = seen;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        // the visible blocks in order, then the others: compacted by the first warp, 32 at a time
+        const int t = sequence*gridDim.x + jt;
+        int * list = KV_max + gridDim.x*gridDim.y + int64_t(t)*n_blk;
+        const unsigned lt = (1u << lane) - 1;
+        int n = 0;
+        for (int c = 0; c < n_blk; c += WARP_SIZE) {
+            const bool v = c + lane < n_blk && vis[c + lane];
+            const unsigned m = __ballot_sync(0xffffffff, v);
+            if (v) {
+                list[n + __popc(m & lt)] = c + lane;
+            }
+            n += __popc(m);
+        }
+        int m_n = n;
+        for (int c = 0; c < n_blk; c += WARP_SIZE) {
+            const bool v = c + lane < n_blk && !vis[c + lane];
+            const unsigned m = __ballot_sync(0xffffffff, v);
+            if (v) {
+                list[m_n + __popc(m & lt)] = c + lane;
+            }
+            m_n += __popc(m);
+        }
+        if (lane == 0) {
+            KV_max[t] = n*FATTN_KQ_STRIDE;
+        }
+    }
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
@@ -1624,7 +1690,59 @@ void launch_fattn(
     // with the mask from the positions each query tile gets the list of the K/V blocks it sees (the window of a SWA layer
     // is a fraction of its cache, and the cells of a ring are not in position order): KV_max holds the length of the list
     const bool pos_tiles = pos_mask && !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0;
-    if (pos_tiles) {
+    // GGML_CUDA_FA_NO_MASK_TILES turns it off (A/B)
+    static const bool no_mask_tiles = getenv("GGML_CUDA_FA_NO_MASK_TILES") != nullptr;
+    // the indexed bias of a few queries with the mask tensor: the list of the K/V blocks with a key not masked, spread over
+    // the stream-k range of each tile (a SWA layer sees a fraction of its cache)
+    const bool mask_tiles = !no_mask_tiles && !pos_tiles && stream_k && !use_sparse && bias_indexed &&
+        mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && uintptr_t(mask->data) % 16 == 0 && mask->nb[1] % 16 == 0 &&
+        mask->nb[3] % 16 == 0 && Q->ne[1] <= ncols1;
+    int * tiles = nullptr;
+    if (mask_tiles) {
+        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        const int  n_blk = n_kv_cols / FATTN_KQ_STRIDE;
+        const size_t n_tiles = size_t(blocks_num_KV_max.x*blocks_num_KV_max.y)*(1 + n_blk);
+        // the layers of a graph share their masks: the first layer with a mask makes the list into a slot of the context,
+        // the others take it from there (two slots: the full and the SWA mask alternate); the slots are allocated once
+        bool shared = ctx.curr_stream_no == 0 && n_tiles <= ggml_backend_cuda_context::fa_tiles_slot;
+        if (shared && ctx.fa_tiles_buf == nullptr) {
+            // under a capture: cudaMalloc is not a stream operation, allowed with the thread in relaxed capture mode
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+            const cudaError_t err = cudaMalloc(&ctx.fa_tiles_buf, 2*ggml_backend_cuda_context::fa_tiles_slot*sizeof(int));
+            CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                ctx.fa_tiles_buf = nullptr;
+            }
+            shared = ctx.fa_tiles_buf != nullptr;
+        }
+        int slot = -1;
+        if (shared) {
+            for (int i = 0; i < 2 && slot < 0; ++i) {
+                const auto & c = ctx.fa_tiles[i];
+                if (c.epoch == ctx.graph_epoch && c.mask == mask && c.data == mask->data && c.n_q == Q->ne[1] && c.n_kv == n_kv_cols &&
+                        c.ncols1 == ncols1 && c.ne3 == Q->ne[3] && c.nb1 == mask->nb[1] && c.nb3 == mask->nb[3]) {
+                    slot = i;
+                }
+            }
+        }
+        if (slot >= 0) {
+            tiles = ctx.fa_tiles_buf + slot*ggml_backend_cuda_context::fa_tiles_slot;
+            ctx.fa_tiles[slot].used = ++ctx.fa_tiles_clock;
+        } else {
+            if (shared) {
+                slot = ctx.fa_tiles[0].used <= ctx.fa_tiles[1].used ? 0 : 1;
+                tiles = ctx.fa_tiles_buf + slot*ggml_backend_cuda_context::fa_tiles_slot;
+                ctx.fa_tiles[slot] = { mask, mask->data, Q->ne[1], n_kv_cols, ncols1, Q->ne[3], mask->nb[1], mask->nb[3], ctx.graph_epoch, ++ctx.fa_tiles_clock };
+            } else {
+                tiles = KV_max.alloc(n_tiles);
+            }
+            flash_attn_mask_to_tiles<ncols1><<<blocks_num_KV_max, WARP_SIZE*std::min(n_blk, 32), n_blk*sizeof(int), main_stream>>>(
+                (const half *) mask->data, mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(Q->ne[1]), tiles, n_blk);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (pos_tiles) {
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const int  n_blk = n_kv_cols / FATTN_KQ_STRIDE;
         KV_max.alloc(size_t(blocks_num_KV_max.x*blocks_num_KV_max.y)*(1 + n_blk) + size_t(Q->ne[3])*(n_kv_cols/FATTN_BIAS_SEG_KEYS));
@@ -1780,7 +1898,7 @@ void launch_fattn(
         const ggml_tensor * idx   = KQV->src[7];
         bias_arg = {(const float *) table->data, (const int32_t *) idx->data, table->ne[0], idx->ne[0], table->ne[0]*table->ne[1]};
         bias_arg.n_kv     = ggml_flash_attn_ext_bias_is_positional(KQV) ? int32_t(KQV->src[3]->ne[0]) : 0;
-        bias_arg.pos_mask = (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0);
+        bias_arg.pos_mask = (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0) | (mask_tiles ? 8 : 0);
     }
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
@@ -1790,7 +1908,7 @@ void launch_fattn(
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        tiles ? tiles : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
