@@ -3580,8 +3580,9 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE");
-        // 2048: a verify graph of ~11k nodes in ~6 chunks; 512 cut it into ~21, each boundary ~26 us of GPU idle here
-        return env != nullptr ? atoi(env) : 2048;
+        // 8192: a verify graph of ~11k nodes in 2 chunks; each boundary costs ~20-30 us of GPU idle here (2048: ~6 chunks,
+        // 512: ~21); without a tracer 8192 gives -0.06 ms per short-context verify step and -0.1 ms at 105k against 2048
+        return env != nullptr ? atoi(env) : 8192;
     }();
     return chunk_size;
 }
