@@ -313,6 +313,185 @@ static __global__ void __launch_bounds__(DEPTH_MIX2_THREADS) depth_mix2_f32(
     }
 }
 
+// the same with the row of a thread held in registers (n up to DEPTH_MIX2R_ITERS*4*256): one block per token is a
+// chain of reductions, so every load is issued once, up front, instead of once per pass; the sums keep the order of
+// depth_mix2_f32 (per thread over i, then the warp butterfly, then the warps in order), so both round alike
+static constexpr int DEPTH_MIX2R_ITERS = 3;
+template <int NB1, int NQ>
+static __global__ void __launch_bounds__(DEPTH_MIX2_THREADS) depth_mix2r_f32(
+        const float * __restrict__ x, const float eps, float * __restrict__ xn_out, const float * __restrict__ xn_in,
+        const int64_t x_nbt, const int64_t xn_out_nbt, const int64_t xn_in_nbt,
+        const char * __restrict__ stack, const int64_t stack_nb1, const int64_t stack_nb2,
+        const char * __restrict__ q, const int64_t q_nb1, const float scale,
+        char * __restrict__ out, const int64_t out_nb1, const int64_t out_nb2, const int n,
+        const float * __restrict__ nw, const float neps, float * __restrict__ nout, const int64_t nout_nbt) {
+    constexpr int NB = NB1 - 1, ND = NB1*NQ, NW = DEPTH_MIX2_THREADS/WARP_SIZE, IT = DEPTH_MIX2R_ITERS;
+    __shared__ float red[NW][ND + 1];
+    __shared__ float p[ND];
+    const int64_t t = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int n4 = n/4;
+    stack += t*stack_nb2;
+    out   += t*out_nb2;
+    const float4 * xr = (const float4 *) (xn_in ? (const char *) xn_in + t*xn_in_nbt : (const char *) x + t*x_nbt);
+    float4 * xo = xn_out ? (float4 *) ((char *) xn_out + t*xn_out_nbt) : nullptr;
+
+    float4 cv[IT][NB1], qv[IT][NQ];
+#pragma unroll
+    for (int u = 0; u < IT; ++u) {
+        const int i = tid + u*DEPTH_MIX2_THREADS;
+        if (i < n4) {
+#pragma unroll
+            for (int iq = 0; iq < NQ; ++iq) {
+                qv[u][iq] = ((const float4 *) (q + iq*q_nb1))[i];
+            }
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                cv[u][b] = ((const float4 *) (stack + b*stack_nb1))[i];
+            }
+            cv[u][NB] = xr[i];
+        }
+    }
+
+    float rs = 1.0f;
+    if (!xn_in) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int u = 0; u < IT; ++u) {
+            if (tid + u*DEPTH_MIX2_THREADS < n4) {
+                const float4 v = cv[u][NB];
+                ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            }
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) {
+            red[warp][0] = ss;
+        }
+        __syncthreads();
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            tot += red[w][0];
+        }
+        rs = rsqrtf(tot/n + eps);
+        __syncthreads();
+    }
+
+    float part[NB1][NQ] = {};
+#pragma unroll
+    for (int u = 0; u < IT; ++u) {
+        const int i = tid + u*DEPTH_MIX2_THREADS;
+        if (i < n4) {
+            float4 & c = cv[u][NB];
+            c.x *= rs; c.y *= rs; c.z *= rs; c.w *= rs;
+            if (xo) {
+                xo[i] = c;
+            }
+#pragma unroll
+            for (int b = 0; b < NB1; ++b) {
+                const float4 cb = cv[u][b];
+#pragma unroll
+                for (int iq = 0; iq < NQ; ++iq) {
+                    part[b][iq] += cb.x*qv[u][iq].x + cb.y*qv[u][iq].y + cb.z*qv[u][iq].z + cb.w*qv[u][iq].w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < NB1; ++b) {
+#pragma unroll
+        for (int iq = 0; iq < NQ; ++iq) {
+            const float v = warp_reduce_sum(part[b][iq]);
+            if (lane == 0) {
+                red[warp][b*NQ + iq] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < ND) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            sum += red[w][tid];
+        }
+        p[tid] = scale*sum;
+    }
+    __syncthreads();
+    if (tid < NQ) {
+        float mx = -INFINITY;
+#pragma unroll
+        for (int b = 0; b < NB1; ++b) {
+            mx = fmaxf(mx, p[b*NQ + tid]);
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NB1; ++b) {
+            const float e = expf(p[b*NQ + tid] - mx);
+            p[b*NQ + tid] = e;
+            sum += e;
+        }
+        const float inv = 1.0f/sum;
+#pragma unroll
+        for (int b = 0; b < NB1; ++b) {
+            p[b*NQ + tid] *= inv;
+        }
+    }
+    __syncthreads();
+
+    float4 acc[IT][NQ] = {};
+#pragma unroll
+    for (int u = 0; u < IT; ++u) {
+        const int i = tid + u*DEPTH_MIX2_THREADS;
+        if (i < n4) {
+#pragma unroll
+            for (int b = 0; b < NB1; ++b) {
+                const float4 c = cv[u][b];
+#pragma unroll
+                for (int iq = 0; iq < NQ; ++iq) {
+                    const float w = p[b*NQ + iq];
+                    acc[u][iq].x += w*c.x; acc[u][iq].y += w*c.y; acc[u][iq].z += w*c.z; acc[u][iq].w += w*c.w;
+                }
+            }
+#pragma unroll
+            for (int iq = 0; iq < NQ; ++iq) {
+                ((float4 *) (out + iq*out_nb1))[i] = acc[u][iq];
+            }
+        }
+    }
+    // rms_norm -> mul(nw) of the result (one query): the block holds the whole row of its token
+    if (NQ == 1 && nw) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int u = 0; u < IT; ++u) {
+            if (tid + u*DEPTH_MIX2_THREADS < n4) {
+                const float4 v = acc[u][0];
+                ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            }
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) {
+            red[warp][0] = ss;
+        }
+        __syncthreads();
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            tot += red[w][0];
+        }
+        const float rn = rsqrtf(tot/n + neps);
+        float4 * no = (float4 *) ((char *) nout + t*nout_nbt);
+#pragma unroll
+        for (int u = 0; u < IT; ++u) {
+            const int i = tid + u*DEPTH_MIX2_THREADS;
+            if (i < n4) {
+                const float4 v = acc[u][0];
+                const float4 w = ((const float4 *) nw)[i];
+                no[i] = make_float4(v.x*rn*w.x, v.y*rn*w.y, v.z*rn*w.z, v.w*rn*w.w);
+            }
+        }
+    }
+}
+
 // the one-pass kernel for nb + 1 <= 16 blocks and nq <= 3 queries without the norm of the result, else false
 static bool depth_mix2_launch(cudaStream_t stream, const int n_t, const int nb, const int nq,
         const float * x, const float eps, float * xn_out, const float * xn_in, const int64_t x_nbt, const int64_t xn_out_nbt,
@@ -327,8 +506,15 @@ static bool depth_mix2_launch(cudaStream_t stream, const int n_t, const int nb, 
             uintptr_t(nout) % 16 != 0 || uintptr_t(nw) % 16 != 0))) {
         return false;
     }
-#define DM2(NB1, NQ) depth_mix2_f32<NB1, NQ><<<n_t, DEPTH_MIX2_THREADS, 0, stream>>>(x, eps, xn_out, xn_in, x_nbt, xn_out_nbt, \
-        xn_in_nbt, stack, stack_nb1, stack_nb2, q, q_nb1, scale, out, out_nb1, out_nb2, n, nw, neps, nout, nout_nbt)
+    // the register-resident kernel for up to 6 columns (its registers would spill beyond)
+    const bool in_regs = n/4 <= DEPTH_MIX2R_ITERS*DEPTH_MIX2_THREADS && nb + 1 <= 6;
+#define DM2(NB1, NQ) if (in_regs && NB1 <= 6) { \
+        depth_mix2r_f32<(NB1 <= 6 ? NB1 : 1), NQ><<<n_t, DEPTH_MIX2_THREADS, 0, stream>>>(x, eps, xn_out, xn_in, x_nbt, xn_out_nbt, \
+        xn_in_nbt, stack, stack_nb1, stack_nb2, q, q_nb1, scale, out, out_nb1, out_nb2, n, nw, neps, nout, nout_nbt); \
+    } else { \
+        depth_mix2_f32<NB1, NQ><<<n_t, DEPTH_MIX2_THREADS, 0, stream>>>(x, eps, xn_out, xn_in, x_nbt, xn_out_nbt, \
+        xn_in_nbt, stack, stack_nb1, stack_nb2, q, q_nb1, scale, out, out_nb1, out_nb2, n, nw, neps, nout, nout_nbt); \
+    }
 #define DM2_NB(NQ) switch (nb + 1) { \
         case  1: DM2( 1, NQ); break; case  2: DM2( 2, NQ); break; case  3: DM2( 3, NQ); break; case  4: DM2( 4, NQ); break; \
         case  5: DM2( 5, NQ); break; case  6: DM2( 6, NQ); break; case  7: DM2( 7, NQ); break; case  8: DM2( 8, NQ); break; \
