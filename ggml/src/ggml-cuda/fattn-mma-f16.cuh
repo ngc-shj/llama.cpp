@@ -464,6 +464,36 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
             }
         }
     }
+    if (ncols2 > 1 && bias.table) {
+        // the GQA heads of a tile (only the dense indices with the mask tensor): a warp per query loads its mask and
+        // indices once and writes the rows j*ncols2 + h of its heads, the same values as a row at a time below
+#pragma unroll
+        for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+            const int j = j1 + threadIdx.y;
+            if (j1 + nwarps > ncols1 && j >= ncols1) {
+                break;
+            }
+            const int  j_vram = fastmodulo(j0 + j, ne01);
+            const bool real   = j0 + j < (int) ne01.z;
+            const char    * tb = bias.table + int64_t(j_vram)*bias.table_stride;
+            const int32_t * ix = bias.idx + int64_t(j_vram)*bias.idx_stride;
+#pragma unroll
+            for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+                const int  i  = i0 + threadIdx.x;
+                const bool in = real && i < i_sup;
+                const float m = in ? __half2float(mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i]) : 0.0f;
+                const int   x = in ? ix[k_VKQ_0 + i] : 0;
+#pragma unroll
+                for (int h = 0; h < ncols2; ++h) {
+                    // padding queries and heads: zero (never written); keys past the end: masked
+                    const half v = !real || h >= bias.n_head_tile ? __float2half(0.0f) : i >= i_sup ? __float2half(-INFINITY) :
+                        __float2half(m + ((const float *) (tb + h*bias.head_stride))[x]);
+                    tile_mask[(j*ncols2 + h)*(nbatch_fa + 8) + i] = v;
+                }
+            }
+        }
+        return;
+    }
     if (bias.table) {
         // the bias differs per key and query: gather it synchronously and store mask + bias, rounded to F16 once; with
         // ncols2 > 1 the bias differs per Q head too, a row per column j*ncols2 + h of the tile
