@@ -112,18 +112,149 @@ static __device__ __forceinline__ void ssm_conv_update_res_block(const ssm_conv_
     }
 }
 
+// the same for up to SSM_CONV_UPDATE_NT tokens (a verify step): every load of the tokens is issued before the first
+// conv, and the norms of the tokens are reduced side by side with one barrier; each output keeps the expressions and
+// the order of ssm_conv_update_res_block, so both round alike
+#define SSM_CONV_UPDATE_NT 4
+
+template <int d_conv, int norm>
+static __device__ __forceinline__ void ssm_conv_update_res_block_nt(const ssm_conv_update_args & a, const int bx, const int s) {
+    constexpr int NT = SSM_CONV_UPDATE_NT, NW = SSM_CONV_UPDATE_THREADS/WARP_SIZE;
+    const char * __restrict__ past = a.past;  const int64_t past_nb1 = a.past_nb1, past_nb2 = a.past_nb2;
+    const char * __restrict__ cur  = a.cur;   const int64_t cur_nb0 = a.cur_nb0, cur_nb1 = a.cur_nb1, cur_nb2 = a.cur_nb2;
+    const char * __restrict__ w    = a.w;     const int64_t w_nb1 = a.w_nb1;
+    const char * __restrict__ res  = a.res;   const int64_t res_nb1 = a.res_nb1;
+    const char * __restrict__ res2 = a.res2;  const int64_t res2_nb1 = a.res2_nb1;
+    const char * __restrict__ dyn  = a.dyn;   const int64_t dyn_nb1 = a.dyn_nb1; const int head_size = a.head_size;
+    char * __restrict__ state = a.state; const int kw = a.kw; const int64_t slot_nb = a.slot_nb, chan_nb = a.chan_nb, seq_nb = a.seq_nb;
+    char * __restrict__ out   = a.out;   const int64_t out_nb1 = a.out_nb1;
+    const int nr = a.nr, n_t = a.n_t; const float scale = a.scale, eps = a.eps;
+
+    const int c = bx*blockDim.x + threadIdx.x;
+    __shared__ float red[NT][NW];
+
+    const bool active = c < nr;
+
+    // x = concat(past, cur^T) of this channel: the window of token t is x[t .. t + d_conv - 1]
+    float x[d_conv - 1 + NT];
+    float wc[d_conv];
+    float rv[NT], r2[NT], tap[NT][d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; ++j) {
+        wc[j] = active ? ((const float *) (w + c*w_nb1))[j] : 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < d_conv - 1; ++j) {
+        x[j] = active ? ((const float *) (past + c*past_nb1 + s*past_nb2))[j] : 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t < n_t) {
+            const int64_t tok = (int64_t) s*n_t + t;
+            x[d_conv - 1 + t] = active ? *(const float *) (cur + t*cur_nb0 + c*cur_nb1 + s*cur_nb2) : 0.0f;
+            rv[t] = active ? ((const float *) (res + tok*res_nb1))[c] : 0.0f;
+            r2[t] = active && res2 ? ((const float *) (res2 + tok*res2_nb1))[c] : 0.0f;
+            if (dyn) {
+                const float * tp = (const float *) (dyn + tok*dyn_nb1) + (c/head_size)*d_conv;
+#pragma unroll
+                for (int j = 0; j < d_conv; ++j) {
+                    tap[t][j] = active ? tp[d_conv - 1 - j] : 0.0f;
+                }
+            }
+        }
+    }
+
+    float y[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        y[t] = 0.0f;
+        if (t < n_t) {
+            float sum = 0.0f;
+            if (dyn) {
+#pragma unroll
+                for (int j = 0; j < d_conv; ++j) {
+                    sum += x[t + j]*(wc[j] + tap[t][j]);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < d_conv; ++j) {
+                    sum += x[t + j]*wc[j];
+                }
+            }
+            y[t] = active ? scale*(rv[t] + sum) : 0.0f;
+        }
+    }
+
+    if constexpr (norm != 0) {
+        // the block is one head: reduce the squares over it, the tokens side by side
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float sq = warp_reduce_sum(y[t]*y[t]);
+            if (threadIdx.x % WARP_SIZE == 0) {
+                red[t][threadIdx.x / WARP_SIZE] = sq;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sq = 0.0f;
+#pragma unroll
+            for (int k = 0; k < NW; ++k) {
+                sq += red[t][k];
+            }
+            // l2_norm: x/max(|x|, eps), rms_norm: x/sqrt(mean(x^2) + eps)
+            y[t] *= norm == 1 ? rsqrtf(fmaxf(sq, eps*eps)) : rsqrtf(sq/SSM_CONV_UPDATE_THREADS + eps);
+        }
+    }
+
+    if (!active) {
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t < n_t) {
+            const int64_t tok = (int64_t) s*n_t + t;
+            float yt = y[t];
+            if (res2) {
+                yt += r2[t];
+            }
+            ((float *) (out + tok*out_nb1))[c] = yt;
+            // the window after token t is rollback slot n_t - 1 - t, for the last kw tokens
+            if (t >= n_t - kw) {
+                float * st = (float *) (state + (n_t - 1 - t)*slot_nb + c*chan_nb + s*seq_nb);
+#pragma unroll
+                for (int j = 0; j < d_conv - 1; ++j) {
+                    st[j] = x[t + 1 + j];
+                }
+            }
+        }
+    }
+}
+
 template <int d_conv, int norm>
 static __global__ void ssm_conv_update_res_f32(const ssm_conv_update_args a) {
-    ssm_conv_update_res_block<d_conv, norm>(a, blockIdx.x, blockIdx.y);
+    if (a.n_t <= SSM_CONV_UPDATE_NT) {
+        ssm_conv_update_res_block_nt<d_conv, norm>(a, blockIdx.x, blockIdx.y);
+    } else {
+        ssm_conv_update_res_block<d_conv, norm>(a, blockIdx.x, blockIdx.y);
+    }
 }
 
 // two independent chains of the same kernel size in one launch: the blocks of a, then those of b
 template <int d_conv, int norm_a, int norm_b>
 static __global__ void ssm_conv_update_res_pair_f32(const ssm_conv_update_args a, const int nblk_a, const ssm_conv_update_args b) {
     if ((int) blockIdx.x < nblk_a) {
-        ssm_conv_update_res_block<d_conv, norm_a>(a, blockIdx.x, blockIdx.y);
+        if (a.n_t <= SSM_CONV_UPDATE_NT) {
+            ssm_conv_update_res_block_nt<d_conv, norm_a>(a, blockIdx.x, blockIdx.y);
+        } else {
+            ssm_conv_update_res_block<d_conv, norm_a>(a, blockIdx.x, blockIdx.y);
+        }
     } else {
-        ssm_conv_update_res_block<d_conv, norm_b>(b, blockIdx.x - nblk_a, blockIdx.y);
+        if (b.n_t <= SSM_CONV_UPDATE_NT) {
+            ssm_conv_update_res_block_nt<d_conv, norm_b>(b, blockIdx.x - nblk_a, blockIdx.y);
+        } else {
+            ssm_conv_update_res_block<d_conv, norm_b>(b, blockIdx.x - nblk_a, blockIdx.y);
+        }
     }
 }
 
