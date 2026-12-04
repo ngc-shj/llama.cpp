@@ -97,36 +97,94 @@ static __global__ void gated_control_down_f32(const gated_control_jobs jobs, con
     }
 }
 
-// one warp per channel e: the forget and gain rows of e are contiguous over the rank, read coalesced by the lanes.
-// With the norm, the row of a token is spread over the blocks: each block adds up the squares of its channels, and the
-// last block of the row to finish (a counter per row) sums those in block order and writes the normalized row; the
-// counter goes back to zero for the next launch
-static __global__ void gated_control_mix_f32(const gated_control_jobs jobs, const int n, const int rank) {
-    __shared__ float red[32];
-    __shared__ bool  last;
+static constexpr int GATED_CONTROL_TOK = 4;
+
+// one warp per channel e and group of GATED_CONTROL_TOK tokens: the forget and gain rows of e are contiguous over the
+// rank, read coalesced by the lanes once for the group, with h, cur and msg loaded before the first FMA. With the norm,
+// the row of a token is spread over the blocks: each block adds up the squares of its channels, and the last block of
+// the row to finish (a counter per row) sums those and writes the normalized row; the counter goes back to zero for the
+// next launch. One block is usually last for all rows of its group: warp t sums the partials of row t, in the order
+// of a 256-thread block reducing them (thread b takes b, b + 256, ..., then the warps' sums in order), and all threads
+// then write the rows
+static constexpr int GATED_MIX_WARPS = 8;
+static constexpr int GATED_MIX_RITERS = 2; // rank up to 64 held in registers
+
+static __global__ void __launch_bounds__(256) gated_control_mix_f32(const gated_control_jobs jobs, const int n, const int rank, const int n_t) {
+    constexpr int NT = GATED_CONTROL_TOK, RI = GATED_MIX_RITERS, NWB = GATED_MIX_WARPS;
+    __shared__ float red[NT][NWB];
+    __shared__ bool  last[NT];
+    __shared__ float scale[NT];
     const int warp = threadIdx.x / WARP_SIZE;
-    const int e    = blockIdx.x*(blockDim.x/WARP_SIZE) + warp;
+    const int e    = blockIdx.x*NWB + warp;
     const int lane = threadIdx.x % WARP_SIZE;
-    const int j = blockIdx.z;
-    const float * cur = jobs.cur[j] + (int64_t) blockIdx.y*n;
-    const float * msg = jobs.msg[j] + (int64_t) blockIdx.y*n;
-    float       * out = jobs.out[j] + (int64_t) blockIdx.y*n;
-    const float * h   = jobs.h[j]   + (int64_t) blockIdx.y*rank;
-    float v = 0.0f;
+    const int j  = blockIdx.z;
+    const int t0 = blockIdx.y*NT;
+    const int nt = min(NT, n_t - t0);
+    float v[NT] = {};
     if (e < n) {
         const float * wf = (const float *) (jobs.forget[j] + e*jobs.forget_nb1[j]);
         const float * wg = (const float *) (jobs.gain[j]   + e*jobs.gain_nb1[j]);
-        float f = 0.0f, g = 0.0f;
-        for (int r = lane; r < rank; r += WARP_SIZE) {
-            const float hr = h[r];
-            f += wf[r]*hr;
-            g += wg[r]*hr;
+        const float * h  = jobs.h[j] + (int64_t) t0*rank;
+        float f[NT] = {}, g[NT] = {};
+        float cv[NT], mv[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nt) {
+                cv[t] = jobs.cur[j][(int64_t) (t0 + t)*n + e];
+                mv[t] = jobs.msg[j][(int64_t) (t0 + t)*n + e];
+            }
         }
-        f = warp_reduce_sum(f);
-        g = warp_reduce_sum(g);
-        v = cur[e] - tanhf(f)*cur[e] + tanhf(g)*msg[e];
-        if (lane == 0) {
-            out[e] = v;
+        if (rank <= RI*WARP_SIZE) {
+            float a[RI], b[RI], hr[RI][NT];
+#pragma unroll
+            for (int u = 0; u < RI; ++u) {
+                const int r = lane + u*WARP_SIZE;
+                if (r < rank) {
+                    a[u] = wf[r]; b[u] = wg[r];
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (t < nt) {
+                            hr[u][t] = h[(int64_t) t*rank + r];
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < RI; ++u) {
+                const int r = lane + u*WARP_SIZE;
+                if (r < rank) {
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (t < nt) {
+                            f[t] += a[u]*hr[u][t];
+                            g[t] += b[u]*hr[u][t];
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int r = lane; r < rank; r += WARP_SIZE) {
+                const float a = wf[r], b = wg[r];
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (t < nt) {
+                        const float hv = h[(int64_t) t*rank + r];
+                        f[t] += a*hv;
+                        g[t] += b*hv;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nt) {
+                f[t] = warp_reduce_sum(f[t]);
+                g[t] = warp_reduce_sum(g[t]);
+                v[t] = cv[t] - tanhf(f[t])*cv[t] + tanhf(g[t])*mv[t];
+                if (lane == 0) {
+                    jobs.out[j][(int64_t) (t0 + t)*n + e] = v[t];
+                }
+            }
         }
     }
     const float * nw = jobs.nw[j];
@@ -136,48 +194,109 @@ static __global__ void gated_control_mix_f32(const gated_control_jobs jobs, cons
 
     __threadfence();
     if (lane == 0) {
-        red[warp] = v*v;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            red[t][warp] = v[t]*v[t];
+        }
     }
     __syncthreads();
-    const int64_t row = (int64_t) j*gridDim.y + blockIdx.y;
-    if (threadIdx.x == 0) {
+    if (threadIdx.x < nt) {
+        const int     t   = threadIdx.x;
+        const int64_t row = (int64_t) j*n_t + t0 + t;
         float s = 0.0f;
-        for (int w = 0; w < blockDim.x/WARP_SIZE; ++w) {
-            s += red[w];
+        for (int w = 0; w < NWB; ++w) {
+            s += red[t][w];
         }
         jobs.part[row*gridDim.x + blockIdx.x] = s;
         __threadfence();
-        last = atomicAdd(jobs.count + row, 1u) == gridDim.x - 1;
+        last[t] = atomicAdd(jobs.count + row, 1u) == gridDim.x - 1;
     }
     __syncthreads();
-    if (!last) {
+    bool any = false;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        any |= t < nt && last[t];
+    }
+    if (!any) {
         return;
     }
     __threadfence();
-
-    // the other blocks wrote through L2, read past L1
-    float s = 0.0f;
-    for (int b = threadIdx.x; b < gridDim.x; b += blockDim.x) {
-        s += __ldcg(jobs.part + row*gridDim.x + b);
+    // the rows this block is last for, reduced side by side, each in the order of a 256-thread block reducing it alone
+    // (thread b takes b, b + 256, ..., then the warps' sums in order); the other blocks wrote through L2, read past L1
+    float x[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        x[t] = 0.0f;
+        if (t < nt && last[t]) {
+            const int64_t row = (int64_t) j*n_t + t0 + t;
+            for (int b = threadIdx.x; b < gridDim.x; b += blockDim.x) {
+                x[t] += __ldcg(jobs.part + row*gridDim.x + b);
+            }
+        }
     }
-    s = warp_reduce_sum(s);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        x[t] = warp_reduce_sum(x[t]);
+    }
     __syncthreads();
     if (lane == 0) {
-        red[warp] = s;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            red[t][warp] = x[t];
+        }
     }
     __syncthreads();
-    s = 0.0f;
-    for (int w = 0; w < blockDim.x/WARP_SIZE; ++w) {
-        s += red[w];
+    if (threadIdx.x < nt && last[threadIdx.x]) {
+        const int t = threadIdx.x;
+        float s = 0.0f;
+        for (int w = 0; w < NWB; ++w) {
+            s += red[t][w];
+        }
+        scale[t] = rsqrtf(s/n + jobs.neps[j]);
+        jobs.count[(int64_t) j*n_t + t0 + t] = 0;
     }
-    const float scale = rsqrtf(s/n + jobs.neps[j]);
-    float * nout = jobs.nout[j] + (int64_t) blockIdx.y*n;
-    // nout may be out itself: each element is read before it is written, by the same thread
+    __syncthreads();
+    // up to NT rows of n written by one block: float4 when aligned, the loads of the rows side by side
+    bool vec = n % 4 == 0 && uintptr_t(nw) % 16 == 0;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t < nt && last[t]) {
+            vec = vec && uintptr_t(jobs.out[j] + (int64_t) (t0 + t)*n) % 16 == 0 && uintptr_t(jobs.nout[j] + (int64_t) (t0 + t)*n) % 16 == 0;
+        }
+    }
+    if (vec) {
+        for (int c = threadIdx.x; c < n/4; c += blockDim.x) {
+            const float4 wv = ((const float4 *) nw)[c];
+            float4 o[NT];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < nt && last[t]) {
+                    o[t] = __ldcg((const float4 *) (jobs.out[j] + (int64_t) (t0 + t)*n) + c);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < nt && last[t]) {
+                    // nout may be out itself: each element is read before it is written, by the same thread
+                    const float sc = scale[t];
+                    float4 r;
+                    r.x = sc*o[t].x*wv.x; r.y = sc*o[t].y*wv.y; r.z = sc*o[t].z*wv.z; r.w = sc*o[t].w*wv.w;
+                    ((float4 *) (jobs.nout[j] + (int64_t) (t0 + t)*n))[c] = r;
+                }
+            }
+        }
+        return;
+    }
     for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        nout[c] = scale*__ldcg(out + c)*nw[c];
-    }
-    if (threadIdx.x == 0) {
-        jobs.count[row] = 0;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nt && last[t]) {
+                const float * out  = jobs.out[j]  + (int64_t) (t0 + t)*n;
+                float       * nout = jobs.nout[j] + (int64_t) (t0 + t)*n;
+                // nout may be out itself: each element is read before it is written, by the same thread
+                nout[c] = scale[t]*__ldcg(out + c)*nw[c];
+            }
+        }
     }
 }
 
@@ -489,8 +608,7 @@ void ggml_cuda_op_gated_control_n(ggml_backend_cuda_context & ctx, const int n_j
     }
 
     cudaStream_t stream = ctx.stream();
-    const int warps = 8;
-    const int n_blocks = (n + warps - 1)/warps;
+    const int n_blocks = (n + GATED_MIX_WARPS - 1)/GATED_MIX_WARPS;
 
     ggml_cuda_pool_alloc<float> part(ctx.pool());
     if (nout) {
@@ -501,7 +619,7 @@ void ggml_cuda_op_gated_control_n(ggml_backend_cuda_context & ctx, const int n_j
 
     gated_control_down_f32<<<dim3(rank, n_t, n_jobs), GATED_CONTROL_THREADS, 0, stream>>>(jobs, eps, n);
 
-    gated_control_mix_f32<<<dim3(n_blocks, n_t, n_jobs), warps*WARP_SIZE, 0, stream>>>(jobs, n, rank);
+    gated_control_mix_f32<<<dim3(n_blocks, (n_t + GATED_CONTROL_TOK - 1)/GATED_CONTROL_TOK, n_jobs), GATED_MIX_WARPS*WARP_SIZE, 0, stream>>>(jobs, n, rank, n_t);
 }
 
 void ggml_cuda_op_gated_control(ggml_backend_cuda_context & ctx,
