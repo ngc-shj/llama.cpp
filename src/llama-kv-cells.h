@@ -517,6 +517,21 @@ public:
         return seq_pos[seq_id].rbegin()->first;
     }
 
+    // the positions of all cells, -1 for an empty one
+    const llama_pos * pos_data() const {
+        return pos.data();
+    }
+
+    // true when no cell holds a sequence other than seq_id
+    bool only_seq(llama_seq_id seq_id) const {
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (s != seq_id && !seq_pos[s].empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // note: call only if the cell is not empty
     llama_pos pos_get(uint32_t i) const {
         assert(i < pos.size());
