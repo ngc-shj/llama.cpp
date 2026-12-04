@@ -100,6 +100,18 @@ static __global__ void rel_bias_table_k(
     constexpr int NR = REL_BIAS_TABLE_N_REL;
     __shared__ float rs[COLS][NR + 1];
 
+    // the w row of the bin is read before r is staged: both loads are in flight behind the barrier
+    const int bin = blockIdx.x*blockDim.x + threadIdx.x;
+    float wr[NR];
+    if (bin < n_bins) {
+        const float4 * w4 = (const float4 *) (w + int64_t(bin)*NR);
+#pragma unroll
+        for (int c = 0; c < NR/4; ++c) {
+            const float4 v = w4[c];
+            wr[4*c + 0] = v.x; wr[4*c + 1] = v.y; wr[4*c + 2] = v.z; wr[4*c + 3] = v.w;
+        }
+    }
+
     const int64_t col0 = int64_t(blockIdx.y)*COLS;
     for (int e = threadIdx.x; e < COLS*(NR + 1); e += blockDim.x) {
         const int     jc  = e / (NR + 1);
@@ -115,14 +127,8 @@ static __global__ void rel_bias_table_k(
     }
     __syncthreads();
 
-    const int bin = blockIdx.x*blockDim.x + threadIdx.x;
     if (bin >= n_bins) {
         return;
-    }
-    float wr[NR];
-#pragma unroll
-    for (int c = 0; c < NR; ++c) {
-        wr[c] = w[int64_t(bin)*NR + c];
     }
     for (int jc = 0; jc < COLS && col0 + jc < n_cols; ++jc) {
         float dot = 0.0f;
@@ -136,7 +142,7 @@ static __global__ void rel_bias_table_k(
 
 void ggml_cuda_op_rel_bias_table(ggml_backend_cuda_context & ctx,
         const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * sinks, ggml_tensor * out) {
-    GGML_ASSERT(w->ne[0] == REL_BIAS_TABLE_N_REL && ggml_is_contiguous(w) && r->nb[0] == sizeof(float));
+    GGML_ASSERT(w->ne[0] == REL_BIAS_TABLE_N_REL && ggml_is_contiguous(w) && uintptr_t(w->data) % 16 == 0 && r->nb[0] == sizeof(float));
     GGML_ASSERT((out->type == GGML_TYPE_F16 || out->type == GGML_TYPE_F32) && ggml_is_contiguous(out));
     const int     n_bins = (int) w->ne[1];
     const int     n_head = (int) r->ne[1];
