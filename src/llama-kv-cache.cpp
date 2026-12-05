@@ -1320,20 +1320,15 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-// the granularity of n_kv for n used cells: every new n_kv builds a new graph
-static uint32_t llama_kv_cache_n_pad(const llama_hparams & hparams, uint32_t n) {
-    return hparams.n_kv_pad_coarse > 0 && n >= hparams.n_kv_pad_coarse ? hparams.n_kv_pad_coarse : 256;
-}
-
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+    const uint32_t n_pad = 256;
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
-
-        const uint32_t n_pad = llama_kv_cache_n_pad(hparams, cells.used_max_p1());
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
@@ -1413,6 +1408,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
+    const uint32_t n_pad_cur = 256;
 
     uint32_t n_max = 0;
 
@@ -1430,7 +1426,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    const uint32_t n_pad_cur = llama_kv_cache_n_pad(hparams, n_max);
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
