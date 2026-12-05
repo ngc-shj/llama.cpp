@@ -1699,6 +1699,8 @@ void launch_fattn(
     const bool mask_tiles = !no_mask_tiles && !pos_tiles && stream_k && !use_sparse && bias_indexed &&
         mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && uintptr_t(mask->data) % 16 == 0 && mask->nb[1] % 16 == 0 &&
         mask->nb[3] % 16 == 0 && Q->ne[1] <= 16;
+    // the visible blocks of a tile split by the CUDA block index rather than through the padded K/V length (A/B switch)
+    static const bool spread_by_block = getenv("GGML_CUDA_FA_SPREAD_BY_KV") == nullptr;
     int * tiles = nullptr;
     if (mask_tiles) {
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
@@ -1900,7 +1902,7 @@ void launch_fattn(
         const ggml_tensor * idx   = KQV->src[7];
         bias_arg = {(const float *) table->data, (const int32_t *) idx->data, table->ne[0], idx->ne[0], table->ne[0]*table->ne[1]};
         bias_arg.n_kv     = ggml_flash_attn_ext_bias_is_positional(KQV) ? int32_t(KQV->src[3]->ne[0]) : 0;
-        bias_arg.pos_mask = (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0) | (mask_tiles ? 8 : 0);
+        bias_arg.pos_mask = (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0) | (mask_tiles ? 8 : 0) | (mask_tiles && spread_by_block ? 16 : 0);
     }
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);

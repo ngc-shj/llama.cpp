@@ -429,6 +429,22 @@ static __device__ __forceinline__ void fattn_spread_visible(int & lo, int & hi, 
     hi = n > 0 ? e : n_vis;
 }
 
+// the same split by the index of the CUDA block in its tile (bias_pos_mask & 16, every tile has gridDim.x/ntiles blocks):
+// block b of bpt takes the visible blocks [b*n_vis/bpt, (b + 1)*n_vis/bpt), so the partial sums depend on the visible
+// blocks and bpt only, not on the padded K/V length (with the K/V length padded coarsely the graph is rebuilt less often)
+static __device__ __forceinline__ bool fattn_spread_visible_by_block(int & lo, int & hi, const int n_vis, const int ntiles) {
+    if (gridDim.x % ntiles != 0) {
+        return false;
+    }
+    const int bpt = gridDim.x / ntiles;
+    const int b   = blockIdx.x % bpt;
+    const int s   = int(int64_t(b)*n_vis/bpt);
+    const int e   = int(int64_t(b + 1)*n_vis/bpt);
+    lo = e > s ? s : n_vis;
+    hi = e > s ? e : n_vis;
+    return true;
+}
+
 template<int ncols1, int ncols2, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
@@ -2224,7 +2240,8 @@ static __global__ void flash_attn_ext_f16(
         const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
         const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
         int kb0_lo = kb0_rot, kb0_hi = kb0_rot + kb0_stop - kb0_start;
-        if (rotate && (bias_pos_mask & 8)) {
+        if (rotate && (bias_pos_mask & 8) &&
+                !((bias_pos_mask & 16) && fattn_spread_visible_by_block(kb0_lo, kb0_hi, kb0_max, iter_j*iter_z_gqa*ne12*ne03))) {
             fattn_spread_visible(kb0_lo, kb0_hi, iter_k, kb0_max);
         }
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
@@ -2296,7 +2313,8 @@ static __global__ void flash_attn_ext_f16(
     const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
     const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
     int kb0_lo = kb0_rot, kb0_hi = kb0_rot + kb0_stop - kb0_start;
-    if (rotate && (bias_pos_mask & 8)) {
+    if (rotate && (bias_pos_mask & 8) &&
+            !((bias_pos_mask & 16) && fattn_spread_visible_by_block(kb0_lo, kb0_hi, kb0_max, iter_j*iter_z_gqa*ne12*ne03))) {
         fattn_spread_visible(kb0_lo, kb0_hi, iter_k, kb0_max);
     }
 

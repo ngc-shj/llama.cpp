@@ -263,6 +263,10 @@ struct llama_hparams {
     uint32_t n_log_scale_floor = 0;
     float    f_log_scale_alpha = 0.0f;
     float    f_qk_clip         = 0.0f;
+
+    // n_kv of at least this many cells is padded to a multiple of it (fewer graph rebuilds), 0: always 256; only for
+    // models whose attention does not depend on the padding there
+    uint32_t n_kv_pad_coarse   = 0;
     float    f_relative_clip   = 0.0f;
 
     bool ssm_dt_b_c_rms = false;
