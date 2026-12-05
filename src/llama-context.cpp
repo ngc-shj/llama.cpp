@@ -1181,6 +1181,15 @@ void llama_context::sched_reserve() {
         sched_select(false);
     }
 
+    // the sampler chains these buffers were reserved with, see set_sampler()
+    sampling.reserved_chains.clear();
+    for (const auto & [seq_id, smpl] : sampling.samplers) {
+        const auto it = sampling.sampler_chains.find(seq_id);
+        if (it != sampling.sampler_chains.end()) {
+            sampling.reserved_chains[seq_id] = it->second;
+        }
+    }
+
     const int64_t t_end_us = ggml_time_us();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
@@ -2143,9 +2152,25 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
-        sampling.samplers[seq_id] = sampler;
+        // a sampler with the chain that was present at the last reserve needs the compute buffers reserved then: no new
+        // reserve (the server removes the sampler of a slot after each request and sets an equal one for the next: each
+        // request rebuilt the scheduler and reserved three graphs before its prompt); the graph is rebuilt anyway, the
+        // samplers are part of its reuse key. Only a chain reserved with: buffers that grow while a graph is allocated
+        // move its tensors under the pointer-keyed caches of the backend
+        std::string chain;
+        for (int i = 0; i < llama_sampler_chain_n(sampler); ++i) {
+            chain += llama_sampler_name(llama_sampler_chain_get(sampler, i));
+            chain += ';';
+        }
+        const auto it_chain   = sampling.reserved_chains.find(seq_id);
+        const bool same_chain = it_chain != sampling.reserved_chains.end() && it_chain->second == chain;
 
-        sched_need_reserve = true;
+        sampling.samplers[seq_id]       = sampler;
+        sampling.sampler_chains[seq_id] = chain;
+
+        if (!same_chain) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -2162,9 +2187,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
+    // the buffers reserved with an offloaded sampler cover the graphs without it (see above)
+    if (sampling.reserved_chains.count(seq_id) == 0) {
+        sched_need_reserve = true;
+    }
     sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
 
     return true;
 }
