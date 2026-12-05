@@ -31,11 +31,6 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     hparams.f_final_logit_softcapping = 0.0f;
     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
 
-    // a verify splits the visible K/V blocks by CUDA block (flash attention with the mask tile list), so its results do
-    // not depend on the K/V padding past 2048 cells (where its stream-k grid stops growing): n_kv in steps of 2048 there,
-    // a new graph every 2048 tokens instead of every 256
-    hparams.n_kv_pad_coarse = 2048;
-
     // sliding window
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,         hparams.n_swa);
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);

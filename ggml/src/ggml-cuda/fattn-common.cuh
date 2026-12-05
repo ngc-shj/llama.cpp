@@ -1387,8 +1387,6 @@ void launch_fattn(
     const bool mask_tiles = !no_mask_tiles && !pos_tiles && stream_k && !use_sparse && KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 1 &&
         mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && uintptr_t(mask->data) % 16 == 0 && mask->nb[1] % 16 == 0 &&
         mask->nb[3] % 16 == 0 && Q->ne[1] <= 16;
-    // the visible blocks of a tile split by the CUDA block index rather than through the padded K/V length (A/B switch)
-    static const bool spread_by_block = getenv("GGML_CUDA_FA_SPREAD_BY_KV") == nullptr;
     int * tiles = nullptr;
     if (mask_tiles) {
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
@@ -1598,7 +1596,7 @@ void launch_fattn(
         KQV->src[6] ? (const char *) KQV->src[6]->data : nullptr, KQV->src[7] ? (const char *) KQV->src[7]->data : nullptr,
         KQV->src[6] ? KQV->src[6]->nb[1] : 0, KQV->src[6] ? KQV->src[6]->nb[2] : 0, KQV->src[7] ? KQV->src[7]->nb[1] : 0,
         KQV->src[6] && ggml_get_op_params_i32(KQV, 5) == 2 ? int32_t(KQV->src[3]->ne[0]) : 0,
-        (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0) | (mask_tiles ? 8 : 0) | (mask_tiles && spread_by_block ? 16 : 0)
+        (pos_mask ? (pos_tiles ? 2 : 1) : 0) | (bias_seg ? 4 : 0) | (mask_tiles ? 8 : 0)
     );
     CUDA_CHECK(cudaGetLastError());
 
