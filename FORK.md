@@ -13,8 +13,11 @@ upstream (ggml-org/llama.cpp)
 
 `common` must build and run every model on its own and give upstream's results for the models it does not opt in: on
 LFM2-1.2B, Llama-3.2-1B and Qwen3 (1.7B Q8_0, 0.6B BF16) the logits match upstream within the storage noise of the
-KLD check and greedy generation matches byte for byte. An `arch/<name>` branch adds one model and only that model's
-files.
+KLD check and greedy generation matches byte for byte, and so does Inkling 2 Mini on upstream's own graph, with and
+without its DSpark draft (an MoE model: the dense ones never reach the MoE paths). An `arch/<name>` branch adds one
+model and only that model's files: `src/models/`, `ggml/src/ggml-cuda/arch/<name>/`, its section of this file and its
+entries in the per-model tables of `src/llama-arch.cpp`. `scripts/check-common-layer.sh <upstream> common arch/<name>`
+fails on a change to any other file.
 
 `inkling-exp2` is the tuning history of Inkling 2 Mini, kept as it was (with its original commit trailers) because the
 tuning log and the paper cite its hashes; it is not a base for upstream submissions.
