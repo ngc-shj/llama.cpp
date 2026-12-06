@@ -203,9 +203,7 @@ static bool ggml_metal_fusion_check_qwen4exp_hc_mix(
     const int64_t n_embd = x->ne[0];
     const int64_t n_hc   = x->ne[1];
     const int64_t nt     = x->ne[2];
-    // several tokens measured slower fused than with the unfused multi-row matvecs: one token unless QWEN4_HC_NT=1
-    static const bool hc_nt = getenv("QWEN4_HC_NT") != nullptr;
-    if (x->type != GGML_TYPE_F32 || n_hc != 4 || nt < 1 || nt > (hc_nt ? 4 : 1) || x->ne[3] != 1 || n_embd != 2048 ||
+    if (x->type != GGML_TYPE_F32 || n_hc != 4 || nt < 1 || nt > 4 || x->ne[3] != 1 || n_embd != 2048 ||
             !ggml_is_contiguous(x)) {
         return false;
     }
@@ -712,8 +710,9 @@ static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fus
 
     // EXPERIMENT: QWEN4_HC_XN=1 writes xn with the rms_norm_mul kernel itself and runs the matvec over it (bit-exact,
     // measured equal to the default once the machine was quiet); =2 on odd graph computes only (in-process A/B)
+    // several tokens always take this path: the matvec reads the weights once for all of them
     static const int hc_xn = getenv("QWEN4_HC_XN") ? atoi(getenv("QWEN4_HC_XN")) : 0;
-    if (hc_xn == 1 || (hc_xn == 2 && (ggml_metal_experiment_step & 1))) {
+    if (nt > 1 || hc_xn == 1 || (hc_xn == 2 && (ggml_metal_experiment_step & 1))) {
         {
             GGML_TENSOR_LOCALS( int32_t, ne0, norm->src[0], ne);
             GGML_TENSOR_LOCALS(uint64_t, nb0, norm->src[0], nb);
@@ -752,9 +751,14 @@ static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fus
         ggml_metal_op_concurrency_reset(ctx);
 
         {
-            static const int nr0 = getenv("QWEN4_HC_XN_NR0") ? atoi(getenv("QWEN4_HC_XN_NR0")) : 1;
+            static const int nr0_env = getenv("QWEN4_HC_XN_NR0") ? atoi(getenv("QWEN4_HC_XN_NR0")) : 1;
+            const int nr0 = nt > 1 ? 2 : nr0_env;
             char name[256];
-            snprintf(name, 256, "kernel_qwen4exp_hc_down_xn_q8_0_nr%d", nr0);
+            if (nt > 1) {
+                snprintf(name, 256, "kernel_qwen4exp_hc_down_xn_nt%d_q8_0", nt);
+            } else {
+                snprintf(name, 256, "kernel_qwen4exp_hc_down_xn_q8_0_nr%d", nr0);
+            }
             ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
             if (!pipeline.pipeline) {
                 pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -768,7 +772,7 @@ static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fus
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float)*nr0, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_rows + nr0 - 1)/nr0, nt, 1, 32, N_SG_Q8_0, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_rows + nr0 - 1)/nr0, nt > 1 ? 1 : nt, 1, 32, N_SG_Q8_0, 1);
         }
     } else {
 
@@ -791,27 +795,7 @@ static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fus
 
     ggml_metal_op_concurrency_reset(ctx);
 
-    if (nt > 1) {
-        char name[256];
-        snprintf(name, 256, "kernel_qwen4exp_hc_down_nt%d_q8_0", nt);
-        ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
-        if (!pipeline.pipeline) {
-            pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-        }
-
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),            1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w_norm),       2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(down->src[0]), 3);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),          4);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),           5);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(up),           6);
-
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
-
-        ggml_metal_encoder_dispatch_threadgroups(enc, args.n_rows, 1, 1, 32, N_SG_Q8_0, 1);
-    } else {
+    {
         auto pipeline = ggml_metal_library_get_pipeline_qwen4exp_hc_down(lib);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
