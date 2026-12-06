@@ -3,7 +3,11 @@
 # name a model. Model code belongs to an arch/<name> branch on top of common (ggml/src/ggml-cuda/arch/<name>/, src/models/,
 # arch options and model hooks); see FORK.md.
 #
-#   scripts/check-common-layer.sh [upstream-ref] [common-ref]
+#   scripts/check-common-layer.sh [upstream-ref] [common-ref] [arch-ref...]
+#
+# Each arch-ref is also checked the other way: an arch branch may change only its own files (src/models/,
+# ggml/src/ggml-cuda/arch/<name>/), its section of FORK.md and its entries in the per-model tables of src/llama-arch.cpp;
+# a change to any other file is generic and belongs in common.
 #
 # MODEL_NAMES (an extended regex, case-insensitive) lists the names to look for; add one with each arch branch.
 # Code lines fail the check; comment lines that only use a model as an example are listed as notes. A line that must
@@ -39,4 +43,13 @@ done < <(git diff -U0 "$upstream" "$common" -- . ':!ggml/src/ggml-cuda/arch' ':!
 if [ $fail -ne 0 ]; then
     echo "model-specific code in $common: move it to an arch branch (arch options, model hooks, the arch fusion table)" >&2
 fi
+
+for arch in "${@:3}"; do
+    while IFS= read -r path; do
+        case $path in
+            src/models/*|ggml/src/ggml-cuda/arch/*|FORK.md|src/llama-arch.cpp) ;;
+            *) echo "error: $arch changes $path: generic code belongs in common" >&2; fail=1 ;;
+        esac
+    done < <(git diff --name-only "$common" "$arch")
+done
 exit $fail
