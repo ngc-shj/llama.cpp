@@ -375,7 +375,24 @@ struct common_sampler * common_sampler_init(
 
         bool use_adaptive_p = false; // see below
 
+        // a greedy chain (see below) picks the largest logit: the samplers that only cut the tail or rescale cannot change
+        // it, and are replaced by one top-k of 1 (each one is work per token and graph nodes with backend sampling, and the
+        // top-k keeps the candidates a backend chain copies to the host to one per row)
+        const bool greedy_end = params.n_probs == 0 && !params.samplers.empty() &&
+            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1)) &&
+            std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end();
+
+        bool greedy_top1 = false;
         for (const auto & cnstr : params.samplers) {
+            if (greedy_end && (cnstr == COMMON_SAMPLER_TYPE_TOP_K || cnstr == COMMON_SAMPLER_TYPE_TOP_P || cnstr == COMMON_SAMPLER_TYPE_MIN_P ||
+                        cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA || cnstr == COMMON_SAMPLER_TYPE_TYPICAL_P || cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE)) {
+                if (!greedy_top1) {
+                    samplers.push_back(llama_sampler_init_top_k(1));
+                    greedy_top1 = true;
+                }
+                continue;
+            }
             switch (cnstr) {
                 case COMMON_SAMPLER_TYPE_DRY:
                     {
