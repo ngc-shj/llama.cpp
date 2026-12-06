@@ -1,0 +1,111 @@
+// kernel arguments of the Qwen4 fusions, shared by qwen4exp-fusion.cpp and qwen4exp.metal
+
+#pragma once
+
+#ifndef __METAL_VERSION__
+#include <stdint.h>
+#endif
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_hc;
+    int32_t  n_rows;   // rows of hc_down|hc_inject
+    int32_t  n_lo;     // hc_up input width
+    int32_t  nth_norm; // threads per row of the unfused rms_norm kernel
+    uint64_t nb_x1;
+    uint64_t nb_wn1;
+    uint64_t nb_xn1;
+    uint64_t nb_down1;
+    uint64_t nb_up1;
+    float    eps;
+    float    scale_lo;
+    float    scale_pre;
+    uint64_t nb_x2;   // token strides
+    uint64_t nb_xn2;
+    uint64_t nb_lo1;
+    uint64_t nb_sc1;
+    uint64_t nb_pre1;
+} ggml_metal_kargs_qwen4exp_hc_mix;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_ff;
+    int32_t  n_used;
+    uint64_t nb_gate_e1;
+    uint64_t nb_gate_e2;
+    uint64_t nb_up_e1;
+    uint64_t nb_up_e2;
+    uint64_t nb_down_e1;
+    uint64_t nb_down_e2;
+    uint64_t nb_gate_sh1;
+    uint64_t nb_up_sh1;
+    uint64_t nb_down_sh1;
+    uint64_t nb_res1;
+    uint64_t nb_dst1;
+    float    post_scale;
+    float    post_bias;
+    uint64_t nb_x1;
+    uint64_t nb_ids1;
+    uint64_t nb_ge2;
+    uint64_t nb_gs1;
+    uint64_t nb_inj1;
+    uint64_t nb_sig1;
+    uint64_t nb_post1;
+    uint64_t nb_w2;
+    uint64_t nb_res2;
+    uint64_t nb_dst2;
+    int32_t  nt;
+    int32_t  has_topk;
+    float    tk_clamp;
+    float    tk_bias;
+    float    tk_scale;
+    uint64_t nb_lg1;
+    int32_t  dbg;
+} ggml_metal_kargs_qwen4exp_moe;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    uint64_t nb_res1;
+    uint64_t nb_dst1;
+    float    scale;
+    float    bias;
+} ggml_metal_kargs_qwen4exp_out_post;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_heads;
+    uint64_t nb01;
+    uint64_t nb_y1;
+    uint64_t nb_b1;
+    uint64_t nb_g1;
+} ggml_metal_kargs_qwen4exp_gdn_gates;
+
+typedef struct {
+    int32_t  ne00;
+    uint64_t nb_x1;
+    uint64_t nb_z1;
+    uint64_t nb_d1;
+    float    eps;
+    uint64_t nb_x2;
+    uint64_t nb_z2;
+    uint64_t nb_d2;
+} ggml_metal_kargs_qwen4exp_gdn_out_gate;
+
+typedef struct {
+    int32_t  n_qk_heads;
+    uint64_t nb_s1;
+    uint64_t nb_x0;
+    uint64_t nb_w1;
+    uint64_t nb_so1;
+    uint64_t nb_q1;
+    uint64_t nb_k1;
+    float    eps;
+    float    scale_q;
+    float    scale_k;
+    uint64_t nb_xt;
+    uint64_t nb_co1;
+    uint64_t nb_q2;
+    uint64_t nb_k2;
+} ggml_metal_kargs_qwen4exp_gdn_conv;
