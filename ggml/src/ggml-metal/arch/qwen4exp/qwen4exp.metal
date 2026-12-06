@@ -1341,6 +1341,93 @@ kernel void kernel_qwen4exp_gdn_conv_nt(
     }
 }
 
+// kernel_qwen4exp_gdn_conv_nt with the taps of a replay history (rs_replay): the window is columns win[0..2] of the
+// history (channels first), the new history is the last n_dst taps, stored channels first
+template <short NT>
+kernel void kernel_qwen4exp_gdn_conv_hist(
+        constant ggml_metal_kargs_qwen4exp_gdn_conv_hist & args,
+        device const char    * hist,
+        device const int32_t * win,
+        device const char    * xnew,
+        device const char    * conv_w,
+        device       char    * hist_out,
+        device       char    * conv_out,
+        device       char    * q_out,
+        device       char    * k_out,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int h  = tgpig.x;
+    const int c0 = h*128 + 4*tiisg;
+
+    const int w0 = win[0], w1 = win[1], w2 = win[2];
+
+    float4 v[NT];
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        const int c = c0 + j;
+        float tap[3 + NT];
+        tap[0] = *(device const float *) (hist + w0*args.nb_h1 + c*sizeof(float));
+        tap[1] = *(device const float *) (hist + w1*args.nb_h1 + c*sizeof(float));
+        tap[2] = *(device const float *) (hist + w2*args.nb_h1 + c*sizeof(float));
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            tap[3 + t] = *(device const float *) (xnew + t*args.nb_x1 + c*sizeof(float));
+        }
+
+        // every tap is read before any is stored: the store may overwrite the window of this channel
+        for (int k = 0; k < args.n_dst; ++k) {
+            *(device float *) (hist_out + k*args.nb_hd1 + c*sizeof(float)) = tap[3 + NT - args.n_dst + k];
+        }
+
+        const float4 w = *(device const float4 *) (conv_w + c*args.nb_w1);
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            float sumf = 0.0f;
+            sumf += dot(float4(tap[t], tap[t + 1], tap[t + 2], tap[t + 3]), w);
+            v[t][j] = sumf/(1.0f + exp(-sumf));
+        }
+    }
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        *(device float4 *) (conv_out + t*args.nb_co1 + c0*sizeof(float)) = v[t];
+    }
+
+    if (h >= 2*args.n_qk_heads) {
+        return;
+    }
+
+    const bool is_q = h < args.n_qk_heads;
+
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        shmem_f32[tiisg] = 0.0f;
+
+        float sumf = 0.0f;
+        sumf += dot(v[t], v[t]);
+        sumf = simd_sum(sumf);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg == 0) {
+            shmem_f32[0] = sumf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        sumf = shmem_f32[tiisg];
+        sumf = simd_sum(sumf);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float mean  = sumf/128;
+        const float scale = 1.0f/sqrt(mean + args.eps);
+
+        device char * dst = is_q ? q_out + h*args.nb_q1 + t*args.nb_q2 : k_out + (h - args.n_qk_heads)*args.nb_k1 + t*args.nb_k2;
+        ((device float4 *) dst)[tiisg] = (v[t]*scale)*(is_q ? args.scale_q : args.scale_k);
+    }
+}
+
+typedef decltype(kernel_qwen4exp_gdn_conv_hist<1>) kernel_qwen4exp_gdn_conv_hist_t;
+
+template [[host_name("kernel_qwen4exp_gdn_conv_hist_nt1")]] kernel kernel_qwen4exp_gdn_conv_hist_t kernel_qwen4exp_gdn_conv_hist<1>;
+template [[host_name("kernel_qwen4exp_gdn_conv_hist_nt2")]] kernel kernel_qwen4exp_gdn_conv_hist_t kernel_qwen4exp_gdn_conv_hist<2>;
+template [[host_name("kernel_qwen4exp_gdn_conv_hist_nt3")]] kernel kernel_qwen4exp_gdn_conv_hist_t kernel_qwen4exp_gdn_conv_hist<3>;
+template [[host_name("kernel_qwen4exp_gdn_conv_hist_nt4")]] kernel kernel_qwen4exp_gdn_conv_hist_t kernel_qwen4exp_gdn_conv_hist<4>;
+
 typedef decltype(kernel_qwen4exp_gdn_conv_nt<2>) kernel_qwen4exp_gdn_conv_nt_t;
 
 template [[host_name("kernel_qwen4exp_gdn_conv_nt2")]] kernel kernel_qwen4exp_gdn_conv_nt_t kernel_qwen4exp_gdn_conv_nt<2>;
