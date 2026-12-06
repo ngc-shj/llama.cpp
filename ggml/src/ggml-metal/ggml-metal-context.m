@@ -369,15 +369,15 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             }
             {
                 // GPU idle before this graph, by (previous graph size -> this graph size)
-                static double prev_end = 0; static int prev_nodes = 0;
+                static double graph_end_prev = 0; static int prev_nodes = 0;
                 static int tk[64][2]; static double tt[64]; static long tc[64]; static int tn = 0;
-                if (prev_end > 0 && first > prev_end) {
+                if (graph_end_prev > 0 && first > graph_end_prev) {
                     int k = 0;
                     for (; k < tn && !(tk[k][0] == prev_nodes && tk[k][1] == ggml_metal_experiment_last_nodes); ++k) {}
                     if (k == tn && tn < 64) { tk[tn][0] = prev_nodes; tk[tn][1] = ggml_metal_experiment_last_nodes; tt[tn] = 0; tc[tn] = 0; tn++; }
-                    if (k < 64) { tt[k] += first - prev_end; tc[k]++; }
+                    if (k < 64) { tt[k] += first - graph_end_prev; tc[k]++; }
                 }
-                prev_end = last; prev_nodes = ggml_metal_experiment_last_nodes;
+                graph_end_prev = last; prev_nodes = ggml_metal_experiment_last_nodes;
                 if (n_sync % 256 == 0) {
                     for (int j = 0; j < tn; ++j) {
                         if (tc[j] > 8) fprintf(stderr, "GPU_IDLE %d -> %d n=%ld gap=%.3f ms\n", tk[j][0], tk[j][1], tc[j], 1e3*tt[j]/tc[j]);
@@ -651,7 +651,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     // decode queues the next step before waiting) they would otherwise pile up
     {
         size_t n_done = 0;
-        while (n_done < ctx->cmd_bufs_ext.count && [ctx->cmd_bufs_ext[n_done] status] == MTLCommandBufferStatusCompleted) {
+        while (n_done < ctx->cmd_bufs_ext.count && [(id<MTLCommandBuffer>) ctx->cmd_bufs_ext[n_done] status] == MTLCommandBufferStatusCompleted) {
             n_done++;
         }
         if (n_done > 0 && n_done < ctx->cmd_bufs_ext.count) {
