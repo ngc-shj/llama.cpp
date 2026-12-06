@@ -224,8 +224,12 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 }
 
 // true when every draft row of the ubatch draws at 1/temp 0, i.e. argmax (the anchor rows hold f_rnn)
+// a block whose state rows stay on the device and that has no host rows is greedy, see llama_set_embeddings_nextn_dev_self()
 static bool dspark_draws_greedy(const llama_ubatch & ubatch, int64_t n_embd_state) {
     const int64_t n_blocks = ubatch.n_seqs_unq;
+    if (!ubatch.embd_state && ubatch.data && !ubatch.data->embd_state_row.empty()) {
+        return true;
+    }
     if (!ubatch.embd_state || n_blocks == 0 || ubatch.n_tokens % n_blocks != 0) {
         return false;
     }
@@ -508,7 +512,8 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * rnn_state  = nullptr;
     bool          greedy     = false;
-    if (hparams.dspark_f_rnn && ubatch.embd_state) {
+    const bool has_state_rows = ubatch.data && !ubatch.data->embd_state_row.empty();
+    if (hparams.dspark_f_rnn && (ubatch.embd_state || has_state_rows)) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
         res->t_inp_tokens = inp_tokens;
@@ -517,9 +522,20 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
         auto inp = std::make_unique<llm_graph_input_dspark_state>(n_embd, greedy);
         inp->tokens = inp_tokens;
-        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(inp->h);
-        rnn_state = inp->h;
+        if (ubatch.embd_state) {
+            inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(inp->h);
+            rnn_state = inp->h;
+        }
+        // the context state rows stay on the device: host rows, if any, carry the draws, see
+        // llama_set_embeddings_nextn_dev_self()
+        if (has_state_rows) {
+            GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd);
+            inp->h_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(inp->h_rows);
+            ggml_tensor * rows = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+            rnn_state = rnn_state ? ggml_add(ctx0, rnn_state, rows) : rows;
+        }
         res->add_input(std::move(inp));
     } else {
         inp_tokens = build_inp_tokens();
