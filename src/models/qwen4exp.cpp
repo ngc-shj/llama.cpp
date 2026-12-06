@@ -736,6 +736,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             mask = ggml_scale_bias(ctx0, mask, 1.0f, 0.5f - (float) mtp_vocab);
             mask = ggml_scale(ctx0, ggml_step(ctx0, mask), -1e30f);
             cur = ggml_add(ctx0, full, mask);
+        } else if (model.output_draft_ids) {
+            // a head over a subset of the vocabulary: its logits go to their tokens, the others get -1e30
+            ggml_tensor * sub  = build_lora_mm(model.output_draft, cur);                       // [n_sub, n]
+            ggml_tensor * full = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, sub->ne[1], n_vocab_out); // [n, n_vocab]
+            full = ggml_fill(ctx0, full, -1e30f);
+            full = ggml_set_rows(ctx0, full, ggml_cont(ctx0, ggml_transpose(ctx0, sub)), model.output_draft_ids);
+            cur  = ggml_cont(ctx0, ggml_transpose(ctx0, full));
         } else {
             cur = build_lora_mm(model.output_draft ? model.output_draft : model.output, cur);
         }
