@@ -30,7 +30,7 @@ To make another model fast on this fork, start with `TUNING.md`.
 | --- | --- | --- |
 | A kernel or op any model can use (e.g. tiled MoE, batched copies, a flash-attention feature) | common | `ggml/`, `ggml/src/ggml-cuda/*.cu` |
 | A fusion of a subgraph only one model builds, and its kernels | arch | `ggml/src/ggml-cuda/arch/<name>/`, which defines `ggml_cuda_fusion_<name>()`; the build lists it in a generated table (see `ggml-cuda/fusion.cuh`). Each fusion calls `ggml_cuda_fusion_range_ok()` before it launches |
-| The same on Metal: a fusion and its kernels | arch | `ggml/src/ggml-metal/arch/<name>/`: `*.cpp` registered with `ggml_metal_register_fusion()`, kernels in `<name>.metal`, their arguments in `<name>-impl.h` (see `ggml-metal/ggml-metal-arch.h`) |
+| The same on Metal: a fusion and its kernels | arch | `ggml/src/ggml-metal/arch/<name>/`: `*.cpp` registered with `ggml_metal_register_fusion()` from `ggml_metal_arch_register_<name>()`, kernels in `<name>.metal`, their arguments in `<name>-impl.h` (see `ggml-metal/ggml-metal-arch.h`) |
 | The graph of a model | arch | `src/models/<name>.cpp`, `src/models/models.h` |
 | A switch of one model | arch | an arch option: `llama_set_arch_option(ctx, "<name>.<key>", value)` or `--arch-option <name>.<key>=<value>`, read in the graph with `cparams.arch_option()` |
 | A model-specific decision inside the context (e.g. what to reserve) | common declares, arch overrides | a virtual hook on `llama_model` (e.g. `reserve_as_embd()`) |

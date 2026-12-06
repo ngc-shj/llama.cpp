@@ -1442,6 +1442,12 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+void common_set_arch_options(llama_context * ctx, const common_params & params) {
+    for (const auto & [key, value] : params.arch_options) {
+        llama_set_arch_option(ctx, key.c_str(), value);
+    }
+}
+
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     common_init_result_ptr res(new common_init_result(params, model_only));
 
