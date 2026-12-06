@@ -140,6 +140,7 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_arch_option(const char * key, int64_t value);
     void set_mtp_chain(int32_t n_chain);
+    void set_mtp_chain_accept(bool value) { cparams.mtp_chain_accept = value; }
 
     bool set_tokens_dev(bool value, int32_t n_skip);
     bool set_tokens_dev_rows(int64_t row0, int64_t n_rows, const llama_token * data);

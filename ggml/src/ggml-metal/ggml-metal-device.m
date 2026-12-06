@@ -2168,6 +2168,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 };
             }
         case GGML_OP_NGRAM_HASH:
+        case GGML_OP_PREFIX_MATCH:
             return true;
         case GGML_OP_GET_ROWS:
             return op->src[0]->type != GGML_TYPE_TQ1_0 &&

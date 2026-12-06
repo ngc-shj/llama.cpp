@@ -2897,6 +2897,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     if (cparams.tok_src) {
         ggml_build_forward_expand(gf, inp->tokens);
         ids0 = ggml_view_1d(ctx0, cparams.tok_src, ubatch.n_tokens, 0);
+        build_tok_src_copy(ids0);
     }
 
     {
@@ -4784,6 +4785,16 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
 
     res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_tok_src_copy(ggml_tensor * ids) const {
+    // a copy of the ids read from another context's token buffer in the last rows of our own, for the memory cells (the
+    // source may be overwritten by a decode queued behind this one before the host reads them)
+    if (cparams.tok_dev && ids->ne[0] <= LLAMA_TOK_DEV_IDS) {
+        ggml_tensor * dst = ggml_view_1d(ctx0, cparams.tok_dev, ids->ne[0],
+                (cparams.tok_dev->ne[0] - LLAMA_TOK_DEV_IDS)*ggml_element_size(cparams.tok_dev));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ids, dst));
+    }
 }
 
 void llm_graph_context::build_tokens_dev() const {
