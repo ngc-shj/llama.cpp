@@ -2609,6 +2609,32 @@ struct ggml_tensor * ggml_ngram_hash(
     return result;
 }
 
+struct ggml_tensor * ggml_ngram_hash_win(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * tok,
+        struct ggml_tensor  * prev,
+        struct ggml_tensor  * mults,
+        struct ggml_tensor  * heads,
+        int32_t               eos) {
+    GGML_ASSERT(tok->type == GGML_TYPE_I32 && prev->type == GGML_TYPE_I32 && mults->type == GGML_TYPE_I32 && heads->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(tok) && ggml_is_contiguous(prev) && ggml_is_contiguous(mults) && ggml_is_contiguous(heads));
+    GGML_ASSERT(heads->ne[0] == 3 && ggml_nelements(mults) == 2*(ggml_nelements(prev) + 1) && ggml_nelements(prev) <= 7);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, heads->ne[1], ggml_nelements(tok));
+
+    // params[2] = 1: window mode (params 0, 1 hold m0 in the mix mode)
+    const int32_t params[4] = { 0, 0, 1, eos };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_NGRAM_HASH;
+    result->src[0] = tok;
+    result->src[1] = prev;
+    result->src[2] = heads;
+    result->src[3] = mults;
+
+    return result;
+}
+
 // ggml_repeat
 
 struct ggml_tensor * ggml_repeat(

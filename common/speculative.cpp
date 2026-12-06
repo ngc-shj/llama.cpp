@@ -222,6 +222,11 @@ struct common_speculative_impl {
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+
+    // a draft whose ids stayed on the device: the rows of the verify batch to read there, 0 if none
+    virtual int32_t draft_dev_rows(llama_seq_id /*seq_id*/) const { return 0; }
+    // the ids of such a draft, once the decode that verified it is synchronized
+    virtual bool resolve_draft(llama_seq_id /*seq_id*/, llama_tokens & /*draft*/) { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 };
 
@@ -2174,6 +2179,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<fold_row>> fold;        // [n_seq]
     std::vector<int32_t>               pending_row; // [n_seq] device row holding pending_h, -1 if unknown
 
+    // greedy chained two-token drafts whose ids stay on the device: the draft writes them to rows 1, 2 of its token
+    // buffer (row 0 is the last sampled token) and the verify reads its batch from there, queued right behind the draft,
+    // without a host round trip in between (llama_set_tokens_dev; MTP_DEV_TOKENS=0 turns it off)
+    int  dev_tok     = -1; // -1: not set up yet
+    bool dev_pending = false;
+
+    bool dev_tok_setup() {
+        if (dev_tok < 0) {
+            static const bool on = getenv("MTP_DEV_TOKENS") == nullptr || atoi(getenv("MTP_DEV_TOKENS")) != 0;
+            dev_tok = on && n_seq == 1 && params.n_max == 2 && !params.probabilistic &&
+                llama_set_tokens_dev(params.ctx_dft, true, 1) && llama_set_ctx_tokens_src(params.ctx_tgt, params.ctx_dft);
+            if (!dev_tok) {
+                llama_set_tokens_dev(params.ctx_dft, false, 0);
+            }
+        }
+        return dev_tok == 1;
+    }
+
     bool fold_enabled() const {
         static const bool on = getenv("MTP_FOLD") == nullptr || atoi(getenv("MTP_FOLD")) != 0;
         return on && dev_rows && !chain_heads && !is_mem_shared && n_seq == 1;
@@ -2604,9 +2627,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     i_last[seq_id] = chain_idx;
                 }
             } else {
+                const bool dev = i == 0 && chain_idx >= 0 && n_seq == 1 && !dparams[0].result_q && dev_tok_setup();
+                if (dev) {
+                    llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[0].id_last);
+                }
                 llama_set_mtp_chain(ctx_dft, i == 0 && chain_idx >= 0 ? 1 : 0);
                 ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                 llama_set_mtp_chain(ctx_dft, 0);
+                if (dev && ret == 0) {
+                    // the ids stay on the device: placeholders until resolve_draft()
+                    dparams[0].result->assign(2, dparams[0].id_last);
+                    dev_pending = true;
+                    break;
+                }
             }
             if (getenv("SPEC_COUNT")) { static long n = 0; if (++n % 200 == 0) fprintf(stderr, "SPEC_COUNT draft steps=%ld (step %d, n_tok=%d)\n", n, i, batch.size()); }
             if (ret != 0) {
@@ -2710,6 +2743,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result->clear();
             }
         }
+    }
+
+    int32_t draft_dev_rows(llama_seq_id seq_id) const override {
+        return dev_pending && seq_id == 0 ? 3 : 0;
+    }
+
+    bool resolve_draft(llama_seq_id seq_id, llama_tokens & draft) override {
+        if (!dev_pending || seq_id != 0) {
+            return false;
+        }
+        dev_pending = false;
+        draft.resize(2);
+        return llama_get_tokens_dev_rows(params.ctx_dft, 1, 2, draft.data());
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
@@ -4032,6 +4078,20 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 }
 
 // TODO: support the case of more than one speculative implementations having a state
+int32_t common_speculative_draft_on_device(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
+        return 0;
+    }
+    return spec->impl_last[seq_id]->draft_dev_rows(seq_id);
+}
+
+bool common_speculative_resolve_draft(common_speculative * spec, llama_seq_id seq_id, llama_tokens & draft) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
+        return false;
+    }
+    return spec->impl_last[seq_id]->resolve_draft(seq_id, draft);
+}
+
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
     if (spec == nullptr) {
         return false;

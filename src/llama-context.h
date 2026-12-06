@@ -197,6 +197,8 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_mtp_chain(int32_t n_chain);
 
+    bool get_tokens_dev_rows(int64_t row0, int64_t n_rows, llama_token * data);
+
     bool        pipe_begin(llama_token first_token);
     llama_token pipe_wait();
     void        pipe_end();
@@ -566,9 +568,6 @@ private:
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
 
-    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
-    // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
-    // ordered with the reader context like the layer input buffer
     // pipelined decode (llama_pipe_begin): the token ring, one scheduler + graph per parity, a completion event per
     // parity, and the steps submitted / read
     ggml_context_ptr        ctx_pipe;
@@ -581,6 +580,16 @@ private:
     std::array<llama_pos, 2>               pipe_pos = { -1, -1 };
     int64_t pipe_n_submit = 0;
     int64_t pipe_n_read   = 0;
+
+    // the cells of a batch whose ids were read on the device (llama_set_tokens_dev_next) hold placeholders until its
+    // ids come back with the outputs
+    std::vector<int32_t>    tok_patch;
+    llama_seq_id            tok_patch_seq = -1;
+    llama_pos               tok_patch_pos = -1;
+
+    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+    // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
+    // ordered with the reader context like the layer input buffer
 
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;

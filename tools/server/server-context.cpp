@@ -4899,6 +4899,54 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // the ids of a draft that stayed on the device replace its placeholders in the draft, the batch and the prompt
+        auto resolve_draft = [&](server_slot & slot) {
+            llama_tokens ids;
+            if (!common_speculative_resolve_draft(spec.get(), slot.id, ids)) {
+                return;
+            }
+            const size_t n = std::min(ids.size(), slot.spec_draft.size());
+            const bool in_batch = slot.spec_i_batch.size() == slot.spec_draft.size() + 1;
+            for (size_t k = 0; k < n; ++k) {
+                slot.spec_draft[k] = ids[k];
+                if (in_batch) {
+                    const int32_t ib = slot.spec_i_batch[k + 1];
+                    batch.tokens[ib].token = ids[k];
+                    if (ib >= off && ib - off < batch.view.size()) {
+                        batch.view.tokens[ib - off].id = ids[k];
+                    }
+                }
+            }
+            if (in_batch) {
+                const size_t n_draft = slot.spec_draft.size();
+                const size_t n_keep  = slot.prompt.tokens.size() - n_draft;
+                slot.prompt.tokens.keep_first(n_keep);
+                slot.prompt.tokens.insert(slot.spec_draft);
+            }
+        };
+
+        // a draft whose ids stayed on the device: the verify reads them there, queued right behind the draft; a batch of
+        // another shape takes them from the host first
+        if (spec) {
+            for (auto & slot : slots) {
+                const int32_t n_dev = common_speculative_draft_on_device(spec.get(), slot.id);
+                if (n_dev == 0) {
+                    continue;
+                }
+                if (off == 0 && n_dev == batch.view.size() && (int32_t) slot.spec_i_batch.size() == n_dev &&
+                        (int32_t) slot.spec_draft.size() == n_dev - 1 && slot.spec_i_batch[0] == 0) {
+                    llama_set_tokens_dev_next(ctx_tgt, n_dev);
+                } else {
+                    if (getenv("MTP_DEV_DEBUG")) {
+                        fprintf(stderr, "MTP_DEV host resolve: n_dev %d view %d i_batch %zu draft %zu off %d\n", n_dev, batch.view.size(),
+                                slot.spec_i_batch.size(), slot.spec_draft.size(), off);
+                    }
+                    resolve_draft(slot);
+                    batch.render(off, batch.view.size());
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -4938,6 +4986,13 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        // the drafted ids come back with the verify
+        if (spec) {
+            for (auto & slot : slots) {
+                resolve_draft(slot);
+            }
+        }
 
         if (ret != 0) {
             {

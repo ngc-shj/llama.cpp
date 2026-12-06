@@ -4941,6 +4941,19 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+void llm_graph_context::build_tokens_dev() const {
+    // with backend samplers, build_sampling() writes the sampled ids
+    if (!tok_dev_out || !samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
+        return;
+    }
+
+    // the greedy pick of each output row, from row tok_dev_skip on (see llama_set_tokens_dev)
+    ggml_tensor * ids = ggml_argmax(ctx0, res->t_logits);
+    const int64_t n   = std::min<int64_t>(ids->ne[0], tok_dev_out->ne[0] - tok_dev_skip);
+    ggml_tensor * dst = ggml_view_1d(ctx0, tok_dev_out, n, tok_dev_skip*ggml_element_size(tok_dev_out));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, ids, n, 0), dst));
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;

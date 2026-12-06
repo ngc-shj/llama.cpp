@@ -1218,6 +1218,11 @@ extern "C" {
     // false when token_embd is in host memory (e.g. -ot token_embd=MTL0 makes it true)
     LLAMA_API bool llama_mtp_chain_supported(const struct llama_context * ctx);
 
+    // Read rows of the token device buffer (see llama_set_tokens_dev()), after the decodes that write them; without
+    // backend samplers the graph writes the argmax of each output row there. A batch read on the device
+    // (llama_set_tokens_dev_next()) gets its real ids in its memory cells once its outputs are synchronized.
+    LLAMA_API bool llama_get_tokens_dev_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, llama_token * data);
+
     // Pipelined greedy decode of one sequence (EXPERIMENT): one-token llama_decode calls take their input token from
     // the device (the argmax of the previous step) and return without waiting, so the next step can be queued while
     // one runs. Their batch token is a placeholder; the step outputs nothing to the host except its token:

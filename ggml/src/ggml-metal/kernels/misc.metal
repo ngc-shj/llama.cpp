@@ -1029,3 +1029,38 @@ kernel void kernel_ngram_hash(
     const ulong mixed = (ulong) (uint) tok[i]*mult ^ k;
     dst[i*dims.x + h] = (int32_t) (mixed % (ulong) (uint) hp[1] + (uint) hp[2]);
 }
+
+// ggml_ngram_hash_win: the window of row i is rows i-1, i-2, .. of tok, then prev (oldest first); one thread per (h, i)
+kernel void kernel_ngram_hash_win(
+        constant int2 & dims,   // n_heads, n_prev
+        constant int  & eos,
+        device const int32_t  * tok,
+        device const int32_t  * prev,
+        device const uint32_t * mults,
+        device const int32_t  * heads,
+        device       int32_t  * dst,
+        uint2 tpig[[thread_position_in_grid]]) {
+    const int h = tpig.x, i = tpig.y;
+    if (h >= dims.x) {
+        return;
+    }
+    const int n_prev = dims.y;
+    device const int32_t * hp = heads + 3*h;
+
+    ulong k = 0;
+    ulong term = 0;
+    bool cut = false;
+    for (int s = 1; s <= n_prev; ++s) {
+        const int j = i - s;
+        const int t = cut ? -1 : (j >= 0 ? tok[j] : prev[n_prev + j]);
+        cut = cut || t < 0 || t == eos;
+        const ulong m = (ulong) mults[2*s] | ((ulong) mults[2*s + 1] << 32);
+        k ^= (ulong) (long) (cut ? eos : t) * m;
+        if (s - 1 == hp[0]) {
+            term = k;
+        }
+    }
+    const ulong m0    = (ulong) mults[0] | ((ulong) mults[1] << 32);
+    const ulong mixed = (ulong) (long) tok[i]*m0 ^ term;
+    dst[i*dims.x + h] = (int32_t) (mixed % (ulong) (uint) hp[1] + (uint) hp[2]);
+}

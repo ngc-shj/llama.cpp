@@ -933,6 +933,17 @@ extern "C" {
             struct ggml_tensor  * heads,
             uint64_t              m0);
 
+    // the same hash with the n-gram window on the device: the predecessors of row i are rows i-1, i-2, .. of tok, then
+    // prev (I32 [n_gram - 1], oldest first, < 0 for none); an eos (or none) in the window reads as eos for it and every
+    // older token. mults: I32 [2*n_gram] (u64 as lo, hi), mults[s] for the token s positions back (mults[0] = m0)
+    GGML_API struct ggml_tensor * ggml_ngram_hash_win(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * tok,
+            struct ggml_tensor  * prev,
+            struct ggml_tensor  * mults,
+            struct ggml_tensor  * heads,
+            int32_t               eos);
+
     // if a is the same shape as b, and a is not parameter, return a
     // otherwise, return a new tensor: repeat(a) to fit in b
     GGML_API struct ggml_tensor * ggml_repeat(

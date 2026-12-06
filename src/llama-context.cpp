@@ -1287,6 +1287,17 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // a batch read its ids from the device: its cells hold placeholders, the n-gram history of later batches reads them
+    if (!tok_patch.empty() && ctx_tokens_src && ctx_tokens_src->tok_dev) {
+        ggml_backend_tensor_get(ctx_tokens_src->tok_dev, tok_patch.data(), 0, tok_patch.size()*sizeof(int32_t));
+        if (auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            for (size_t i = 0; i < tok_patch.size(); ++i) {
+                mem->get_mem_attn()->seq_set_tok(tok_patch_seq, tok_patch_pos + (llama_pos) i, tok_patch[i]);
+            }
+        }
+        tok_patch.clear();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -2197,6 +2208,15 @@ void llama_context::set_mtp_chain(int32_t n_chain) {
     cparams.mtp_chain = n_chain;
 }
 
+bool llama_context::get_tokens_dev_rows(int64_t row0, int64_t n_rows, llama_token * data) {
+    if (!tok_dev || row0 < 0 || n_rows < 0 || row0 + n_rows > tok_dev->ne[0]) {
+        return false;
+    }
+    synchronize();
+    ggml_backend_tensor_get(tok_dev, data, row0*sizeof(llama_token), n_rows*sizeof(llama_token));
+    return true;
+}
+
 bool llama_context::pipe_begin(llama_token first_token) {
     if (!model.has_decode_pipeline()) {
         LLAMA_LOG_ERROR("%s: the graph of this model does not read its token from the device\n", __func__);
@@ -2808,6 +2828,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+
     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
     if (has_state_row && !supports_state_row()) {
         LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
@@ -2821,6 +2842,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 n_tokens_dev > (int32_t) cparams.n_ubatch || n_tokens_dev > ctx_tokens_src->tok_dev->ne[0])) {
         LLAMA_LOG_ERROR("%s: cannot read %d token ids from the device for a batch of %zu\n", __func__, n_tokens_dev, batch_inp.tokens.size());
         return -1;
+    }
+    // a batch read on the device is queued behind the decode that wrote its ids: its host input copies must not wait
+    // for the device queue (the inputs of the last decode of this context are no longer read, it was synchronized for
+    // its outputs); its cells get their ids back with the outputs, one sequence only (tok_patch)
+    if (n_tokens_dev > 0 && batch_inp.tokens[0].seq_ids.size() != 1) {
+        LLAMA_LOG_ERROR("%s: a batch with token ids on the device must be of one sequence\n", __func__);
+        return -1;
+    }
+    struct async_inputs_reset {
+        ggml_backend_sched_t s;
+        bool on;
+        ~async_inputs_reset() {
+            if (on) {
+                ggml_backend_sched_set_async_inputs(s, false);
+            }
+        }
+    } async_inputs_guard { sched.get(), n_tokens_dev > 0 };
+    if (n_tokens_dev > 0) {
+        ggml_backend_sched_set_async_inputs(sched.get(), true);
     }
 
     const auto & vocab   = model.vocab;
@@ -3314,7 +3354,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
+    // the cells of the batch now exist: the next synchronize gives them the ids read on the device
+    if (n_tokens_dev > 0) {
+        tok_patch.assign(n_tokens_dev, LLAMA_TOKEN_NULL);
+        tok_patch_seq = *batch_inp.tokens[0].seq_ids.begin();
+        tok_patch_pos = batch_inp.tokens[0].pos[0];
+    }
 
+    if (layer_inp_dev && ev_layer_inp_written) {
+        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
@@ -5729,6 +5778,10 @@ void llama_set_mtp_chain(llama_context * ctx, int32_t n_chain) {
 bool llama_mtp_chain_supported(const llama_context * ctx) {
     const auto & model = ctx->get_model();
     return model.has_mtp_chain() && model.tok_embd && model.tok_embd->buffer && !ggml_backend_buffer_is_host(model.tok_embd->buffer);
+}
+
+bool llama_get_tokens_dev_rows(llama_context * ctx, int64_t row0, int64_t n_rows, llama_token * data) {
+    return ctx->get_tokens_dev_rows(row0, n_rows, data);
 }
 
 bool llama_pipe_begin(llama_context * ctx, llama_token first_token) {

@@ -1656,6 +1656,36 @@ void ggml_compute_forward_ngram_hash(
     const ggml_tensor * mix   = dst->src[1];
     const ggml_tensor * heads = dst->src[2];
 
+    if (ggml_get_op_params_i32(dst, 2) == 1) {
+        // window mode, see ggml_ngram_hash_win
+        const int32_t   eos    = ggml_get_op_params_i32(dst, 3);
+        const int32_t * tk     = (const int32_t *) tok->data;
+        const int32_t * prev   = (const int32_t *) mix->data;
+        const uint32_t * mults = (const uint32_t *) dst->src[3]->data;
+        const int64_t n_prev  = ggml_nelements(mix);
+        const int64_t n_heads = heads->ne[1];
+        const int64_t n       = ggml_nelements(tok);
+        auto mult = [&](int64_t s) { return (uint64_t) mults[2*s] | ((uint64_t) mults[2*s + 1] << 32); };
+        for (int64_t i = 0; i < n; ++i) {
+            uint64_t terms[8];
+            uint64_t k = 0;
+            bool cut = false;
+            for (int64_t s = 1; s <= n_prev; ++s) {
+                const int64_t j = i - s;
+                const int32_t t = cut ? -1 : (j >= 0 ? tk[j] : prev[n_prev + j]);
+                cut = cut || t < 0 || t == eos;
+                k ^= (uint64_t) (int64_t) (cut ? eos : t) * mult(s);
+                terms[s - 1] = k;
+            }
+            for (int64_t h = 0; h < n_heads; ++h) {
+                const int32_t * hp = (const int32_t *) heads->data + 3*h;
+                const uint64_t mixed = (uint64_t) (int64_t) tk[i]*mult(0) ^ terms[hp[0]];
+                *(int32_t *) ((char *) dst->data + i*dst->nb[1] + h*dst->nb[0]) = (int32_t) (mixed % (uint64_t) (uint32_t) hp[1] + (uint32_t) hp[2]);
+            }
+        }
+        return;
+    }
+
     const uint64_t m0 = (uint64_t) (uint32_t) ggml_get_op_params_i32(dst, 0) | ((uint64_t) (uint32_t) ggml_get_op_params_i32(dst, 1) << 32);
 
     const int64_t n_heads = heads->ne[1];

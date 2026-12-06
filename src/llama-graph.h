@@ -1662,6 +1662,9 @@ struct llm_graph_context {
 
     void build_sampling() const;
 
+    // the argmax of the output rows into the token device buffer, see llama_set_tokens_dev()
+    void build_tokens_dev() const;
+
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;
 
