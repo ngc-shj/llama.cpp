@@ -48,6 +48,13 @@
 
 // EXPERIMENT: SERVER_SPEC_TIME=1 prints where the host time of a speculative round goes (ms between marks, averaged)
 static void spec_mark(int k) {
+#if defined(__APPLE__)
+    // with GGML_METAL_TIMELINE: the mark on the clock of the GPU timestamps ("TH <k> <seconds>")
+    static const bool tl = getenv("GGML_METAL_TIMELINE") != nullptr;
+    if (tl) {
+        fprintf(stderr, "TH %d %.7f\n", k, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9);
+    }
+#endif
     static const bool on = getenv("SERVER_SPEC_TIME") != nullptr;
     if (!on) {
         return;
@@ -61,7 +68,7 @@ static void spec_mark(int k) {
         n[k]++;
     }
     last = now;
-    if (k == 0 && n[0] > 0 && n[0] % 400 == 0) {
+    if (k == 0 && n[0] > 0 && n[0] % 100 == 0) {
         fprintf(stderr, "SPEC_TIME (ms ending at mark): 0 submit-tgt %.3f | 1 tgt-returned %.3f | 2 process %.3f | 3 accepted %.3f | 4 draft-start %.3f | 5 draft-done %.3f\n",
                 acc[0]/n[0], n[1] ? acc[1]/n[1] : 0.0, n[2] ? acc[2]/n[2] : 0.0, n[3] ? acc[3]/n[3] : 0.0, n[4] ? acc[4]/n[4] : 0.0, n[5] ? acc[5]/n[5] : 0.0);
     }
