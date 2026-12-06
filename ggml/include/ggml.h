@@ -511,6 +511,9 @@ extern "C" {
         // ...is an input that changes in few places between graph runs: the scheduler keeps its device copy in a buffer
         // of its own and uploads only the changed bytes (a decode-step attention mask over a long cache)
         GGML_TENSOR_FLAG_INPUT_KEPT      = 128,
+        // ...may be computed by a kernel that sums or rounds differently from the reference one: faster, not bitwise
+        // the same; set by a graph that accepts it (see llama_model::graph_any_order())
+        GGML_TENSOR_FLAG_ANY_ORDER       = 256,
     };
 
     enum ggml_tri_type {

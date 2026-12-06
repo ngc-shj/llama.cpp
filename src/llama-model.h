@@ -1079,6 +1079,10 @@ struct llama_model {
     // buffer of a token graph it never runs
     virtual bool reserve_as_embd(uint32_t /*n_tokens*/, uint32_t /*n_seq_max*/) const { return false; }
 
+    // whether the graphs of this arch accept kernels that sum or round differently from the reference ones
+    // (GGML_TENSOR_FLAG_ANY_ORDER on every node); other archs keep the reference numerics
+    virtual bool graph_any_order() const { return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

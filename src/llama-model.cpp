@@ -3802,7 +3802,14 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->res->set_outputs(params);
 
-    return llm->res->get_gf();
+    ggml_cgraph * gf = llm->res->get_gf();
+    if (graph_any_order()) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_graph_node(gf, i)->flags |= GGML_TENSOR_FLAG_ANY_ORDER;
+        }
+    }
+
+    return gf;
 }
 
 
