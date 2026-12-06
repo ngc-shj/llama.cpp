@@ -546,7 +546,10 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
             }
             return v;
         }();
-        if (!skips.empty() && (ggml_metal_experiment_step & 1)) {
+        // GGML_METAL_SKIP_GRAPH=<n_nodes>: on every graph of that size instead of the odd graph computes
+        static const int skip_graph = getenv("GGML_METAL_SKIP_GRAPH") ? atoi(getenv("GGML_METAL_SKIP_GRAPH")) : 0;
+        const bool skip_now = skip_graph > 0 ? ggml_metal_experiment_last_nodes == skip_graph : (ggml_metal_experiment_step & 1) != 0;
+        if (!skips.empty() && skip_now) {
             const ggml_tensor * node = ctx->node(idx);
             bool match = false;
             for (const auto & sk : skips) {

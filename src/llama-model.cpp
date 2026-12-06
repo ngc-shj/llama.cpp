@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -2499,14 +2500,36 @@ void llama_model_base::load_tensors_draft_head() {
 
     const int64_t t_start_us = ggml_time_us();
 
+    // LLAMA_DRAFT_VOCAB=<file of token ids>: the draft head keeps only these rows (output_draft_ids maps a row to its
+    // token), the drafts that matter are the likely tokens
+    std::vector<int32_t> vocab_ids;
+    if (const char * path = getenv("LLAMA_DRAFT_VOCAB")) {
+        std::ifstream f(path);
+        if (!f) {
+            throw std::runtime_error(format("LLAMA_DRAFT_VOCAB: cannot read %s", path));
+        }
+        for (int64_t id; f >> id; ) {
+            if (id < 0 || id >= output->ne[1]) {
+                throw std::runtime_error(format("LLAMA_DRAFT_VOCAB: token id %lld out of range", (long long) id));
+            }
+            vocab_ids.push_back((int32_t) id);
+        }
+    }
+
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
         /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx { ggml_init(params) };
-    ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), type, output->ne[0], output->ne[1]);
+    const int64_t nr = vocab_ids.empty() ? output->ne[1] : (int64_t) vocab_ids.size();
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), type, output->ne[0], nr);
     ggml_set_name(dst, "output_draft.weight");
+    ggml_tensor * ids = nullptr;
+    if (!vocab_ids.empty()) {
+        ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, nr);
+        ggml_set_name(ids, "output_draft_ids");
+    }
 
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
     ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
@@ -2516,7 +2539,6 @@ void llama_model_base::load_tensors_draft_head() {
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     const int64_t ne0 = output->ne[0];
-    const int64_t nr  = output->ne[1];
     const int64_t chunk = 8192;
 
     std::vector<uint8_t> src_rows(chunk*output->nb[1]);
@@ -2525,7 +2547,13 @@ void llama_model_base::load_tensors_draft_head() {
 
     for (int64_t r0 = 0; r0 < nr; r0 += chunk) {
         const int64_t n = std::min(chunk, nr - r0);
-        ggml_backend_tensor_get(output, src_rows.data(), r0*output->nb[1], n*output->nb[1]);
+        if (ids) {
+            for (int64_t r = 0; r < n; ++r) {
+                ggml_backend_tensor_get(output, src_rows.data() + r*output->nb[1], vocab_ids[r0 + r]*output->nb[1], output->nb[1]);
+            }
+        } else {
+            ggml_backend_tensor_get(output, src_rows.data(), r0*output->nb[1], n*output->nb[1]);
+        }
         src_traits->to_float(src_rows.data(), f32.data(), n*ne0);
         const size_t size = ggml_quantize_chunk(type, f32.data(), q.data(), 0, n, ne0, nullptr);
         ggml_backend_tensor_set(dst, q.data(), r0*dst->nb[1], size);
@@ -2535,6 +2563,11 @@ void llama_model_base::load_tensors_draft_head() {
             ggml_nbytes(dst)/1024.0/1024.0, (ggml_time_us() - t_start_us)/1e6);
 
     output_draft = dst;
+    if (ids) {
+        ggml_backend_tensor_set(ids, vocab_ids.data(), 0, vocab_ids.size()*sizeof(int32_t));
+        output_draft_ids = ids;
+        LLAMA_LOG_INFO("%s: MTP draft head over %lld of %lld tokens\n", __func__, (long long) nr, (long long) output->ne[1]);
+    }
 
     std::vector<ggml_backend_buffer_ptr> buffers;
     buffers.emplace_back(std::move(buffer));
