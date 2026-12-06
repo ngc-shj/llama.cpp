@@ -624,8 +624,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    // a short K with a few hundred columns at most (decode, verification): cuBLAS costs more than the work
-    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne00 <= 64 &&
+    // a short K with a few hundred columns at most (decode, verification): cuBLAS costs more than the work; it sums in
+    // another order than cuBLAS, so only where the graph accepts that
+    if ((dst->flags & GGML_TENSOR_FLAG_ANY_ORDER) && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne00 <= 64 &&
             ne02 == 1 && ne03 == 1 && ne13 == 1 && nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float) &&
             nb12 == nb11*ne11 && nb2 == nb1*ne1 && ne11*ne12 > 1 && ne11*ne12 <= 256) {
         const int64_t M = ne01, N = ne11*ne12;
@@ -635,8 +636,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    // at most 128 rows of W against a prefill batch
-    if ((src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    // at most 128 rows of W against a prefill batch (another summation order than cuBLAS, as above)
+    if ((dst->flags & GGML_TENSOR_FLAG_ANY_ORDER) && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ne01 <= 128 && ne00 % 32 == 0 && ne11 >= 64 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             nb00 == ggml_type_size(src0->type) && nb10 == sizeof(float) && nb0 == sizeof(float) &&
             nb11 % 16 == 0 && (uintptr_t) src1->data % 16 == 0) {
