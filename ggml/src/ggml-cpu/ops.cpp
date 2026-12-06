@@ -1643,6 +1643,36 @@ void ggml_compute_forward_argmax(
     }
 }
 
+// ggml_compute_forward_ngram_hash
+
+void ggml_compute_forward_ngram_hash(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * tok   = dst->src[0];
+    const ggml_tensor * mix   = dst->src[1];
+    const ggml_tensor * heads = dst->src[2];
+
+    const uint64_t m0 = (uint64_t) (uint32_t) ggml_get_op_params_i32(dst, 0) | ((uint64_t) (uint32_t) ggml_get_op_params_i32(dst, 1) << 32);
+
+    const int64_t n_heads = heads->ne[1];
+    const int64_t n       = ggml_nelements(tok);
+
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t   t  = *(const int32_t *) ((const char *) tok->data + i*tok->nb[0]);
+        const uint32_t * mx = (const uint32_t *) ((const char *) mix->data + i*mix->nb[1]);
+        for (int64_t h = 0; h < n_heads; ++h) {
+            const int32_t * hp = (const int32_t *) heads->data + 3*h;
+            const uint64_t k = (uint64_t) mx[2*hp[0]] | ((uint64_t) mx[2*hp[0] + 1] << 32);
+            const uint64_t mixed = (uint64_t) t*m0 ^ k;
+            *(int32_t *) ((char *) dst->data + i*dst->nb[1] + h*dst->nb[0]) = (int32_t) (mixed % (uint64_t) (uint32_t) hp[1] + (uint32_t) hp[2]);
+        }
+    }
+}
+
 // ggml_compute_forward_count_equal
 
 static void ggml_compute_forward_count_equal_i32(

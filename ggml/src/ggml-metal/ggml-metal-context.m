@@ -1,3 +1,15 @@
+#include <execinfo.h>
+#include <mach/mach_time.h>
+
+// EXPERIMENT (GGML_METAL_GPU_TIME): host times of the last wake-up and of the first commit of the current graph
+static double g_host_wake = 0, g_host_first_commit = 0;
+static double ggml_metal_host_now(void) {
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    return (double) mach_absolute_time()*tb.numer/tb.denom*1e-9;
+}
 #import "ggml-metal-context.h"
 
 #import "ggml-impl.h"
@@ -252,9 +264,54 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
+    // EXPERIMENT: GGML_METAL_SYNC_TRACE=<n> prints the caller stack of the first n synchronizes after 200
+    {
+        static int left = -1;
+        static long cnt = 0;
+        if (left < 0) {
+            left = getenv("GGML_METAL_SYNC_TRACE") ? atoi(getenv("GGML_METAL_SYNC_TRACE")) : 0;
+        }
+        if (left > 0 && ++cnt > 200) {
+            left--;
+            void * fr[16];
+            const int n = backtrace(fr, 16);
+            fprintf(stderr, "SYNC_TRACE ----\n");
+            backtrace_symbols_fd(fr, n, 2);
+        }
+    }
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
-        [ctx->cmd_buf_last waitUntilCompleted];
+        // EXPERIMENT: GGML_METAL_SPIN=1 polls the status instead of sleeping in waitUntilCompleted (the wake-up after a
+        // sleep is on the critical path of every decode step); GGML_METAL_GPU_TIME also prints the wake latency
+        static int spin = -1;
+        if (spin < 0) {
+            spin = getenv("GGML_METAL_SPIN") ? atoi(getenv("GGML_METAL_SPIN")) : 0;
+        }
+        if (spin) {
+            while ([ctx->cmd_buf_last status] < MTLCommandBufferStatusCompleted) {
+                // busy wait
+            }
+        } else {
+            [ctx->cmd_buf_last waitUntilCompleted];
+        }
+        static int timing = -1;
+        if (timing < 0) {
+            timing = getenv("GGML_METAL_GPU_TIME") != NULL;
+        }
+        if (timing && [ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted) {
+            static mach_timebase_info_data_t tb;
+            if (tb.denom == 0) {
+                mach_timebase_info(&tb);
+            }
+            const double now = ggml_metal_host_now();
+            g_host_wake = now;
+            static double acc = 0;
+            static long   n   = 0;
+            acc += now - ctx->cmd_buf_last.GPUEndTime;
+            if (++n % 256 == 0) {
+                fprintf(stderr, "GPU_WAKE host return after GPU end: %.3f ms (n=%ld, spin=%d)\n", 1e3*acc/n, n, spin);
+            }
+        }
         ctx->cmd_buf_last = nil;
     }
 
@@ -282,6 +339,74 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     // release any completed extra command buffers
     if (ctx->cmd_bufs_ext.count > 0) {
+        // EXPERIMENT: GGML_METAL_GPU_TIME=1 sums the GPU time of the chunked command buffers per synchronize
+        static int gpu_time = -1;
+        if (gpu_time < 0) gpu_time = getenv("GGML_METAL_GPU_TIME") != NULL;
+        static double t_busy = 0, t_span = 0, t_gap = 0; static long n_sync = 0, n_cbs = 0;
+        static double t_par[2] = {0, 0}; static long n_par[2] = {0, 0};
+        if (gpu_time) {
+            double first = 0, last = 0, prev_end = 0;
+            for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
+                id<MTLCommandBuffer> cb = ctx->cmd_bufs_ext[i];
+                if (i == 0) first = cb.GPUStartTime;
+                if (i > 0 && cb.GPUStartTime > prev_end) t_gap += cb.GPUStartTime - prev_end;
+                t_busy += cb.GPUEndTime - cb.GPUStartTime;
+                prev_end = cb.GPUEndTime;
+                last = cb.GPUEndTime;
+            }
+            t_span += last - first; n_sync++; n_cbs += ctx->cmd_bufs_ext.count;
+            {
+                // host turnaround (wake -> first commit) and launch latency (first commit -> GPU start)
+                static double t_turn = 0, t_launch = 0; static long n_tl = 0;
+                static double wake_prev = 0;
+                if (wake_prev > 0 && g_host_first_commit > wake_prev) {
+                    t_turn += g_host_first_commit - wake_prev; t_launch += first - g_host_first_commit; n_tl++;
+                    if (n_tl % 256 == 0) {
+                        fprintf(stderr, "GPU_HOST turnaround wake->commit %.3f ms, launch commit->GPU start %.3f ms (n=%ld)\n", 1e3*t_turn/n_tl, 1e3*t_launch/n_tl, n_tl);
+                    }
+                }
+                wake_prev = g_host_wake;
+            }
+            {
+                // GPU idle before this graph, by (previous graph size -> this graph size)
+                static double prev_end = 0; static int prev_nodes = 0;
+                static int tk[64][2]; static double tt[64]; static long tc[64]; static int tn = 0;
+                if (prev_end > 0 && first > prev_end) {
+                    int k = 0;
+                    for (; k < tn && !(tk[k][0] == prev_nodes && tk[k][1] == ggml_metal_experiment_last_nodes); ++k) {}
+                    if (k == tn && tn < 64) { tk[tn][0] = prev_nodes; tk[tn][1] = ggml_metal_experiment_last_nodes; tt[tn] = 0; tc[tn] = 0; tn++; }
+                    if (k < 64) { tt[k] += first - prev_end; tc[k]++; }
+                }
+                prev_end = last; prev_nodes = ggml_metal_experiment_last_nodes;
+                if (n_sync % 256 == 0) {
+                    for (int j = 0; j < tn; ++j) {
+                        if (tc[j] > 8) fprintf(stderr, "GPU_IDLE %d -> %d n=%ld gap=%.3f ms\n", tk[j][0], tk[j][1], tc[j], 1e3*tt[j]/tc[j]);
+                    }
+                }
+            }
+            {
+                // per graph size: [n_nodes] -> (count, span)
+                static int    hk[64]; static double ht[64]; static long hc[64]; static int hn = 0;
+                int k = 0;
+                for (; k < hn && hk[k] != ggml_metal_experiment_last_nodes; ++k) {}
+                if (k == hn && hn < 64) { hk[hn] = ggml_metal_experiment_last_nodes; ht[hn] = 0; hc[hn] = 0; hn++; }
+                if (k < 64) { ht[k] += last - first; hc[k]++; }
+                if (n_sync % 256 == 0) {
+                    for (int j = 0; j < hn; ++j) {
+                        if (hc[j] > 8) fprintf(stderr, "GPU_TIME_G nodes=%d n=%ld span=%.3f ms\n", hk[j], hc[j], 1e3*ht[j]/hc[j]);
+                    }
+                }
+            }
+            if (n_sync > 16) { t_par[ggml_metal_experiment_step & 1] += last - first; n_par[ggml_metal_experiment_step & 1]++; }
+            if (n_sync % 64 == 0) {
+                fprintf(stderr, "GPU_TIME syncs=%ld cbs/sync=%.1f span=%.3f ms busy=%.3f ms gaps=%.3f ms per sync\n",
+                        n_sync, (double) n_cbs/n_sync, 1e3*t_span/n_sync, 1e3*t_busy/n_sync, 1e3*t_gap/n_sync);
+                if (n_par[0] && n_par[1]) {
+                    fprintf(stderr, "GPU_TIME even=%.4f ms odd=%.4f ms odd-even=%.4f ms (n=%ld/%ld)\n", 1e3*t_par[0]/n_par[0], 1e3*t_par[1]/n_par[1],
+                            1e3*(t_par[1]/n_par[1] - t_par[0]/n_par[0]), n_par[0], n_par[1]);
+                }
+            }
+        }
         for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
 
@@ -306,6 +431,14 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         }
 
         [ctx->cmd_bufs_ext removeAllObjects];
+    }
+
+    ggml_metal_op_profile_collect();
+    {
+        static long n = 0;
+        if (getenv("GGML_METAL_OP_PROFILE") && ++n % 64 == 0) {
+            ggml_metal_op_profile_print();
+        }
     }
 
     @autoreleasepool {
@@ -497,6 +630,54 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     //
     // tests on M1 Pro and M2 Ultra using LLaMA models, show that optimal values for n_cb are 1 or 2
 
+    ggml_metal_experiment_step++;
+    ggml_metal_experiment_last_nodes = gf->n_nodes;
+    {
+        // EXPERIMENT: GGML_METAL_GRAPH_TRACE=<n_nodes> prints the caller stack of a few computes of graphs of that size
+        static int want = -2, left = 6;
+        if (want == -2) {
+            want = getenv("GGML_METAL_GRAPH_TRACE") ? atoi(getenv("GGML_METAL_GRAPH_TRACE")) : -1;
+        }
+        if (want == gf->n_nodes && left > 0) {
+            left--;
+            void * fr[14];
+            const int n = backtrace(fr, 14);
+            fprintf(stderr, "GRAPH_TRACE ----\n");
+            backtrace_symbols_fd(fr, n, 2);
+        }
+    }
+
+    // release the leading command buffers that already completed: without a synchronize between graphs (pipelined
+    // decode queues the next step before waiting) they would otherwise pile up
+    {
+        size_t n_done = 0;
+        while (n_done < ctx->cmd_bufs_ext.count && [ctx->cmd_bufs_ext[n_done] status] == MTLCommandBufferStatusCompleted) {
+            n_done++;
+        }
+        if (n_done > 0 && n_done < ctx->cmd_bufs_ext.count) {
+            for (size_t i = 0; i < n_done; ++i) {
+                [ctx->cmd_bufs_ext[i] release];
+            }
+            [ctx->cmd_bufs_ext removeObjectsInRange:NSMakeRange(0, n_done)];
+        }
+    }
+    {
+        // EXPERIMENT: GGML_METAL_DUMP_NODES=<n> prints the nodes of the first graph with n nodes
+        static int dump = -2;
+        if (dump == -2) {
+            dump = getenv("GGML_METAL_DUMP_NODES") ? atoi(getenv("GGML_METAL_DUMP_NODES")) : -1;
+        }
+        if (dump == gf->n_nodes) {
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                const struct ggml_tensor * t = gf->nodes[i];
+                fprintf(stderr, "DUMP %4d %-14s %-40s [%lld %lld %lld] src0 %s [%lld %lld]\n", i, ggml_op_desc(t), t->name,
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+                        t->src[0] ? ggml_type_name(t->src[0]->type) : "-", t->src[0] ? (long long) t->src[0]->ne[0] : 0LL, t->src[0] ? (long long) t->src[0]->ne[1] : 0LL);
+            }
+            dump = -1;
+        }
+    }
+
     @autoreleasepool {
         ctx->gf = gf;
 
@@ -567,9 +748,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
-
+            // EXPERIMENT: GGML_METAL_CHUNK=<n> nodes per command buffer, GGML_METAL_CHUNK0=<n> for the first one
+            static int chunk_env = -1, chunk0_env = -1;
+            if (chunk_env < 0) {
+                chunk_env  = getenv("GGML_METAL_CHUNK")  ? atoi(getenv("GGML_METAL_CHUNK"))  : 256;
+                // a small first command buffer: the GPU starts after 16 nodes are encoded instead of 256, which takes
+                // ~0.08 ms off the idle gap between two decode steps
+                chunk0_env = getenv("GGML_METAL_CHUNK0") ? atoi(getenv("GGML_METAL_CHUNK0")) : 16;
+            }
             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                const int n_nodes_chunk = i0 == 0 ? chunk0_env : chunk_env;
+
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
@@ -595,6 +784,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
+                if (i0 == 0) {
+                    g_host_first_commit = ggml_metal_host_now();
+                }
                 [cmd_buf commit];
 
                 // checked and released by ggml_metal_synchronize

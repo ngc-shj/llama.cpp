@@ -1008,3 +1008,24 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// ggml_ngram_hash: dst[h, i] = ((u64) tok[i]*m0 ^ mix[term[h], i]) % vocab[h] + offset[h], one thread per (h, i)
+kernel void kernel_ngram_hash(
+        constant uint2 & m0,
+        device const int32_t  * tok,
+        device const uint32_t * mix,
+        device const int32_t  * heads,
+        device       int32_t  * dst,
+        constant int2 & dims, // n_heads, 2*n_terms
+        uint2 tpig[[thread_position_in_grid]]) {
+    const int h = tpig.x, i = tpig.y;
+    if (h >= dims.x) {
+        return;
+    }
+    device const int32_t * hp = heads + 3*h;
+    device const uint32_t * mx = mix + i*dims.y;
+    const ulong k     = (ulong) mx[2*hp[0]] | ((ulong) mx[2*hp[0] + 1] << 32);
+    const ulong mult  = (ulong) m0.x | ((ulong) m0.y << 32);
+    const ulong mixed = (ulong) (uint) tok[i]*mult ^ k;
+    dst[i*dims.x + h] = (int32_t) (mixed % (ulong) (uint) hp[1] + (uint) hp[2]);
+}

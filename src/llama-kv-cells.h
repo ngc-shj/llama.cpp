@@ -410,6 +410,17 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // set the token of the cell of sequence seq_id at position p (the last one if several), false if there is none
+    bool seq_pos_tok_set(llama_seq_id seq_id, llama_pos p, llama_token tok) {
+        auto & sp = seq_pos[seq_id];
+        auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
+        if (it == sp.begin() || (--it)->first != p) {
+            return false;
+        }
+        ext[it->second].tok = tok;
+        return true;
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());

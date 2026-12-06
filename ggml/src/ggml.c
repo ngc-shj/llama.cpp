@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "NGRAM_HASH",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "ngram_hash(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2576,6 +2580,31 @@ struct ggml_tensor * ggml_count_equal(
     result->op     = GGML_OP_COUNT_EQUAL;
     result->src[0] = a;
     result->src[1] = b;
+
+    return result;
+}
+
+// ggml_ngram_hash
+
+struct ggml_tensor * ggml_ngram_hash(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * tok,
+        struct ggml_tensor  * mix,
+        struct ggml_tensor  * heads,
+        uint64_t              m0) {
+    GGML_ASSERT(tok->type == GGML_TYPE_I32 && mix->type == GGML_TYPE_I32 && heads->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(mix) && ggml_is_contiguous(heads));
+    GGML_ASSERT(heads->ne[0] == 3 && mix->ne[1] == ggml_nelements(tok) && mix->ne[0] % 2 == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, heads->ne[1], ggml_nelements(tok));
+
+    const int32_t params[2] = { (int32_t) (m0 & 0xFFFFFFFFu), (int32_t) (m0 >> 32) };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_NGRAM_HASH;
+    result->src[0] = tok;
+    result->src[1] = mix;
+    result->src[2] = heads;
 
     return result;
 }

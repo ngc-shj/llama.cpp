@@ -138,6 +138,11 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_mtp_chain(int32_t n_chain);
+
+    bool        pipe_begin(llama_token first_token);
+    llama_token pipe_wait();
+    void        pipe_end();
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -483,6 +488,19 @@ private:
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
+    // pipelined decode (llama_pipe_begin): the token ring, one scheduler + graph per parity, a completion event per
+    // parity, and the steps submitted / read
+    ggml_context_ptr        ctx_pipe;
+    ggml_backend_buffer_ptr buf_pipe;
+    ggml_backend_t          pipe_backend = nullptr;
+    std::array<ggml_backend_sched_ptr, 2>  pipe_sched;
+    std::array<llm_graph_result_ptr, 2>    pipe_res;
+    std::array<llm_graph_result *, 2>      pipe_res_active = { nullptr, nullptr };
+    std::array<ggml_backend_event_ptr, 2>  pipe_ev;
+    std::array<llama_pos, 2>               pipe_pos = { -1, -1 };
+    int64_t pipe_n_submit = 0;
+    int64_t pipe_n_read   = 0;
+
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
@@ -517,4 +535,7 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // EXPERIMENT: LLAMA_HOST_TIME counters
+    long ht_n = 0, ht_rebuilt = 0; int64_t ht_prep = 0, ht_submit = 0;
 };
