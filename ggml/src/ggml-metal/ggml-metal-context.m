@@ -388,12 +388,14 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 // per graph size: [n_nodes] -> (count, span)
                 static int    hk[64]; static double ht[64]; static long hc[64]; static int hn = 0;
                 int k = 0;
-                for (; k < hn && hk[k] != ggml_metal_experiment_last_nodes; ++k) {}
-                if (k == hn && hn < 64) { hk[hn] = ggml_metal_experiment_last_nodes; ht[hn] = 0; hc[hn] = 0; hn++; }
+                // keyed by graph size and parity (the in-process A/B switches act on odd graph computes)
+                const int key = 2*ggml_metal_experiment_last_nodes + (ggml_metal_experiment_step & 1);
+                for (; k < hn && hk[k] != key; ++k) {}
+                if (k == hn && hn < 64) { hk[hn] = key; ht[hn] = 0; hc[hn] = 0; hn++; }
                 if (k < 64) { ht[k] += last - first; hc[k]++; }
                 if (n_sync % 256 == 0) {
                     for (int j = 0; j < hn; ++j) {
-                        if (hc[j] > 8) fprintf(stderr, "GPU_TIME_G nodes=%d n=%ld span=%.3f ms\n", hk[j], hc[j], 1e3*ht[j]/hc[j]);
+                        if (hc[j] > 8) fprintf(stderr, "GPU_TIME_G nodes=%d %s n=%ld span=%.3f ms\n", hk[j]/2, (hk[j] & 1) ? "odd" : "even", hc[j], 1e3*ht[j]/hc[j]);
                     }
                 }
             }
@@ -630,6 +632,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     //
     // tests on M1 Pro and M2 Ultra using LLaMA models, show that optimal values for n_cb are 1 or 2
 
+    {
+        extern int ggml_metal_stat_dispatch[3];
+        extern int ggml_metal_stat_barrier;
+        static int stats = -1;
+        if (stats < 0) stats = getenv("GGML_METAL_GRAPH_STATS") != NULL;
+        if (stats && ggml_metal_experiment_step > 0) {
+            fprintf(stderr, "GRAPH_STATS nodes=%d dispatches=%d (<8k thr %d, <32k %d, more %d) barriers=%d\n", ggml_metal_experiment_last_nodes,
+                    ggml_metal_stat_dispatch[0] + ggml_metal_stat_dispatch[1] + ggml_metal_stat_dispatch[2],
+                    ggml_metal_stat_dispatch[0], ggml_metal_stat_dispatch[1], ggml_metal_stat_dispatch[2], ggml_metal_stat_barrier);
+        }
+        ggml_metal_stat_dispatch[0] = ggml_metal_stat_dispatch[1] = ggml_metal_stat_dispatch[2] = 0;
+        ggml_metal_stat_barrier = 0;
+    }
     ggml_metal_experiment_step++;
     ggml_metal_experiment_last_nodes = gf->n_nodes;
     {

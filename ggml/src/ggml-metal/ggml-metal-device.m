@@ -1029,11 +1029,18 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
 }
 
+// EXPERIMENT: GGML_METAL_GRAPH_STATS=1 counts the dispatches (by threads: <8k, <32k, more) and barriers of each graph
+int ggml_metal_stat_dispatch[3] = { 0, 0, 0 };
+int ggml_metal_stat_barrier = 0;
+
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    const long nthr = (long) tg0*tg1*tg2*tptg0*tptg1*tptg2;
+    __atomic_fetch_add(&ggml_metal_stat_dispatch[nthr < 8192 ? 0 : nthr < 32768 ? 1 : 2], 1, __ATOMIC_RELAXED);
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+    __atomic_fetch_add(&ggml_metal_stat_barrier, 1, __ATOMIC_RELAXED);
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
