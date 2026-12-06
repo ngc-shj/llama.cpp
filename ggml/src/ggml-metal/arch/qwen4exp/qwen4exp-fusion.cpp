@@ -228,9 +228,9 @@ static bool ggml_metal_fusion_check_qwen4exp_hc_mix(
         return false;
     }
 
-    // silu of the leading n_lo values of lo
+    // silu of the leading n_lo values of lo (of all of it in a mix without inject rows, e.g. the output head's)
     const ggml_tensor * lo_view = act->src[0];
-    if (ggml_get_unary_op(act) != GGML_UNARY_OP_SILU || lo_view->view_src != sc || lo_view->view_offs != 0 ||
+    if (ggml_get_unary_op(act) != GGML_UNARY_OP_SILU || (lo_view != sc && (lo_view->view_src != sc || lo_view->view_offs != 0)) ||
             lo_view->nb[0] != sizeof(float) || lo_view->ne[1] != nt || lo_view->ne[2] != 1) {
         return false;
     }
