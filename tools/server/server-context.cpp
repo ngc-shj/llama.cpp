@@ -43,7 +43,29 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+
 #endif
+
+// EXPERIMENT: SERVER_SPEC_TIME=1 prints where the host time of a speculative round goes (ms between marks, averaged)
+static void spec_mark(int k) {
+    static const bool on = getenv("SERVER_SPEC_TIME") != nullptr;
+    if (!on) {
+        return;
+    }
+    static int64_t last = 0;
+    static double  acc[8] = { 0 };
+    static long    n[8]   = { 0 };
+    const int64_t now = ggml_time_us();
+    if (last) {
+        acc[k] += (now - last)*1e-3;
+        n[k]++;
+    }
+    last = now;
+    if (k == 0 && n[0] > 0 && n[0] % 400 == 0) {
+        fprintf(stderr, "SPEC_TIME (ms ending at mark): 0 submit-tgt %.3f | 1 tgt-returned %.3f | 2 process %.3f | 3 accepted %.3f | 4 draft-start %.3f | 5 draft-done %.3f\n",
+                acc[0]/n[0], n[1] ? acc[1]/n[1] : 0.0, n[2] ? acc[2]/n[2] : 0.0, n[3] ? acc[3]/n[3] : 0.0, n[4] ? acc[4]/n[4] : 0.0, n[5] ? acc[5]/n[5] : 0.0);
+    }
+}
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -3563,6 +3585,147 @@ private:
         return false;
     }
 
+    // EXPERIMENT: SERVER_PIPE=1 pipelines the greedy decode of a lone generating slot (llama_pipe_*): the next step is
+    // queued on the device before the current token reaches the host, so the GPU never waits for the server loop.
+    // The token of each step is read one step late; the step in flight when generation stops still runs and its
+    // input (the last token) stays in the cache.
+    server_slot * pipe_slot     = nullptr;
+    llama_pos     pipe_pos_next = 0;
+
+    bool pipe_eligible(const server_slot & slot) const {
+        if (slot.state != SLOT_STATE_GENERATING || slot.can_speculate() || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                slot.audio_stream || !slot.inp_embd.empty() || !slot.lora.empty() || slot.i_batch != -1) {
+            return false;
+        }
+        const auto & sp = slot.task->params.sampling;
+        if (!(sp.temp <= 0.0f || sp.top_k == 1) || !sp.grammar.empty() || sp.n_probs > 0) {
+            return false;
+        }
+        return slot.prompt.tokens.pos_next() + 4 < slot.n_ctx && slot.sampled != LLAMA_TOKEN_NULL;
+    }
+
+    bool pipe_submit(server_slot & slot, llama_token tok) {
+        server_batch & b = batch;
+        b.clear();
+        b.add(slot.id, tok, pipe_pos_next, true, false);
+        b.render(0, 1);
+        const int ret = llama_process(slot.ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, b.view.get());
+        if (ret != 0) {
+            SLT_ERR(slot, "pipelined decode failed: %d\n", ret);
+            return false;
+        }
+        pipe_pos_next++;
+        return true;
+    }
+
+    // the normal post-sampling steps for a token read from the pipeline; false when the slot was released
+    bool pipe_emit(server_slot & slot, llama_token id) {
+        common_sampler_accept(slot.smpl.get(), id, true);
+
+        const int64_t t_now = ggml_time_us();
+        slot.stats.n_gen += 1;
+        if (slot.stats.n_gen == 1) {
+            slot.stats.update_prompt_last();
+            slot.t_print_last = t_now;
+            slot.n_gen_last = 0;
+        }
+        slot.stats.update_gen_last();
+
+        completion_token_output result;
+        result.tok          = id;
+        const bool special = params_base.special ||
+            slot.task->params.sampling.preserved_tokens.find(id) != slot.task->params.sampling.preserved_tokens.end();
+        result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, special);
+        result.prob         = 1.0f;
+
+        if (!process_token(result, slot)) {
+            pipe_drain(false);
+            slot.print_timings();
+            send_final_response(slot);
+            slot.release();
+            return false;
+        }
+
+        slot.print_timings_tg();
+        return true;
+    }
+
+    // wait for the step in flight; with emit, its token is the slot's next one (the pipeline is being left mid-run)
+    void pipe_drain(bool emit) {
+        if (!pipe_slot) {
+            return;
+        }
+        server_slot & slot = *pipe_slot;
+        pipe_slot = nullptr;
+
+        const llama_token z = llama_pipe_wait(slot.ctx_tgt);
+        llama_pipe_end(slot.ctx_tgt);
+
+        if (emit && z != LLAMA_TOKEN_NULL) {
+            pipe_emit(slot, z);
+        }
+    }
+
+    bool pipe_step() {
+        static const bool on = getenv("SERVER_PIPE") != nullptr && atoi(getenv("SERVER_PIPE")) != 0;
+        if (!on) {
+            return false;
+        }
+
+        server_slot * gs = nullptr;
+        int n_proc = 0;
+        for (auto & s : slots) {
+            if (s.is_processing()) {
+                n_proc++;
+                gs = &s;
+            }
+        }
+        const bool eligible = n_proc == 1 && gs && pipe_eligible(*gs);
+
+        if (pipe_slot && (!eligible || pipe_slot != gs)) {
+            pipe_drain(true);
+            return false;
+        }
+        if (!eligible) {
+            return false;
+        }
+
+        server_slot & slot = *gs;
+
+        if (!pipe_slot) {
+            if (!llama_pipe_begin(slot.ctx_tgt, slot.sampled)) {
+                return false;
+            }
+            pipe_slot     = &slot;
+            pipe_pos_next = slot.prompt.tokens.pos_next();
+
+            slot.prompt.tokens.push_back(slot.sampled);
+            if (!pipe_submit(slot, slot.sampled) || !pipe_submit(slot, slot.sampled)) {
+                pipe_slot = nullptr;
+                llama_pipe_end(slot.ctx_tgt);
+                send_error(slot, "pipelined decode failed");
+                slot.release();
+                return true;
+            }
+        }
+
+        // the oldest step's token is the input of the step in flight
+        const llama_token t = llama_pipe_wait(slot.ctx_tgt);
+        slot.prompt.tokens.push_back(t);
+
+        if (!pipe_emit(slot, t)) {
+            return true;
+        }
+
+        if (!pipe_submit(slot, t)) {
+            pipe_drain(false);
+            send_error(slot, "pipelined decode failed");
+            slot.release();
+        }
+
+        return true;
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -3603,6 +3766,10 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        if (pipe_step()) {
+            return;
         }
 
         try {
@@ -3938,9 +4105,11 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            spec_mark(4);
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            spec_mark(5);
         }
 
         // make checkpoints if needed
@@ -4747,7 +4916,9 @@ private:
             if (tokens_dev) {
                 llama_set_tokens_dev_next(ctx_tgt, batch.view.size());
             }
+            spec_mark(0);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            spec_mark(1);
             if (tokens_dev) {
                 // the injection below reuses the draft context
                 spec_collect(*slot_deferred, off);
@@ -4824,6 +4995,7 @@ private:
                     ok = common_speculative_process(spec.get(), batch.view);
                 });
             }
+            spec_mark(2);
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5065,6 +5237,7 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                spec_mark(3);
 
                 slot.spec_draft = std::move(accepted);
             }

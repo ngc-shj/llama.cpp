@@ -1,5 +1,7 @@
 #include "llama-graph.h"
 
+#include <typeinfo>
+
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1692,8 +1694,28 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    // EXPERIMENT: LLAMA_INPUT_TIME=1 prints the host time of each input type (us per call, every 500 calls)
+    static const bool timing = getenv("LLAMA_INPUT_TIME") != nullptr;
+    if (!timing) {
+        for (auto & input : inputs) {
+            input->set_input(ubatch);
+        }
+        return;
+    }
+    static std::map<std::string, std::pair<double, long>> acc;
+    static long n_calls = 0;
     for (auto & input : inputs) {
+        const int64_t t0 = ggml_time_us();
         input->set_input(ubatch);
+        const auto & in = *input;
+        auto & a = acc[typeid(in).name()];
+        a.first += ggml_time_us() - t0;
+        a.second++;
+    }
+    if (++n_calls % 500 == 0) {
+        for (const auto & [name, a] : acc) {
+            fprintf(stderr, "INPUT_TIME %-60s %8.1f us/call (%ld)\n", name.c_str(), a.first/a.second, a.second);
+        }
     }
 }
 

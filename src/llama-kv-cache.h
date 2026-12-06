@@ -173,6 +173,9 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // the token of the cell of seq_id at pos (pipelined decode fills it in once the device produced it)
+    bool seq_set_tok(llama_seq_id seq_id, llama_pos pos, llama_token tok);
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.

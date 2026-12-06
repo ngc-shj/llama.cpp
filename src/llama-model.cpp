@@ -2188,6 +2188,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_draft_head();
 
     post_load_tensors();
 
@@ -2465,6 +2466,79 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
     }
+}
+
+// the draft only has to rank the top tokens and the verify keeps the output exact, so a model may draft with a
+// lower-bit copy of its head: the largest read of a draft step
+void llama_model_base::load_tensors_draft_head() {
+    if (hparams.n_layer_nextn == 0 || !output || !output->buffer) {
+        return;
+    }
+
+    ggml_type type = draft_head_type();
+    if (const char * env = getenv("LLAMA_DRAFT_HEAD")) {
+        type = GGML_TYPE_COUNT;
+        for (int t = 0; t < GGML_TYPE_COUNT && strcmp(env, "none") != 0; ++t) {
+            const char * name = ggml_type_name((ggml_type) t);
+            if (name && strcmp(name, env) == 0) {
+                type = (ggml_type) t;
+            }
+        }
+        if (type == GGML_TYPE_COUNT && strcmp(env, "none") != 0) {
+            throw std::runtime_error(format("LLAMA_DRAFT_HEAD: unknown type '%s'", env));
+        }
+    }
+    if (type == GGML_TYPE_COUNT) {
+        return;
+    }
+
+    const auto * src_traits = ggml_get_type_traits(output->type);
+    if (!src_traits->to_float || output->ne[0] % ggml_blck_size(type) != 0) {
+        throw std::runtime_error(format("draft head: cannot requantize %s to %s", ggml_type_name(output->type), ggml_type_name(type)));
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), type, output->ne[0], output->ne[1]);
+    ggml_set_name(dst, "output_draft.weight");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error("draft head: buffer allocation failed");
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    const int64_t ne0 = output->ne[0];
+    const int64_t nr  = output->ne[1];
+    const int64_t chunk = 8192;
+
+    std::vector<uint8_t> src_rows(chunk*output->nb[1]);
+    std::vector<float>   f32(chunk*ne0);
+    std::vector<uint8_t> q(chunk*ggml_row_size(type, ne0));
+
+    for (int64_t r0 = 0; r0 < nr; r0 += chunk) {
+        const int64_t n = std::min(chunk, nr - r0);
+        ggml_backend_tensor_get(output, src_rows.data(), r0*output->nb[1], n*output->nb[1]);
+        src_traits->to_float(src_rows.data(), f32.data(), n*ne0);
+        const size_t size = ggml_quantize_chunk(type, f32.data(), q.data(), 0, n, ne0, nullptr);
+        ggml_backend_tensor_set(dst, q.data(), r0*dst->nb[1], size);
+    }
+
+    LLAMA_LOG_INFO("%s: MTP draft head %s -> %s (%.1f MiB) in %.1f s\n", __func__, ggml_type_name(output->type), ggml_type_name(type),
+            ggml_nbytes(dst)/1024.0/1024.0, (ggml_time_us() - t_start_us)/1e6);
+
+    output_draft = dst;
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
 }
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)

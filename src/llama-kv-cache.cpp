@@ -2246,6 +2246,11 @@ void llama_kv_cache::set_input_relative_kv_pos(ggml_tensor * dst, const llama_ub
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+bool llama_kv_cache::seq_set_tok(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    return v_cells[seq_to_stream[seq_id]].seq_pos_tok_set(seq_id, pos, tok);
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 

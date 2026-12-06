@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-memory-hybrid.h"
 
 #include <atomic>
 
@@ -2192,6 +2193,92 @@ void llama_context::set_arch_option(const char * key, int64_t value) {
     cparams.arch_options[key] = value;
 }
 
+void llama_context::set_mtp_chain(int32_t n_chain) {
+    cparams.mtp_chain = n_chain;
+}
+
+bool llama_context::pipe_begin(llama_token first_token) {
+    if (!model.has_decode_pipeline()) {
+        LLAMA_LOG_ERROR("%s: the graph of this model does not read its token from the device\n", __func__);
+        return false;
+    }
+
+    synchronize();
+
+    ggml_backend_dev_t dev = model.dev_output();
+    pipe_backend = dev ? backend_from_dev(dev) : nullptr;
+    if (!pipe_backend) {
+        LLAMA_LOG_ERROR("%s: no device backend for the model output\n", __func__);
+        return false;
+    }
+
+    if (!buf_pipe) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_pipe.reset(ggml_init(params));
+        ggml_tensor * ring = ggml_new_tensor_1d(ctx_pipe.get(), GGML_TYPE_I32, 2);
+        ggml_set_name(ring, "pipe_ring");
+        buf_pipe.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_pipe.get(), ggml_backend_dev_buffer_type(dev)));
+        if (!buf_pipe) {
+            LLAMA_LOG_ERROR("%s: failed to allocate the token ring\n", __func__);
+            return false;
+        }
+
+        const size_t max_nodes = graph_max_nodes();
+        for (int p = 0; p < 2; ++p) {
+            pipe_sched[p].reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+            // the inputs of a parity are written again only after its previous step was waited for
+            ggml_backend_sched_set_async_inputs(pipe_sched[p].get(), true);
+            pipe_res[p] = std::make_unique<llm_graph_result>(max_nodes);
+            pipe_ev[p].reset(ggml_backend_event_new(dev));
+            if (!pipe_ev[p]) {
+                LLAMA_LOG_ERROR("%s: the device has no events\n", __func__);
+                return false;
+            }
+        }
+    }
+
+    ggml_tensor * ring = ggml_get_first_tensor(ctx_pipe.get());
+    const int32_t t0[2] = { first_token, first_token };
+    ggml_backend_tensor_set(ring, t0, 0, sizeof(t0));
+
+    cparams.pipe_ring = ring;
+    pipe_n_submit = 0;
+    pipe_n_read   = 0;
+
+    return true;
+}
+
+llama_token llama_context::pipe_wait() {
+    if (!cparams.pipe_ring || pipe_n_read >= pipe_n_submit) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    const int p = pipe_n_read & 1;
+    ggml_backend_event_synchronize(pipe_ev[p].get());
+
+    // step n_read wrote its token into the other slot
+    int32_t tok = 0;
+    ggml_backend_tensor_get(cparams.pipe_ring, &tok, (1 - p)*sizeof(int32_t), sizeof(int32_t));
+
+    // the cell of the next position was stored with a placeholder: the n-gram history of later steps reads it
+    if (auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        mem->get_mem_attn()->seq_set_tok(0, pipe_pos[p] + 1, tok);
+    }
+
+    pipe_n_read++;
+
+    return tok;
+}
+
+void llama_context::pipe_end() {
+    synchronize();
+    cparams.pipe_ring = nullptr;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2354,11 +2441,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // EXPERIMENT: LLAMA_HOST_TIME=1 prints the host time per step (build+alloc, inputs, compute submit) per context
+    static const bool host_time = getenv("LLAMA_HOST_TIME") != nullptr;
+    const int64_t t0 = host_time ? ggml_time_us() : 0;
+    bool rebuilt = false;
+
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
+        rebuilt = true;
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2386,6 +2479,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+    const int64_t t1 = host_time ? ggml_time_us() : 0;
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -2402,7 +2497,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_add_wait(sched.get(), backend, ev);
     }
     pending_waits.clear();
+    const int64_t t2 = host_time ? ggml_time_us() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (host_time) {
+        const int64_t t3 = ggml_time_us();
+        static double ht_reuse = 0;
+        ht_n++; ht_rebuilt += rebuilt; ht_prep += t2 - t0; ht_submit += t3 - t2; ht_reuse += t1 - t0;
+        if (ht_n % 500 == 0) {
+            fprintf(stderr, "HOST_TIME ctx=%p steps=%ld rebuilt=%.0f%% prep=%.3f ms (reuse/build %.3f) submit=%.3f ms per step\n", (void *) this, ht_n,
+                    100.0*ht_rebuilt/ht_n, 1e-3*ht_prep/ht_n, 1e-3*ht_reuse/ht_n, 1e-3*ht_submit/ht_n);
+        }
+    }
     for (auto & job : state_jobs) {
         job.ubatches++;
     }
@@ -2964,7 +3070,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // pipelined decode: this step's scheduler and graph are those of its parity, so that the inputs of the step
+        // in flight are not overwritten
+        const bool pipe = cparams.pipe_ring != nullptr;
+        const int  pipe_p = pipe_n_submit & 1;
+        if (pipe) {
+            GGML_ASSERT(ubatch.n_tokens == 1 && n_outputs == 1 && "pipelined decode runs one-token steps with an output");
+            GGML_ASSERT(pipe_n_submit - pipe_n_read < 2 && "at most two pipelined steps in flight");
+            cparams.pipe_parity = pipe_p;
+            std::swap(sched, pipe_sched[pipe_p]);
+            std::swap(gf_res_prev[1], pipe_res[pipe_p]);
+            std::swap(gf_res_prev_active, pipe_res_active[pipe_p]);
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (pipe) {
+            std::swap(sched, pipe_sched[pipe_p]);
+            std::swap(gf_res_prev[1], pipe_res[pipe_p]);
+            std::swap(gf_res_prev_active, pipe_res_active[pipe_p]);
+            if (res) {
+                ggml_backend_event_record(pipe_ev[pipe_p].get(), pipe_backend);
+                pipe_pos[pipe_p] = ubatch.pos[0];
+                pipe_n_submit++;
+                // nothing comes to the host but the token, see llama_pipe_wait
+                return 0;
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -5588,6 +5720,27 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_mtp_chain(llama_context * ctx, int32_t n_chain) {
+    ctx->set_mtp_chain(n_chain);
+}
+
+bool llama_mtp_chain_supported(const llama_context * ctx) {
+    const auto & model = ctx->get_model();
+    return model.has_mtp_chain() && model.tok_embd && model.tok_embd->buffer && !ggml_backend_buffer_is_host(model.tok_embd->buffer);
+}
+
+bool llama_pipe_begin(llama_context * ctx, llama_token first_token) {
+    return ctx->pipe_begin(first_token);
+}
+
+llama_token llama_pipe_wait(llama_context * ctx) {
+    return ctx->pipe_wait();
+}
+
+void llama_pipe_end(llama_context * ctx) {
+    ctx->pipe_end();
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

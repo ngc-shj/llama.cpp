@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include <cstdlib>
 
 #include "common.h"
 #include "ggml.h"
@@ -2162,6 +2163,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // The catch-up over a verify batch is deferred into the next draft's first step: the accepted rows and the
+    // first draft row go through the head in one forward instead of two, the rejected rows are never computed, and
+    // one host round trip per round goes away (device h rows only; MTP_FOLD=0 turns it off).
+    struct fold_row {
+        llama_token id;
+        llama_pos   pos;
+        int32_t     state_row;
+    };
+    std::vector<std::vector<fold_row>> fold;        // [n_seq]
+    std::vector<int32_t>               pending_row; // [n_seq] device row holding pending_h, -1 if unknown
+
+    bool fold_enabled() const {
+        static const bool on = getenv("MTP_FOLD") == nullptr || atoi(getenv("MTP_FOLD")) != 0;
+        return on && dev_rows && !chain_heads && !is_mem_shared && n_seq == 1;
+    }
+
+    // run the deferred catch-up rows on their own (before anything that needs the draft cache up to date)
+    bool flush_fold() {
+        bool any = false;
+        batch.clear();
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            for (const auto & r : fold[seq_id]) {
+                const int32_t idx = batch.add(r.id, r.pos, seq_id, false);
+                batch.set_embd_state_row(idx, r.state_row);
+                any = true;
+            }
+            fold[seq_id].clear();
+        }
+        if (!any) {
+            return true;
+        }
+        return llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2229,6 +2264,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        fold.assign(n_seq, {});
+        pending_row.assign(n_seq, -1);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2270,6 +2307,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (!flush_fold()) {
+            SPC_ERR("%s", "deferred MTP catch-up failed\n");
+        }
+
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
@@ -2299,6 +2340,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        if (!flush_fold()) {
+            return false;
+        }
+
         const int32_t n_tokens = batch_in.size();
 
         // remember the first and last batch index for each sequence
@@ -2322,7 +2367,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        bool folded = false;
+        if (fold_enabled() && n_tokens <= 8 && batch_in.has_token() && !batch_in.has_embd() && i_batch_beg[0] == 0) {
+            // the pending row of the first token is uploaded now, while it is still the right one
+            if (i_batch_beg[0] >= 0) {
+                llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt, 1, pending_h[0].data());
+            }
+            for (int k = 0; k < n_tokens; ++k) {
+                const auto & t = batch_in.tokens[k];
+                fold[0].push_back({ t.id, t.pos[0], k == 0 ? n_batch_tgt : k - 1 });
+            }
+            folded = true;
+        }
+
+        if (!is_mem_shared && !folded) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2380,6 +2438,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                if (getenv("SPEC_COUNT")) { static long n = 0, nt = 0; n++; nt += batch.size(); if (n % 200 == 0) fprintf(stderr, "SPEC_COUNT process calls=%ld avg tokens=%.2f\n", n, (double) nt/n); }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2419,6 +2478,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
+                pending_row[seq_id] = h_offset + h_rows - 1;
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
                 continue;
             }
@@ -2441,6 +2501,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
+
+        int32_t chain_idx = -1; // batch index of the chained second draft row, see llama_set_mtp_chain()
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
@@ -2470,8 +2532,44 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            // the deferred catch-up rows first, when they end right before this row and its h is on the device
+            auto & fr = fold[seq_id];
+            const bool use_fold = !fr.empty() && pending_row[seq_id] >= 0 && fr.back().pos + 1 == dp.pos0;
+            if (use_fold) {
+                for (const auto & r : fr) {
+                    const int32_t ir = batch.add(r.id, r.pos, seq_id, false);
+                    batch.set_embd_state_row(ir, r.state_row);
+                }
+                fr.clear();
+            } else if (!fr.empty()) {
+                // cannot fold (positions moved): run them on their own first
+                std::vector<fold_row> rows = std::move(fr);
+                fr.clear();
+                common_batch tmp(ctx_dft);
+                for (const auto & r : rows) {
+                    const int32_t ir = tmp.add(r.id, r.pos, seq_id, false);
+                    tmp.set_embd_state_row(ir, r.state_row);
+                }
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, tmp.get()) != 0) {
+                    SPC_ERR("%s", "deferred MTP catch-up failed\n");
+                }
+            }
+
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (use_fold) {
+                batch.set_embd_state_row(idx, pending_row[seq_id]);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
+
+            // greedy two-token drafts: the second step runs in the same graph, from the argmax of the first (its
+            // token and h rows here are placeholders the graph replaces)
+            static const bool chain_on = getenv("MTP_CHAIN") == nullptr || atoi(getenv("MTP_CHAIN")) != 0;
+            static const bool chain_ok = llama_mtp_chain_supported(ctx_dft);
+            if (chain_on && chain_ok && use_fold && n_seq == 1 && !dp.result_q && params.n_max == 2) {
+                chain_idx = batch.add(dp.id_last, dp.pos0 + 1, seq_id, true);
+                batch.set_embd_state_row(chain_idx, pending_row[seq_id]);
+            }
 
             i_last[seq_id] = idx;
 
@@ -2499,7 +2597,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            int ret = 0;
+            if (i == 1 && chain_idx >= 0) {
+                // the chained row of the first step already holds this step's output
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    i_last[seq_id] = chain_idx;
+                }
+            } else {
+                llama_set_mtp_chain(ctx_dft, i == 0 && chain_idx >= 0 ? 1 : 0);
+                ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                llama_set_mtp_chain(ctx_dft, 0);
+            }
+            if (getenv("SPEC_COUNT")) { static long n = 0; if (++n % 200 == 0) fprintf(stderr, "SPEC_COUNT draft steps=%ld (step %d, n_tok=%d)\n", n, i, batch.size()); }
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2614,7 +2723,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        if (fold[seq_id].size() > (size_t) n_accepted + 1) {
+            // the rejected rows are dropped before they are ever computed
+            fold[seq_id].resize((size_t) n_accepted + 1);
+        }
         if (dev_rows) {
+            pending_row[seq_id] = verify_row0[seq_id] + i_h;
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
@@ -2640,6 +2754,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        fold[seq_id].clear();
+        pending_row[seq_id] = -1;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         if (data.size() != row_bytes) {
@@ -3404,6 +3520,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
+    // MTP chains its second draft step into the first one's graph (llama_set_mtp_chain): two outputs per sequence
+    const bool has_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    if (has_mtp && params_spec.n_max == 2 && (getenv("MTP_CHAIN") == nullptr || atoi(getenv("MTP_CHAIN")) != 0)) {
+        result.n_outputs_max = params.n_parallel * 2;
+        if (params_spec.backend_sampling) {
+            result.n_outputs_max_per_seq = 2;
+        }
+    }
+
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);

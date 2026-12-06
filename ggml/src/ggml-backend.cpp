@@ -1226,6 +1226,8 @@ struct ggml_backend_sched {
     ggml_backend_event_t upload_events [GGML_SCHED_MAX_BACKENDS] = {};
     bool                 upload_pending[GGML_SCHED_MAX_BACKENDS] = {};
     std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>> waits;
+    bool async_inputs = false; // see ggml_backend_sched_set_async_inputs
+    bool async_inputs_direct = true;
 
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -2357,6 +2359,28 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_sched_upload_input(sched, split_backend, input, input_cpy);
         return false;
     }
+
+    if (getenv("GGML_SCHED_COPY_TRACE")) {
+        static int n = 0;
+        if (n++ < 100000) {
+            fprintf(stderr, "SCHED_COPY input %s (%s, %zu B) from %s to %s, flags %d\n", input->name, ggml_op_desc(input), ggml_nbytes(input),
+                    ggml_backend_name(input_backend), ggml_backend_name(split_backend), input->flags);
+        }
+    }
+    // with async inputs, host data computed or set before this graph is never overwritten while it is in flight
+    ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+    if (sched->async_inputs && input_buf && ggml_backend_buffer_is_host(input_buf) &&
+            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        // a host-visible destination is written right here (unified memory): no command per input
+        if (ggml_nbytes(input) > 0) {
+            if (input_cpy->buffer && ggml_backend_buffer_get_base(input_cpy->buffer) != nullptr && sched->async_inputs_direct) {
+                ggml_backend_tensor_set(input_cpy, input->data, 0, ggml_nbytes(input));
+            } else {
+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            }
+        }
+        return false;
+    }
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -2830,6 +2854,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+}
+
+void ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool value) {
+    sched->async_inputs = value;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

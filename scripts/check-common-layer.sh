@@ -6,7 +6,7 @@
 #   scripts/check-common-layer.sh [upstream-ref] [common-ref] [arch-ref...]
 #
 # Each arch-ref is also checked the other way: an arch branch may change only its own files (src/models/,
-# ggml/src/ggml-cuda/arch/<name>/), its section of FORK.md and its entries in the per-model tables of src/llama-arch.cpp;
+# ggml/src/ggml-cuda/arch/<name>/, ggml/src/ggml-metal/arch/<name>/), its section of FORK.md and its entries in the per-model tables of src/llama-arch.cpp;
 # a change to any other file is generic and belongs in common.
 #
 # MODEL_NAMES (an extended regex, case-insensitive) lists the names to look for; add one with each arch branch.
@@ -18,7 +18,7 @@ set -euo pipefail
 
 upstream=${1:-$(git merge-base origin/master "${2:-common}")}
 common=${2:-common}
-MODEL_NAMES=${MODEL_NAMES:-'inkling|dspark'}
+MODEL_NAMES=${MODEL_NAMES:-'inkling|dspark|qwen4'}
 ALLOW=(':!scripts/check-common-layer.sh' ':!FORK.md' ':!TUNING.md')  # the docs of the fork cite its models as examples
 
 fail=0
@@ -38,16 +38,16 @@ while IFS= read -r line; do
         echo "error: $file: ${code#"${code%%[![:space:]]*}"}"
         fail=1
     fi
-done < <(git diff -U0 "$upstream" "$common" -- . ':!ggml/src/ggml-cuda/arch' ':!src/models' "${ALLOW[@]}")
+done < <(git diff -U0 "$upstream" "$common" -- . ':!ggml/src/ggml-cuda/arch' ':!ggml/src/ggml-metal/arch' ':!src/models' "${ALLOW[@]}")
 
 if [ $fail -ne 0 ]; then
-    echo "model-specific code in $common: move it to an arch branch (arch options, model hooks, the arch fusion table)" >&2
+    echo "model-specific code in $common: move it to an arch branch (arch options, model hooks, the arch fusion tables of ggml-cuda and ggml-metal)" >&2
 fi
 
 for arch in "${@:3}"; do
     while IFS= read -r path; do
         case $path in
-            src/models/*|ggml/src/ggml-cuda/arch/*|FORK.md|src/llama-arch.cpp) ;;
+            src/models/*|ggml/src/ggml-cuda/arch/*|ggml/src/ggml-metal/arch/*|FORK.md|src/llama-arch.cpp) ;;
             *) echo "error: $arch changes $path: generic code belongs in common" >&2; fail=1 ;;
         esac
     done < <(git diff --name-only "$common" "$arch")

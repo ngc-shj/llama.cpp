@@ -1,7 +1,9 @@
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-arch.h"
 
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
+#include "ggml-metal-ops.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -57,14 +59,22 @@ struct ggml_metal_fusion {
                           const struct ggml_cgraph         * gf,
                           const int                        * node_idxs,
                                 int                          idx,
-                                ggml_metal_fusion_mode       mode))
+                                ggml_metal_fusion_mode       mode),
+            ggml_metal_fusion_encode_fn encode = nullptr,
+            bool keep_alive = false)
         : id(id),
           ops(ggml_metal_fusion_filter_ops(ops_all)),
           ops_all(ops_all),
           outs(outs),
           unsafe(unsafe),
-          check(check) {
+          check(check),
+          encode(encode),
+          keep_alive(keep_alive) {
     }
+
+    // GGML_METAL_FUSION_ARCH: see ggml_metal_fusion_desc
+    ggml_metal_fusion_encode_fn encode;
+    bool keep_alive;
 };
 
 ggml_metal_fusion_id ggml_metal_fusion_get_id(const ggml_metal_fusion * fusion) {
@@ -348,6 +358,31 @@ static bool ggml_metal_fusion_check_snake(
 }
 
 #define GGML_METAL_TOPK_MOE_MAX_EXPERTS 1024
+
+// the uses of the graph node at raw index t: each one is a node of the fused group or an empty node (view, reshape)
+// whose own uses are, all of them between t and the raw index hi
+bool ggml_metal_fusion_uses_confined(
+        const ggml_cgraph * gf, int t, int hi, const ggml_tensor * const * fused, int n_fused) {
+    const ggml_tensor * node = gf->nodes[t];
+
+    int uses = 0;
+    for (int r = t + 1; r <= hi; ++r) {
+        const ggml_tensor * other = gf->nodes[r];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (other->src[s] != node) {
+                continue;
+            }
+            if (std::find(fused, fused + n_fused, other) != fused + n_fused ||
+                    (ggml_op_is_empty(other->op) && ggml_metal_fusion_uses_confined(gf, r, hi, fused, n_fused))) {
+                uses++;
+            } else {
+                return false;
+            }
+        }
+    }
+
+    return uses == ggml_node_get_use_count(gf, t) && !(node->flags & GGML_TENSOR_FLAG_OUTPUT);
+}
 
 static const std::vector<ggml_op> ops_topk_moe = {
     GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS
@@ -872,7 +907,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
-static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+
+static const std::vector<ggml_metal_fusion> ggml_metal_fusions_builtin = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
@@ -921,7 +957,52 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
 };
+
+// ---- registered fusions ----------------------------------------------------
+
+static std::vector<ggml_metal_fusion_desc> & ggml_metal_fusions_registered() {
+    static std::vector<ggml_metal_fusion_desc> descs;
+    return descs;
+}
+
+bool ggml_metal_register_fusion(const ggml_metal_fusion_desc & desc) {
+    ggml_metal_fusions_registered().push_back(desc);
+    return true;
+}
+
+// the built-in fusions, then the registered ones in registration order; built on first use, after the static
+// initializers that register
+static const std::vector<ggml_metal_fusion> & ggml_metal_fusions_table() {
+    static const std::vector<ggml_metal_fusion> table = [] {
+        std::vector<ggml_metal_fusion> res = ggml_metal_fusions_builtin;
+        for (const ggml_metal_fusion_desc & d : ggml_metal_fusions_registered()) {
+            GGML_ASSERT(d.check && d.encode && (int) d.ops_all.size() <= GGML_METAL_FUSION_MAX);
+            res.emplace_back(GGML_METAL_FUSION_ARCH, d.ops_all, d.outs, true, d.check, d.encode, d.keep_alive);
+        }
+        return res;
+    }();
+    return table;
+}
+
+bool ggml_metal_fusion_arch_starts_with(ggml_op op) {
+    static const std::vector<bool> starts = [] {
+        std::vector<bool> res(GGML_OP_COUNT, false);
+        for (const ggml_metal_fusion & fusion : ggml_metal_fusions_table()) {
+            if (fusion.id == GGML_METAL_FUSION_ARCH) {
+                res[fusion.ops[0]] = true;
+            }
+        }
+        return res;
+    }();
+    return starts[op];
+}
+
+int ggml_metal_fusion_encode(const ggml_metal_fusion * fusion, ggml_metal_op * ctx, int idx, int n_fuse) {
+    GGML_ASSERT(fusion->encode);
+    return fusion->encode(ctx, idx, n_fuse);
+}
 
 // ---- alloc deps -----------------------------------------------------------
 
@@ -966,11 +1047,43 @@ void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
+    // a registered fusion with keep_alive reads sources of early nodes after later nodes of the group would have run,
+    // and passes values through intermediate nodes, so all of them (and the group's sources) must stay allocated until
+    // the last node: without this the allocator may place a later output over a source that the fused kernel still reads
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (!ggml_metal_fusion_arch_starts_with(gf->nodes[i]->op)) {
+            continue;
+        }
+        int idxs[GGML_METAL_FUSION_MAX];
+        int n_idxs = 0;
+        for (int k = i; k < gf->n_nodes && n_idxs < GGML_METAL_FUSION_MAX; k++) {
+            if (!ggml_op_is_empty(gf->nodes[k]->op)) {
+                idxs[n_idxs++] = k;
+            }
+        }
+        int len = 1;
+        const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, n_idxs, 0, GGML_METAL_FUSION_STRUCTURAL, &len);
+        if (!fusion || !fusion->keep_alive) {
+            continue;
+        }
+        const int last = idxs[len - 1];
+        for (int k = i; k < last; ++k) {
+            ggml_tensor * node = gf->nodes[k];
+            add_alloc_dep(user_data, node, gf->nodes[last]);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->src[s]) {
+                    add_alloc_dep(user_data, node->src[s], gf->nodes[last]);
+                }
+            }
+        }
+        i = last;
+    }
+
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_metal_fusion * best = nullptr;
         int best_raw = 0;
 
-        for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+        for (const ggml_metal_fusion & fusion : ggml_metal_fusions_table()) {
             if ((int) fusion.ops_all.size() <= best_raw) {
                 continue;
             }
@@ -1060,7 +1173,7 @@ void ggml_metal_fusion_info_count_fusion(ggml_metal_fusion_info * finfo, const g
         return;
     }
 
-    const ptrdiff_t idx = fusion - ggml_metal_fusions.data();
+    const ptrdiff_t idx = fusion - ggml_metal_fusions_table().data();
     if (idx >= 0 && idx < (ptrdiff_t) finfo->counts.size()) {
         finfo->counts[idx]++;
     }
@@ -1076,10 +1189,10 @@ void ggml_metal_fusion_info_labels_init(ggml_metal_fusion_info * finfo) {
     }
 
     finfo->labels.clear();
-    finfo->counts.assign(ggml_metal_fusions.size(), 0);
-    finfo->labels.reserve(ggml_metal_fusions.size());
+    finfo->counts.assign(ggml_metal_fusions_table().size(), 0);
+    finfo->labels.reserve(ggml_metal_fusions_table().size());
 
-    for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+    for (const ggml_metal_fusion & fusion : ggml_metal_fusions_table()) {
         finfo->labels.emplace_back(ggml_metal_fusion_label(&fusion));
     }
 
@@ -1218,7 +1331,7 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
-    for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+    for (const ggml_metal_fusion & fusion : ggml_metal_fusions_table()) {
         const int n_ops = (int) fusion.ops.size();
 
         // only look for a longer match than the current best

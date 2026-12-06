@@ -592,3 +592,121 @@ kernel void kernel_moe_reduce_f32(
     }
     dst[token * args.ne00 + col] = sum;
 }
+
+// top-k of a few long rows in two passes, so that the row is read by many threadgroups instead of one:
+// kernel_top_k_part_f32 keeps the top k (key, index) pairs of each TOP_K_CHUNK columns, kernel_top_k_merge_part_i32
+// selects the top k of those. Ties keep the lowest index, as kernel_top_k_f32_i32 does; the result is in descending order.
+#define TOP_K_CHUNK 1024
+
+// the (key, index) pair that wins in the threadgroup: the largest key, then the lowest index
+static inline uint2 ggml_top_k_tg_best(uint2 best, threadgroup uint2 * sh, ushort sgitg, ushort tiisg, ushort nsg) {
+    const uint kmax = simd_max(best.x);
+    const uint imin = simd_min(best.x == kmax ? best.y : 0xFFFFFFFFu);
+    if (tiisg == 0) {
+        sh[sgitg] = uint2(kmax, imin);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 c = tiisg < nsg ? sh[tiisg] : uint2(0u, 0xFFFFFFFFu);
+    const uint k2 = simd_max(c.x);
+    const uint i2 = simd_min(c.x == k2 ? c.y : 0xFFFFFFFFu);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return uint2(k2, i2);
+}
+
+// grid: (ceil(ne00/TOP_K_CHUNK), rows), TOP_K_CHUNK/4 threads, every thread holds 4 columns
+kernel void kernel_top_k_part_f32(
+        constant ggml_metal_kargs_top_k & args,
+        device const char * src0,
+        device      uint2 * part,
+        threadgroup uint2 * sh [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   nsg[[simdgroups_per_threadgroup]]) {
+    const uint ncols = args.ne00;
+    const uint top_k = args.top_k;
+    const uint n_ch  = (ncols + TOP_K_CHUNK - 1)/TOP_K_CHUNK;
+    const uint row   = tgpig.y;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*row);
+
+    uint key[4];
+    uint idx[4];
+    for (short j = 0; j < 4; ++j) {
+        const uint i = tgpig.x*TOP_K_CHUNK + j*(TOP_K_CHUNK/4) + tpitg;
+        idx[j] = i;
+        key[j] = i < ncols ? ggml_top_k_f2ui(src0_row[i]) : 0u;
+    }
+    // the padding never wins: key 0 is below every float key except -NaN, and its index is out of range
+    bool taken[4] = { false, false, false, false };
+    for (short j = 0; j < 4; ++j) {
+        taken[j] = idx[j] >= ncols;
+    }
+
+    device uint2 * out = part + (uint64_t) (row*n_ch + tgpig.x)*top_k;
+
+    for (uint r = 0; r < top_k; ++r) {
+        uint2 best = uint2(0u, 0xFFFFFFFFu);
+        for (short j = 0; j < 4; ++j) {
+            if (!taken[j] && (key[j] > best.x || (key[j] == best.x && idx[j] < best.y))) {
+                best = uint2(key[j], idx[j]);
+            }
+        }
+        best = ggml_top_k_tg_best(best, sh, sgitg, tiisg, nsg);
+        for (short j = 0; j < 4; ++j) {
+            taken[j] = taken[j] || idx[j] == best.y;
+        }
+        if (tpitg == 0) {
+            out[r] = best;
+        }
+    }
+}
+
+// grid: (1, rows), one threadgroup over the n_ch*top_k candidates of a row, up to 8 per thread
+kernel void kernel_top_k_merge_part_i32(
+        constant ggml_metal_kargs_top_k & args,
+        device const uint2 * part,
+        device     int32_t * dst,
+        threadgroup  uint2 * sh [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg3[[thread_position_in_threadgroup]],
+        ushort3   ntg3[[threads_per_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   nsg[[simdgroups_per_threadgroup]]) {
+    const uint top_k  = args.top_k;
+    const uint n_ch   = (args.ne00 + TOP_K_CHUNK - 1)/TOP_K_CHUNK;
+    const uint n_cand = n_ch*top_k;
+    const uint row    = tgpig.y;
+    const ushort tpitg = tpitg3.x;
+    const ushort ntg   = ntg3.x;
+
+    device const uint2 * cand = part + (uint64_t) row*n_cand;
+
+    uint2 c[8];
+    bool taken[8];
+    for (short j = 0; j < 8; ++j) {
+        const uint i = j*ntg + tpitg;
+        c[j]     = i < n_cand ? cand[i] : uint2(0u, 0xFFFFFFFFu);
+        taken[j] = i >= n_cand;
+    }
+
+    device int32_t * dst_row = dst + top_k*row;
+
+    for (uint r = 0; r < top_k; ++r) {
+        uint2 best = uint2(0u, 0xFFFFFFFFu);
+        for (short j = 0; j < 8; ++j) {
+            if (!taken[j] && (c[j].x > best.x || (c[j].x == best.x && c[j].y < best.y))) {
+                best = c[j];
+            }
+        }
+        best = ggml_top_k_tg_best(best, sh, sgitg, tiisg, nsg);
+        for (short j = 0; j < 8; ++j) {
+            taken[j] = taken[j] || (!taken[j] && c[j].y == best.y);
+        }
+        if (tpitg == 0) {
+            dst_row[r] = (int32_t) best.y;
+        }
+    }
+}

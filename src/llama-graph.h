@@ -999,6 +999,14 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.mtp_chain != other.cparams.mtp_chain) {
+            return false;
+        }
+
+        if (cparams.pipe_ring != other.cparams.pipe_ring || cparams.pipe_parity != other.cparams.pipe_parity) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&

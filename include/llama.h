@@ -1209,6 +1209,29 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Chain n extra draft steps inside one DECODER_MTP graph: the last n rows of the batch are drafts whose token and
+    // h come from the argmax and the h_nextn of the row before them, computed on the device. Every row from the
+    // second-to-last n+1 on must be an output. Default 0.
+    LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, int32_t n_chain);
+
+    // whether the MTP graph of the model chains draft steps; they look up the drafted token's embedding on the device:
+    // false when token_embd is in host memory (e.g. -ot token_embd=MTL0 makes it true)
+    LLAMA_API bool llama_mtp_chain_supported(const struct llama_context * ctx);
+
+    // Pipelined greedy decode of one sequence (EXPERIMENT): one-token llama_decode calls take their input token from
+    // the device (the argmax of the previous step) and return without waiting, so the next step can be queued while
+    // one runs. Their batch token is a placeholder; the step outputs nothing to the host except its token:
+    //   llama_pipe_begin(ctx, first_token)  start, the first step reads first_token; false if the graph of the model
+    //                                       does not read its token from the device
+    //   llama_decode(ctx, batch)            submit a step (one token, output on)
+    //   llama_pipe_wait(ctx)                wait for the oldest unread step and return its token, which is also
+    //                                       stored as the token of the step's input position for the n-gram history
+    //   llama_pipe_end(ctx)                 wait for everything and leave the mode
+    // The input tensors are double buffered: at most two steps may be in flight.
+    LLAMA_API bool        llama_pipe_begin(struct llama_context * ctx, llama_token first_token);
+    LLAMA_API llama_token llama_pipe_wait (struct llama_context * ctx);
+    LLAMA_API void        llama_pipe_end  (struct llama_context * ctx);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

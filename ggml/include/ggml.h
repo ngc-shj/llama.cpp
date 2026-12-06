@@ -437,6 +437,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_NGRAM_HASH,
+
         GGML_OP_COUNT,
     };
 
@@ -920,6 +922,16 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
+
+    // n-gram hash rows (e.g. of per-layer embeddings) from tokens that may only exist on the device:
+    //   dst[h, i] = ((u64) tok[i]*m0 ^ mix[term[h], i]) % vocab[h] + offset[h]
+    // tok: I32 [n], mix: I32 [2*n_terms, n] (u64 as lo, hi), heads: I32 [3, n_heads] (term, vocab, offset) -> I32 [n_heads, n]
+    GGML_API struct ggml_tensor * ggml_ngram_hash(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * tok,
+            struct ggml_tensor  * mix,
+            struct ggml_tensor  * heads,
+            uint64_t              m0);
 
     // if a is the same shape as b, and a is not parameter, return a
     // otherwise, return a new tensor: repeat(a) to fit in b
