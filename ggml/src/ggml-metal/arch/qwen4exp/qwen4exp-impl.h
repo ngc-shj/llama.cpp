@@ -109,3 +109,20 @@ typedef struct {
     uint64_t nb_q2;
     uint64_t nb_k2;
 } ggml_metal_kargs_qwen4exp_gdn_conv;
+
+typedef struct {
+    int32_t  n_qk_heads;
+    int32_t  n_dst;   // history columns stored
+    uint64_t nb_h1;   // column stride of the history (window) and of the stored history
+    uint64_t nb_hd1;
+    uint64_t nb_x1;   // token stride of x
+    uint64_t nb_w1;
+    uint64_t nb_co1;
+    uint64_t nb_q1;
+    uint64_t nb_k1;
+    uint64_t nb_q2;
+    uint64_t nb_k2;
+    float    eps;
+    float    scale_q;
+    float    scale_k;
+} ggml_metal_kargs_qwen4exp_gdn_conv_hist;
