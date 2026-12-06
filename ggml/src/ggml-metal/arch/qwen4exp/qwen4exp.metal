@@ -417,6 +417,48 @@ kernel void kernel_qwen4exp_hc_down_xn_q8_0(
 
 typedef decltype(kernel_qwen4exp_hc_down_xn_q8_0<2>) kernel_qwen4exp_hc_down_xn_q8_0_t;
 
+// several tokens: the rows of one threadgroup for every token in turn (the weights are read from memory once), each
+// token reduced as kernel_qwen4exp_hc_down_xn_q8_0 reduces it
+template <short NR0, short NT>
+kernel void kernel_qwen4exp_hc_down_xn_nt_q8_0(
+        constant ggml_metal_kargs_qwen4exp_hc_mix & args,
+        device const char * xn,
+        device const char * w_down,
+        device       char * lo,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int r0 = tgpig.x*NR0;
+
+    device const char * rows[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        rows[row] = w_down + (uint64_t) min(r0 + row, args.n_rows - 1)*args.nb_down1;
+    }
+
+    float tot[NT][NR0];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        float sumf[NR0] = { 0.f };
+        qwen4exp_q8_0_rows<NR0>(rows, (device const float *) (xn + t*args.nb_xn2), args.n_embd*args.n_hc, sgitg, tiisg, sumf);
+        qwen4exp_mv_reduce<NR0>(sumf, tot[t], (threadgroup float *) shmem, tiisg, sgitg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tiisg == 0 && sgitg == 0) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            for (short row = 0; row < NR0 && r0 + row < args.n_rows; ++row) {
+                ((device float *) (lo + t*args.nb_lo1))[r0 + row] = args.scale_lo*tot[t][row] + 0.0f;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_qwen4exp_hc_down_xn_nt_q8_0<2, 2>) kernel_qwen4exp_hc_down_xn_nt_q8_0_t;
+
+template [[host_name("kernel_qwen4exp_hc_down_xn_nt2_q8_0")]] kernel kernel_qwen4exp_hc_down_xn_nt_q8_0_t kernel_qwen4exp_hc_down_xn_nt_q8_0<2, 2>;
+template [[host_name("kernel_qwen4exp_hc_down_xn_nt3_q8_0")]] kernel kernel_qwen4exp_hc_down_xn_nt_q8_0_t kernel_qwen4exp_hc_down_xn_nt_q8_0<2, 3>;
+template [[host_name("kernel_qwen4exp_hc_down_xn_nt4_q8_0")]] kernel kernel_qwen4exp_hc_down_xn_nt_q8_0_t kernel_qwen4exp_hc_down_xn_nt_q8_0<2, 4>;
+
 template [[host_name("kernel_qwen4exp_hc_down_xn_q8_0_nr1")]] kernel kernel_qwen4exp_hc_down_xn_q8_0_t kernel_qwen4exp_hc_down_xn_q8_0<1>;
 template [[host_name("kernel_qwen4exp_hc_down_xn_q8_0_nr2")]] kernel kernel_qwen4exp_hc_down_xn_q8_0_t kernel_qwen4exp_hc_down_xn_q8_0<2>;
 template [[host_name("kernel_qwen4exp_hc_down_xn_q8_0_nr4")]] kernel kernel_qwen4exp_hc_down_xn_q8_0_t kernel_qwen4exp_hc_down_xn_q8_0<4>;
@@ -1153,94 +1195,6 @@ kernel void kernel_qwen4exp_gdn_conv(
 
 // the HC mix kernels for NT = 2..4 tokens of a speculative verify: the weights of a row are loaded once for all
 // tokens; each token accumulates as kernel_qwen4exp_hc_down_q8_0 / kernel_qwen4exp_hc_up_pre_q8_0 do for one token
-template <short NT>
-kernel void kernel_qwen4exp_hc_down_nt_q8_0(
-        constant ggml_metal_kargs_qwen4exp_hc_mix & args,
-        device const char * x,
-        device const char * w_norm,
-        device const char * w_down,
-        device       char * xn,
-        device       char * lo,
-        device const char * scale_in,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    constexpr short NQ  = 8;
-    constexpr short NHC = 4;
-    constexpr short NSG = N_SG_Q8_0;
-    constexpr int   NE  = 2048;
-    constexpr short NIT = NE*NHC/QK8_0/(NSG*NQ);
-
-    float scale[NT][NHC];
-    FOR_UNROLL (short t = 0; t < NT; ++t) {
-        FOR_UNROLL (short s = 0; s < NHC; ++s) {
-            scale[t][s] = ((device const float *) (scale_in + t*args.nb_sc1))[s];
-        }
-    }
-
-    const int r0 = tgpig.x;
-    device const block_q8_0 * ax = (device const block_q8_0 *) (w_down + (uint64_t) r0*args.nb_down1);
-
-    float sumf[NT] = { 0.f };
-
-    const short ix = tiisg/(N_SIMDWIDTH/NQ);
-    const short il = tiisg%(N_SIMDWIDTH/NQ);
-
-    const int ib0 = sgitg*NQ + ix;
-
-    FOR_UNROLL (short it = 0; it < NIT; ++it) {
-        const int ib = ib0 + it*NSG*NQ;
-        const int j0 = ib*QK8_0 + il*NQ;
-        const short s = (it*NSG*NQ*QK8_0)/NE;
-
-        device const int8_t * qs = ax[ib].qs + il*NQ;
-        const float d = ax[ib].d;
-
-        FOR_UNROLL (short t = 0; t < NT; ++t) {
-            device const float * xs = (device const float *) (x      + t*args.nb_x2 + s*args.nb_x1)  + (j0 - s*NE);
-            device const float * ws = (device const float *) (w_norm + s*args.nb_wn1) + (j0 - s*NE);
-
-            float yl[NQ];
-            FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                yl[i] = (xs[i]*scale[t][s])*ws[i];
-            }
-
-            if (tgpig.x == 0) {
-                device float * xns = (device float *) (xn + t*args.nb_xn2 + s*args.nb_xn1) + (j0 - s*NE);
-                FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                    xns[i] = yl[i];
-                }
-            }
-
-            float sumq = 0.f;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                sumq += qs[i] * yl[i];
-            }
-
-            sumf[t] += sumq*d;
-        }
-    }
-
-    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
-
-    FOR_UNROLL (short t = 0; t < NT; ++t) {
-        float tot[1];
-        float sf[1] = { sumf[t] };
-        qwen4exp_mv_reduce<1>(sf, tot, shmem_f32, tiisg, sgitg);
-        if (tiisg == 0 && sgitg == 0) {
-            ((device float *) (lo + t*args.nb_lo1))[r0] = args.scale_lo*tot[0] + 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-typedef decltype(kernel_qwen4exp_hc_down_nt_q8_0<2>) kernel_qwen4exp_hc_down_nt_q8_0_t;
-
-template [[host_name("kernel_qwen4exp_hc_down_nt2_q8_0")]] kernel kernel_qwen4exp_hc_down_nt_q8_0_t kernel_qwen4exp_hc_down_nt_q8_0<2>;
-template [[host_name("kernel_qwen4exp_hc_down_nt3_q8_0")]] kernel kernel_qwen4exp_hc_down_nt_q8_0_t kernel_qwen4exp_hc_down_nt_q8_0<3>;
-template [[host_name("kernel_qwen4exp_hc_down_nt4_q8_0")]] kernel kernel_qwen4exp_hc_down_nt_q8_0_t kernel_qwen4exp_hc_down_nt_q8_0<4>;
-
 template <short NT>
 kernel void kernel_qwen4exp_hc_up_pre_nt_q8_0(
         constant ggml_metal_kargs_qwen4exp_hc_mix & args,
