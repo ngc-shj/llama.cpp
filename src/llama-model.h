@@ -854,6 +854,7 @@ struct llama_model {
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_draft    = nullptr; // a lower-bit copy of output for the MTP draft head
+    struct ggml_tensor * output_draft_ids = nullptr; // I32: the token of each row of output_draft, if it is a subset
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
