@@ -3146,6 +3146,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+    ggml_type draft_head_type() const override;
+    bool has_mtp_chain() const override { return true; }
+    bool has_decode_pipeline() const override { return true; }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
