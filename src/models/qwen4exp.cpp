@@ -1464,6 +1464,11 @@ public:
     ggml_tensor * mix   = nullptr;  // I32 [2*(ngram - 1), n_tokens]
     ggml_tensor * heads = nullptr;  // I32 [3, ple_n_heads]
 
+    // the whole window on the device (ggml_ngram_hash_win), for ids read from the device: the predecessors of the first
+    // token and the multipliers
+    ggml_tensor * win_prev = nullptr; // I32 [ngram - 1]
+    ggml_tensor * mults    = nullptr; // I32 [2*ngram]
+
     bool no_prefetch = false; // arch option qwen4exp.ple_no_prefetch
 
     const llama_model & model;
@@ -1509,6 +1514,31 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
+
+    if (win_prev) {
+        // the device builds every window: the first token's predecessors (oldest first, none as -1) and the multipliers
+        std::vector<int32_t> pv(n_prev), mv(2*n_gram), tv(n_tokens), hv(3*n_heads);
+        for (int64_t s = 0; s < n_prev; ++s) {
+            pv[s] = prev[s] < 0 ? -1 : (int32_t) prev[s];
+        }
+        for (int64_t s = 0; s < n_gram; ++s) {
+            mv[2*s + 0] = (int32_t) (uint32_t) (hparams.ple_layer_multipliers[s] & 0xFFFFFFFFu);
+            mv[2*s + 1] = (int32_t) (uint32_t) (hparams.ple_layer_multipliers[s] >> 32);
+        }
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            tv[i] = (int32_t) tok_of(i);
+        }
+        for (int64_t h = 0; h < n_heads; ++h) {
+            hv[3*h + 0] = (int32_t) (h/per_gram);
+            hv[3*h + 1] = (int32_t) hparams.ple_head_vocab_sizes[h];
+            hv[3*h + 2] = (int32_t) hparams.ple_head_offsets[h];
+        }
+        ggml_backend_tensor_set(win_prev, pv.data(), 0, pv.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(mults,    mv.data(), 0, mv.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(tok,      tv.data(), 0, tv.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(heads,    hv.data(), 0, hv.size()*sizeof(int32_t));
+        return;
+    }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
@@ -1623,7 +1653,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     const bool ple_gpu = cparams.arch_option("qwen4exp.ple_gpu", 0) != 0;
     const bool pipe = cparams.pipe_ring && n_tokens == 1;
     ggml_tensor * rows;
-    if (ple_gpu || pipe) {
+    if (tok_src) {
+        // the ids are on the device (llama_set_tokens_dev_next), and with them the predecessors of every later row
+        const int64_t n_gram = hparams.ple_ngram_size;
+        ple_inp->tok      = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ple_inp->heads    = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 3, n_heads);
+        ple_inp->win_prev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_gram - 1);
+        ple_inp->mults    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 2*n_gram);
+        ggml_set_input(ple_inp->tok);
+        ggml_set_input(ple_inp->heads);
+        ggml_set_input(ple_inp->win_prev);
+        ggml_set_input(ple_inp->mults);
+        ggml_build_forward_expand(gf, ple_inp->tok);
+        ggml_tensor * tok = ggml_view_1d(ctx0, tok_src, n_tokens, 0);
+        rows = ggml_ngram_hash_win(ctx0, tok, ple_inp->win_prev, ple_inp->mults, ple_inp->heads, (int32_t) hparams.ple_eos_token_id);
+        rows = ggml_reshape_1d(ctx0, rows, n_heads * n_tokens);
+    } else if (ple_gpu || pipe) {
         const int64_t n_gram = hparams.ple_ngram_size;
         ple_inp->tok   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ple_inp->mix   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2*(n_gram - 1), n_tokens);
