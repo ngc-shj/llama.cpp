@@ -1625,6 +1625,9 @@ struct llama_model_dflash : public llama_model_base {
         return hparams.dspark_f_rnn && n_tokens > hparams.dflash_block_size*n_seq_max;
     }
 
+    // the Inkling DSpark draft (rnn head) takes the kernels its target takes, see llama_model_inkling2
+    bool graph_any_order() const override { return hparams.dspark_f_rnn; }
+
     enum variant_type {
         VARIANT_DFLASH,
         VARIANT_DFLASH2,
@@ -2541,6 +2544,10 @@ struct llama_model_inkling2 : public llama_model_base {
     void post_load_tensors() override;
     void post_load_tensors_no_alloc() override { post_load_tensors(); }
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    // the short-K bias tables, the router of a prefill batch and the biased expert normalization take kernels that sum
+    // in another order than the reference ones; the Inkling outputs and goldens are defined with them
+    bool graph_any_order() const override { return true; }
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
