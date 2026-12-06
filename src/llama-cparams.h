@@ -23,6 +23,12 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    int32_t  mtp_chain          = 0; // see llama_set_mtp_chain()
+
+    // pipelined decode (llama_set_decode_pipeline): one-token steps read their token from pipe_ring[parity] and write
+    // the argmax of their logits to pipe_ring[1 - parity], so a step can be submitted before the previous one ends
+    struct ggml_tensor * pipe_ring   = nullptr;
+    int32_t              pipe_parity = 0;
 
     float rope_freq_base;
     float rope_freq_scale;
