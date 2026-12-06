@@ -1288,8 +1288,14 @@ void llama_context::synchronize() {
     ggml_backend_sched_synchronize(sched.get());
 
     // a batch read its ids from the device: its cells hold placeholders, the n-gram history of later batches reads them
+    // (from this context's own copy of the ids, see build_inp_embd: the source may already hold the next ones)
     if (!tok_patch.empty() && ctx_tokens_src && ctx_tokens_src->tok_dev) {
-        ggml_backend_tensor_get(ctx_tokens_src->tok_dev, tok_patch.data(), 0, tok_patch.size()*sizeof(int32_t));
+        if (tok_dev && (int64_t) tok_patch.size() <= LLAMA_TOK_DEV_IDS) {
+            ggml_backend_tensor_get(tok_dev, tok_patch.data(), (tok_dev->ne[0] - LLAMA_TOK_DEV_IDS)*sizeof(int32_t),
+                    tok_patch.size()*sizeof(int32_t));
+        } else {
+            ggml_backend_tensor_get(ctx_tokens_src->tok_dev, tok_patch.data(), 0, tok_patch.size()*sizeof(int32_t));
+        }
         if (auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
             for (size_t i = 0; i < tok_patch.size(); ++i) {
                 mem->get_mem_attn()->seq_set_tok(tok_patch_seq, tok_patch_pos + (llama_pos) i, tok_patch[i]);
@@ -1893,6 +1899,8 @@ bool llama_context::set_tokens_dev(bool value, int32_t n_skip) {
     if (!buf_tok_dev) {
         return set_tokens_dev(false, 0) && false;
     }
+    // valid ids everywhere: a reader may take rows no decode wrote yet as placeholders
+    ggml_backend_buffer_clear(buf_tok_dev.get(), 0);
 
     // a pageable source may make the copy wait for the decode in flight
     ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(tok_dev_dev);
@@ -3059,7 +3067,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
+        if (state_src->ev_h_nextn_written_recorded && cparams.mtp_chain_accept) {
+            // queued right behind the writer (llama_set_mtp_chain_accept): ordered on the device, the host does not wait
+            ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+        } else if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
         } else {
             state_src->synchronize();
@@ -5769,6 +5780,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_mtp_chain_accept(llama_context * ctx, bool value) {
+    ctx->set_mtp_chain_accept(value);
 }
 
 void llama_set_mtp_chain(llama_context * ctx, int32_t n_chain) {

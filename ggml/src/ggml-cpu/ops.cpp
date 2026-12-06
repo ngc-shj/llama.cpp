@@ -1703,6 +1703,27 @@ void ggml_compute_forward_ngram_hash(
     }
 }
 
+// ggml_compute_forward_prefix_match
+
+void ggml_compute_forward_prefix_match(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const int32_t * a = (const int32_t *) dst->src[0]->data;
+    const int32_t * b = (const int32_t *) dst->src[1]->data;
+    const int64_t   n = ggml_nelements(dst->src[0]);
+
+    int32_t m = 0;
+    while (m < n && a[m] == b[m]) {
+        m++;
+    }
+    ((int32_t *) dst->data)[0] = m;
+    ((int32_t *) dst->data)[1] = m + 1;
+}
+
 // ggml_compute_forward_count_equal
 
 static void ggml_compute_forward_count_equal_i32(

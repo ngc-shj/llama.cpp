@@ -225,6 +225,8 @@ struct common_speculative_impl {
 
     // a draft whose ids stayed on the device: the rows of the verify batch to read there, 0 if none
     virtual int32_t draft_dev_rows(llama_seq_id /*seq_id*/) const { return 0; }
+    // queue the next round's draft right behind the verify of n_rows rows from pos0, see common_speculative_draft_ahead()
+    virtual bool draft_ahead(llama_seq_id /*seq_id*/, llama_pos /*pos0*/, int32_t /*n_rows*/) { return false; }
     // the ids of such a draft, once the decode that verified it is synchronized
     virtual bool resolve_draft(llama_seq_id /*seq_id*/, llama_tokens & /*draft*/) { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -2185,6 +2187,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int  dev_tok     = -1; // -1: not set up yet
     bool dev_pending = false;
 
+    // the next round's draft queued behind the verify (llama_set_mtp_chain_accept), from verify position ahead_p0
+    bool      ahead_ok      = false;
+    bool      ahead_pending = false;
+    llama_pos ahead_p0      = -1;
+
     bool dev_tok_setup() {
         if (dev_tok < 0) {
             static const bool on = getenv("MTP_DEV_TOKENS") == nullptr || atoi(getenv("MTP_DEV_TOKENS")) != 0;
@@ -2193,8 +2200,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!dev_tok) {
                 llama_set_tokens_dev(params.ctx_dft, false, 0);
             }
+            // and the next draft queued behind the verify, reading the verify's argmax rows (MTP_AHEAD=0 turns it off)
+            static const bool ahead_on = getenv("MTP_AHEAD") == nullptr || atoi(getenv("MTP_AHEAD")) != 0;
+            ahead_ok = dev_tok && ahead_on && fold_enabled() &&
+                llama_set_tokens_dev(params.ctx_tgt, true, 0) && llama_set_ctx_tokens_src(params.ctx_dft, params.ctx_tgt);
         }
         return dev_tok == 1;
+    }
+
+    bool draft_ahead(llama_seq_id seq_id, llama_pos pos0, int32_t n_rows) override {
+        if (!ahead_ok || seq_id != 0 || n_rows != 3) {
+            return false;
+        }
+        auto * ctx_dft = params.ctx_dft;
+
+        // row i pairs the verify's h of position pos0 + i with its argmax there, the id at pos0 + i + 1: the catch-up of
+        // the accepted rows, then the draft row; a spare row after them (all on the device)
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0 + 1, -1);
+        batch.clear();
+        for (int32_t i = 0; i < n_rows + 1; ++i) {
+            const int32_t idx = batch.add(0, pos0 + 1 + i, seq_id, i >= n_rows - 1);
+            batch.set_embd_state_row(idx, std::min(i, n_rows - 1));
+        }
+
+        llama_set_tokens_dev_next(ctx_dft, n_rows + 1);
+        llama_set_mtp_chain(ctx_dft, 1);
+        llama_set_mtp_chain_accept(ctx_dft, true);
+        const int32_t ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_set_mtp_chain_accept(ctx_dft, false);
+        llama_set_mtp_chain(ctx_dft, 0);
+        if (ret != 0) {
+            return false;
+        }
+
+        ahead_pending = true;
+        ahead_p0      = pos0;
+        return true;
     }
 
     bool fold_enabled() const {
@@ -2363,7 +2404,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
-        if (!flush_fold()) {
+        // the draft queued behind this verify already wrote the draft cache of its rows (draft_ahead)
+        if (ahead_pending) {
+            fold[0].clear();
+        } else if (!flush_fold()) {
             return false;
         }
 
@@ -2390,8 +2434,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        bool folded = false;
-        if (fold_enabled() && n_tokens <= 8 && batch_in.has_token() && !batch_in.has_embd() && i_batch_beg[0] == 0) {
+        bool folded = ahead_pending;
+        if (!folded && fold_enabled() && n_tokens <= 8 && batch_in.has_token() && !batch_in.has_embd() && i_batch_beg[0] == 0) {
             // the pending row of the first token is uploaded now, while it is still the right one
             if (i_batch_beg[0] >= 0) {
                 llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt, 1, pending_h[0].data());
@@ -2522,6 +2566,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        // the draft queued behind the last verify continues this round: its ids are on the device already
+        if (ahead_pending) {
+            ahead_pending = false;
+            auto & dp = dparams[0];
+            if (n_seq == 1 && dp.drafting && !dp.result_q && dp.pos0 > ahead_p0 && dp.pos0 <= ahead_p0 + 3) {
+                dp.result->assign(2, dp.id_last);
+                dev_pending = true;
+                fold[0].clear();
+                return;
+            }
+        }
 
         batch.clear();
 
@@ -4078,6 +4134,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 }
 
 // TODO: support the case of more than one speculative implementations having a state
+bool common_speculative_draft_ahead(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0, int32_t n_rows) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
+        return false;
+    }
+    return spec->impl_last[seq_id]->draft_ahead(seq_id, pos0, n_rows);
+}
+
 int32_t common_speculative_draft_on_device(const common_speculative * spec, llama_seq_id seq_id) {
     if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
         return 0;

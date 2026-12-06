@@ -185,6 +185,7 @@ struct llama_context {
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
+    void set_mtp_chain_accept(bool value) { cparams.mtp_chain_accept = value; }
 
     // token device buffer, see llama_set_tokens_dev()
     bool set_tokens_dev(bool value, int32_t n_skip);

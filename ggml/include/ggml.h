@@ -438,6 +438,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
 
         GGML_OP_NGRAM_HASH,
+        GGML_OP_PREFIX_MATCH,
 
         GGML_OP_COUNT,
     };
@@ -932,6 +933,13 @@ extern "C" {
             struct ggml_tensor  * mix,
             struct ggml_tensor  * heads,
             uint64_t              m0);
+
+    // the length m of the longest common prefix of a and b (I32 [n] each), as I32 [2] = { m, m + 1 }: e.g. the drafted
+    // tokens a speculative verify accepts, and the row after them
+    GGML_API struct ggml_tensor * ggml_prefix_match(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
 
     // the same hash with the n-gram window on the device: the predecessors of row i are rows i-1, i-2, .. of tok, then
     // prev (I32 [n_gram - 1], oldest first, < 0 for none); an eos (or none) in the window reads as eos for it and every

@@ -4927,6 +4927,7 @@ private:
 
         // a draft whose ids stayed on the device: the verify reads them there, queued right behind the draft; a batch of
         // another shape takes them from the host first
+        server_slot * slot_dev = nullptr;
         if (spec) {
             for (auto & slot : slots) {
                 const int32_t n_dev = common_speculative_draft_on_device(spec.get(), slot.id);
@@ -4936,6 +4937,7 @@ private:
                 if (off == 0 && n_dev == batch.view.size() && (int32_t) slot.spec_i_batch.size() == n_dev &&
                         (int32_t) slot.spec_draft.size() == n_dev - 1 && slot.spec_i_batch[0] == 0) {
                     llama_set_tokens_dev_next(ctx_tgt, n_dev);
+                    slot_dev = &slot;
                 } else {
                     if (getenv("MTP_DEV_DEBUG")) {
                         fprintf(stderr, "MTP_DEV host resolve: n_dev %d view %d i_batch %zu draft %zu off %d\n", n_dev, batch.view.size(),
@@ -4981,6 +4983,11 @@ private:
             if (ret == 0 && spec && common_speculative_process_on_device(spec.get())) {
                 spec_ok     = common_speculative_process(spec.get(), batch.view);
                 spec_queued = true;
+            }
+            if (ret == 0 && slot_dev) {
+                // the draft ids of this verify, then the next round's draft queued right behind it (it overwrites them)
+                resolve_draft(*slot_dev);
+                common_speculative_draft_ahead(spec.get(), slot_dev->id, batch.view.tokens[0].pos[0], batch.view.size());
             }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);

@@ -999,7 +999,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.mtp_chain != other.cparams.mtp_chain) {
+        if (cparams.mtp_chain != other.cparams.mtp_chain || cparams.mtp_chain_accept != other.cparams.mtp_chain_accept) {
             return false;
         }
 
@@ -1664,6 +1664,8 @@ struct llm_graph_context {
 
     // the argmax of the output rows into the token device buffer, see llama_set_tokens_dev()
     void build_tokens_dev() const;
+    // ids read from another context's token buffer, copied to our own, see llama_context::synchronize()
+    void build_tok_src_copy(ggml_tensor * ids) const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;

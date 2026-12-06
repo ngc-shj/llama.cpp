@@ -1214,6 +1214,13 @@ extern "C" {
     // second-to-last n+1 on must be an output. Default 0.
     LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, int32_t n_chain);
 
+    // With llama_set_mtp_chain(ctx, 1) and the batch ids read on the device from a target's verify (its argmax rows,
+    // llama_set_tokens_dev_next): the draft starts at the row after the longest prefix of those ids that equals the
+    // previous draft (rows 1, 2 of this context's token buffer), found on the device, so the next round's draft is
+    // queued right behind the verify. The batch has one row more than the verify; the model must support it
+    // (llama_mtp_chain_supported). Rows 0..2 of the token buffer get the next verify: its first id and the draft.
+    LLAMA_API void llama_set_mtp_chain_accept(struct llama_context * ctx, bool value);
+
     // whether the MTP graph of the model chains draft steps; they look up the drafted token's embedding on the device:
     // false when token_embd is in host memory (e.g. -ot token_embd=MTL0 makes it true)
     LLAMA_API bool llama_mtp_chain_supported(const struct llama_context * ctx);

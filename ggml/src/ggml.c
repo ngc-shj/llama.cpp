@@ -1120,9 +1120,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "NGRAM_HASH",
+    "PREFIX_MATCH",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1240,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "ngram_hash(x)",
+    "prefix_match(a,b)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2605,6 +2607,22 @@ struct ggml_tensor * ggml_ngram_hash(
     result->src[0] = tok;
     result->src[1] = mix;
     result->src[2] = heads;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_prefix_match(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b) {
+    GGML_ASSERT(a->type == GGML_TYPE_I32 && b->type == GGML_TYPE_I32 && ggml_nelements(a) == ggml_nelements(b));
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+
+    result->op     = GGML_OP_PREFIX_MATCH;
+    result->src[0] = a;
+    result->src[1] = b;
 
     return result;
 }

@@ -9,6 +9,9 @@
 
 #define LLAMA_MAX_SEQ 256
 
+// the last rows of a token device buffer: the ids its context read from another one (llama_set_tokens_dev)
+#define LLAMA_TOK_DEV_IDS 8
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -24,6 +27,7 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     int32_t  mtp_chain          = 0; // see llama_set_mtp_chain()
+    bool     mtp_chain_accept   = false; // see llama_set_mtp_chain_accept()
 
     // pipelined decode (llama_set_decode_pipeline): one-token steps read their token from pipe_ring[parity] and write
     // the argmax of their logits to pipe_ring[1 - parity], so a step can be submitted before the previous one ends

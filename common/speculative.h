@@ -109,6 +109,11 @@ void common_speculative_draft(common_speculative * spec);
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
 // (optional) get/set internal state
+// queue the next round's draft right behind the verify just submitted (n_rows rows from pos0, the ids of its draft read
+// on the device): the draft finds the accepted prefix on the device; false if the drafter cannot. The draft ids of
+// the verify must have been resolved before (common_speculative_resolve_draft), the next draft overwrites them
+bool common_speculative_draft_ahead(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0, int32_t n_rows);
+
 // a draft whose ids stayed on the device: the rows of the next target batch (the last sampled token and the draft) to
 // read there with llama_set_tokens_dev_next(), 0 if none
 int32_t common_speculative_draft_on_device(const common_speculative * spec, llama_seq_id seq_id);
