@@ -1607,7 +1607,13 @@ struct ggml_metal_event {
     void * obj; // id<MTLSharedEvent>
 
     atomic_int value;
+
+    ggml_metal_device_t dev; // whose queue signals it
 };
+
+bool ggml_metal_event_on_queue_of(ggml_metal_event_t ev, ggml_metal_device_t dev) {
+    return ev->dev == dev;
+}
 
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
     id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
@@ -1632,6 +1638,7 @@ ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
 
     ev->obj = (__bridge void *)event;
     ev->value = 0;
+    ev->dev = dev;
 
     return ev;
 }

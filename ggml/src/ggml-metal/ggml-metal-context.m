@@ -304,6 +304,16 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 // busy wait
             }
         } else {
+            // EXPERIMENT: GGML_METAL_WAIT_TRACE=<n> prints the caller of the first n waits that block
+            static int wt = -2;
+            if (wt == -2) wt = getenv("GGML_METAL_WAIT_TRACE") ? atoi(getenv("GGML_METAL_WAIT_TRACE")) : 0;
+            if (wt > 0 && [ctx->cmd_buf_last status] < MTLCommandBufferStatusCompleted) {
+                wt--;
+                void * fr[16];
+                const int n = backtrace(fr, 16);
+                fprintf(stderr, "WAIT_TRACE ----\n");
+                backtrace_symbols_fd(fr, n, 2);
+            }
             [ctx->cmd_buf_last waitUntilCompleted];
         }
         {
@@ -987,6 +997,11 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
 }
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    // a command buffer that only waits still costs a hand-off on the device
+    if (ggml_metal_event_on_queue_of(ev, ctx->dev)) {
+        return;
+    }
+
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];

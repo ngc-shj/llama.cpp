@@ -109,6 +109,13 @@ void common_speculative_draft(common_speculative * spec);
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
 // (optional) get/set internal state
+// a draft whose ids stayed on the device: the rows of the next target batch (the last sampled token and the draft) to
+// read there with llama_set_tokens_dev_next(), 0 if none
+int32_t common_speculative_draft_on_device(const common_speculative * spec, llama_seq_id seq_id);
+
+// the ids of such a draft once the target decode that verified it is synchronized; false if the draft was on the host
+bool common_speculative_resolve_draft(common_speculative * spec, llama_seq_id seq_id, llama_tokens & draft);
+
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
