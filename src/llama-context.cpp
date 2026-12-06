@@ -1692,6 +1692,14 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_arch_option(const char * key, int64_t value) {
+    // the graph of the arch may change
+    if (cparams.arch_option(key, value + 1) != value) {
+        sched_need_reserve = true;
+    }
+    cparams.arch_options[key] = value;
+}
+
 void llama_context::set_mtp_chain(int32_t n_chain) {
     cparams.mtp_chain = n_chain;
 }
@@ -4933,6 +4941,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_arch_option(llama_context * ctx, const char * key, int64_t value) {
+    ctx->set_arch_option(key, value);
 }
 
 void llama_set_mtp_chain(llama_context * ctx, int32_t n_chain) {

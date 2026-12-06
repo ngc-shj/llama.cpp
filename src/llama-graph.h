@@ -985,7 +985,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.mtp_chain != other.cparams.mtp_chain) {
+        if (cparams.mtp_chain != other.cparams.mtp_chain || cparams.arch_options != other.cparams.arch_options) {
             return false;
         }
 

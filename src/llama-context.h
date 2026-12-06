@@ -138,6 +138,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_arch_option(const char * key, int64_t value);
     void set_mtp_chain(int32_t n_chain);
 
     bool        pipe_begin(llama_token first_token);

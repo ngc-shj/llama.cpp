@@ -2952,6 +2952,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--arch-option"}, "KEY=VALUE,...",
+        "integer option of a model architecture, set on every context (see llama_set_arch_option()), keys are \"<arch>.<name>\"",
+        [](common_params & params, const std::string & value) {
+            for (const auto & item : parse_csv_row(value)) {
+                const size_t eq = item.find('=');
+                if (eq == std::string::npos || eq == 0) {
+                    throw std::invalid_argument(string_format("error: invalid arch option: %s\n", item.c_str()));
+                }
+                params.arch_options.emplace_back(item.substr(0, eq), std::stoll(item.substr(eq + 1)));
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),

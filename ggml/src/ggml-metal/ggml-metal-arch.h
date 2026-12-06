@@ -1,10 +1,10 @@
 // The Metal side of a model architecture under arch/<name>/ (see FORK.md): its fusions, their encoders and kernels.
 //
-// A fusion of a subgraph that only one model builds lives in arch/<name>/*.cpp and registers at load time:
-//   static const bool registered = ggml_metal_register_fusion({ ops, outs, check, encode, keep_alive });
-// Its kernels go in arch/<name>/<name>.metal (a library of its own, found by kernel name with
-// ggml_metal_library_get_pipeline_named()), their arguments in arch/<name>/<name>-impl.h.
-// (a static build must link the Metal backend whole, or the unreferenced registrations are dropped)
+// A fusion of a subgraph that only one model builds lives in arch/<name>/*.cpp, which defines
+//   void ggml_metal_arch_register_<name>() { ggml_metal_register_fusion({ ops, outs, check, encode, keep_alive }); ... }
+// called once before the first graph (CMake lists the arch/ directories). Its kernels go in arch/<name>/<name>.metal
+// (a library of its own, found by kernel name with ggml_metal_library_get_pipeline_named()), their arguments in
+// arch/<name>/<name>-impl.h.
 
 #pragma once
 

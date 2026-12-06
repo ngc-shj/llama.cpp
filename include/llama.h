@@ -1197,6 +1197,10 @@ extern "C" {
     // second-to-last n+1 on must be an output. Default 0.
     LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, int32_t n_chain);
 
+    // An option of one model architecture, read by its graph (a key "<arch>.<name>", see src/models/); a key
+    // no architecture reads is kept and ignored. A changed value takes effect at the next graph reserve.
+    LLAMA_API void llama_set_arch_option(struct llama_context * ctx, const char * key, int64_t value);
+
     // whether the MTP graph of the model chains draft steps; they look up the drafted token's embedding on the device:
     // false when token_embd is in host memory (e.g. -ot token_embd=MTL0 makes it true)
     LLAMA_API bool llama_mtp_chain_supported(const struct llama_context * ctx);

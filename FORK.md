@@ -16,7 +16,7 @@ upstream (ggml-org/llama.cpp)
 | --- | --- | --- |
 | A kernel or op any model can use (e.g. tiled MoE, batched copies, a flash-attention feature) | common | `ggml/`, `ggml/src/ggml-cuda/*.cu` |
 | A fusion of a subgraph only one model builds, and its kernels | arch | `ggml/src/ggml-cuda/arch/<name>/`, registered with `ggml_cuda_register_fusion()` (see `ggml-cuda/fusion.cuh`) |
-| The same on Metal: a fusion and its kernels | arch | `ggml/src/ggml-metal/arch/<name>/`: `*.cpp` registered with `ggml_metal_register_fusion()`, kernels in `<name>.metal`, their arguments in `<name>-impl.h` (see `ggml-metal/ggml-metal-arch.h`) |
+| The same on Metal: a fusion and its kernels | arch | `ggml/src/ggml-metal/arch/<name>/`: `*.cpp` registered with `ggml_metal_register_fusion()` from `ggml_metal_arch_register_<name>()`, kernels in `<name>.metal`, their arguments in `<name>-impl.h` (see `ggml-metal/ggml-metal-arch.h`) |
 | The graph of a model | arch | `src/models/<name>.cpp`, `src/models/models.h` |
 | A switch of one model | arch | an arch option: `llama_set_arch_option(ctx, "<name>.<key>", value)`, read in the graph with `cparams.arch_option()` |
 | A model-specific decision inside the context (e.g. what to reserve) | common declares, arch overrides | a virtual hook on `llama_model` (e.g. `reserve_as_embd()`) |
@@ -34,5 +34,5 @@ git rebase --onto common <old common> arch/<name>      # for each arch branch
 scripts/check-common-layer.sh
 ```
 
-A static build must link the CUDA and Metal backends whole (`--whole-archive`, `-force_load`), or the fusions of `arch/` are dropped: they
+A static build must link the CUDA backend whole (`--whole-archive`), or the CUDA fusions of `arch/` are dropped: they
 register from static initializers that nothing else references. The shared build (the default) needs nothing.

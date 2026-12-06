@@ -3,6 +3,8 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -22,6 +24,14 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     int32_t  mtp_chain          = 0; // see llama_set_mtp_chain()
+
+    // options of one architecture, see llama_set_arch_option()
+    std::map<std::string, int64_t> arch_options;
+
+    int64_t arch_option(const char * key, int64_t def) const {
+        const auto it = arch_options.find(key);
+        return it == arch_options.end() ? def : it->second;
+    }
 
     // pipelined decode (llama_set_decode_pipeline): one-token steps read their token from pipe_ring[parity] and write
     // the argmax of their logits to pipe_ring[1 - parity], so a step can be submitted before the previous one ends

@@ -1396,6 +1396,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    common_set_arch_options(lctx, params);
     pimpl->context.reset(lctx);
 
     set_process_priority(params.cpuparams.priority);
@@ -1433,6 +1434,12 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     zeros.assign(llama_model_n_embd_out(model), 0.0f);
     for (int32_t i = 0; i < batch.size(); ++i) {
         batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
+    }
+}
+
+void common_set_arch_options(llama_context * ctx, const common_params & params) {
+    for (const auto & [key, value] : params.arch_options) {
+        llama_set_arch_option(ctx, key.c_str(), value);
     }
 }
 
