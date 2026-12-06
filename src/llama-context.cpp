@@ -2504,7 +2504,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const int64_t t3 = ggml_time_us();
         static double ht_reuse = 0;
         ht_n++; ht_rebuilt += rebuilt; ht_prep += t2 - t0; ht_submit += t3 - t2; ht_reuse += t1 - t0;
-        if (ht_n % 500 == 0) {
+        if (ht_n % 100 == 0) {
             fprintf(stderr, "HOST_TIME ctx=%p steps=%ld rebuilt=%.0f%% prep=%.3f ms (reuse/build %.3f) submit=%.3f ms per step\n", (void *) this, ht_n,
                     100.0*ht_rebuilt/ht_n, 1e-3*ht_prep/ht_n, 1e-3*ht_reuse/ht_n, 1e-3*ht_submit/ht_n);
         }

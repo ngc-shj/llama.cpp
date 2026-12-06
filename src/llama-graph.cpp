@@ -1712,7 +1712,7 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
         a.first += ggml_time_us() - t0;
         a.second++;
     }
-    if (++n_calls % 500 == 0) {
+    if (++n_calls % 100 == 0) {
         for (const auto & [name, a] : acc) {
             fprintf(stderr, "INPUT_TIME %-60s %8.1f us/call (%ld)\n", name.c_str(), a.first/a.second, a.second);
         }

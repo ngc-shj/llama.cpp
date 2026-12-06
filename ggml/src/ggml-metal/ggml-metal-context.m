@@ -3,6 +3,7 @@
 
 // EXPERIMENT (GGML_METAL_GPU_TIME): host times of the last wake-up and of the first commit of the current graph
 static double g_host_wake = 0, g_host_first_commit = 0;
+
 static double ggml_metal_host_now(void) {
     static mach_timebase_info_data_t tb;
     if (tb.denom == 0) {
@@ -263,6 +264,17 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
     return ctx->name;
 }
 
+// EXPERIMENT: GGML_METAL_TIMELINE=1 prints the GPU start and end of every released graph command buffer
+// ("TL <label> <start> <end>", seconds), for the GPU idle between and inside the graphs of a whole run
+static void ggml_metal_timeline_log(id<MTLCommandBuffer> cb) {
+    static int on = -1;
+    if (on < 0) on = getenv("GGML_METAL_TIMELINE") != NULL;
+    if (!on || cb.label == nil || cb.status != MTLCommandBufferStatusCompleted) {
+        return;
+    }
+    fprintf(stderr, "TL %s %.7f %.7f\n", [cb.label UTF8String], cb.GPUStartTime, cb.GPUEndTime);
+}
+
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     // EXPERIMENT: GGML_METAL_SYNC_TRACE=<n> prints the caller stack of the first n synchronizes after 200
     {
@@ -293,6 +305,13 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             }
         } else {
             [ctx->cmd_buf_last waitUntilCompleted];
+        }
+        {
+            static int tl = -1;
+            if (tl < 0) tl = getenv("GGML_METAL_TIMELINE") != NULL;
+            if (tl) {
+                fprintf(stderr, "TW %.7f\n", ggml_metal_host_now());
+            }
         }
         static int timing = -1;
         if (timing < 0) {
@@ -429,6 +448,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 return;
             }
 
+            ggml_metal_timeline_log(cmd_buf);
             [cmd_buf release];
         }
 
@@ -671,6 +691,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
         if (n_done > 0 && n_done < ctx->cmd_bufs_ext.count) {
             for (size_t i = 0; i < n_done; ++i) {
+                ggml_metal_timeline_log(ctx->cmd_bufs_ext[i]);
                 [ctx->cmd_bufs_ext[i] release];
             }
             [ctx->cmd_bufs_ext removeObjectsInRange:NSMakeRange(0, n_done)];
@@ -784,6 +805,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
                 [cmd_buf enqueue];
+                cmd_buf.label = [NSString stringWithFormat:@"g%d", gf->n_nodes];
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
@@ -801,6 +823,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 if (i0 == 0) {
                     g_host_first_commit = ggml_metal_host_now();
+                    static int tl = -1;
+                    if (tl < 0) tl = getenv("GGML_METAL_TIMELINE") != NULL;
+                    if (tl) {
+                        fprintf(stderr, "TC g%d %.7f\n", gf->n_nodes, g_host_first_commit);
+                    }
                 }
                 [cmd_buf commit];
 
