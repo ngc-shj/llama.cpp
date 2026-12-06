@@ -633,7 +633,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
     ggml_tensor * tok_embd;
-    if (ubatch.token) {
+    ggml_tensor * tok_ids = nullptr; // the ids on the device (llama_set_tokens_dev_next)
+    if (ubatch.token && tok_src) {
+        ggml_build_forward_expand(gf, inp->tokens);
+        tok_ids  = ggml_view_1d(ctx0, tok_src, n_tokens, 0);
+        build_tok_src_copy(tok_ids);
+        tok_embd = ggml_get_rows(ctx0, model.tok_embd, tok_ids);
+    } else if (ubatch.token) {
         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
@@ -755,6 +761,46 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // computed in this graph, so the drafts of a round need no host round trip. Each pass recomputes every row (a few
     // rows of one layer) instead of slicing the attention inputs; the earlier rows write the same cache entries again.
     const int64_t n_chain = cparams.mtp_chain;
+
+    // the next round's draft, queued behind the verify (llama_set_mtp_chain_accept): rows 0..n_tokens-2 are the verify
+    // rows (their ids the verify's argmax, their h the verify's), the last row is spare. The accepted prefix k of the
+    // previous draft is found on the device; row k drafts the first token, and row k + 1, whose position and cache cell
+    // are those of the token after it, takes that token and row k's residual to draft the second. The rows after k
+    // only write cache cells of positions the next round writes again.
+    if (n_chain == 1 && cparams.mtp_chain_accept && tok_ids && tok_dev_out && n_outputs == 2 && n_tokens >= 3) {
+        ggml_tensor * prev = ggml_view_1d(ctx0, tok_dev_out, n_tokens - 2, 1*ggml_element_size(tok_dev_out));
+        ggml_tensor * ver  = ggml_view_1d(ctx0, tok_ids,         n_tokens - 2, 0);
+        ggml_tensor * km   = ggml_prefix_match(ctx0, prev, ver);
+        ggml_tensor * k0   = ggml_view_1d(ctx0, km, 1, 0);
+        ggml_tensor * k1   = ggml_view_1d(ctx0, km, 1, ggml_element_size(km));
+
+        if (inp_out_ids) {
+            // still an input of the graph, so that it is allocated and set
+            ggml_build_forward_expand(gf, inp_out_ids);
+        }
+
+        pass_out p0 = run_pass(tok_embd, h, k0, 1);
+
+        ggml_tensor * next_tok = ggml_argmax(ctx0, p0.logits);
+        ggml_tensor * tok_e2 = ggml_set_rows(ctx0, ggml_dup(ctx0, tok_embd), ggml_get_rows(ctx0, model.tok_embd, next_tok), k1);
+        ggml_tensor * h2     = ggml_set_rows(ctx0, ggml_dup(ctx0, ggml_reshape_2d(ctx0, h, hc*n_embd, n_tokens)),
+                ggml_reshape_2d(ctx0, p0.h_out, hc*n_embd, 1), k1);
+
+        pass_out p1 = run_pass(tok_e2, h2, k1, 1);
+        res->t_embd = p1.embd;
+
+        // the first id of the next verify: the verify's argmax at row k
+        ggml_tensor * first = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, tok_ids, 1, n_tokens), k0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, first, 1), ggml_view_1d(ctx0, tok_dev_out, 1, 0)));
+
+        res->t_h_nextn = ggml_concat(ctx0, p0.h_out, p1.h_out, 1);
+        cb(res->t_h_nextn, "h_nextn", il);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+        res->t_logits = ggml_concat(ctx0, p0.logits, p1.logits, 1);
+        cb(res->t_logits, "result_output", -1);
+        return;
+    }
+
     if (n_chain > 0 && n_outputs == n_chain + 1 && inp_out_ids && n_tokens > n_chain) {
         std::vector<ggml_tensor *> logits, h_outs;
 
