@@ -553,7 +553,27 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    extern int ggml_metal_stat_dispatch[3];
+    extern int ggml_metal_stat_barrier;
+    const int d0 = ggml_metal_stat_dispatch[0] + ggml_metal_stat_dispatch[1] + ggml_metal_stat_dispatch[2];
+    const int b0 = ggml_metal_stat_barrier;
+
     int res = ggml_metal_op_encode_impl(ctx, idx);
+
+    // EXPERIMENT: GGML_METAL_GRAPH_STATS=<n_nodes> prints the dispatches and barriers of every node group of the graphs
+    // with that many nodes (for one graph per encoding thread)
+    {
+        static const int want = getenv("GGML_METAL_GRAPH_STATS") ? atoi(getenv("GGML_METAL_GRAPH_STATS")) : 0;
+        static int first_step = -1;
+        if (want > 1 && want == ggml_metal_experiment_last_nodes && first_step < 0) {
+            first_step = ggml_metal_experiment_step;
+        }
+        if (want > 1 && want == ggml_metal_experiment_last_nodes && ggml_metal_experiment_step == first_step) {
+            const int d1 = ggml_metal_stat_dispatch[0] + ggml_metal_stat_dispatch[1] + ggml_metal_stat_dispatch[2];
+            const ggml_tensor * node = ctx->node(idx);
+            fprintf(stderr, "STAGE %d %s %s n=%d disp=%d bar=%d\n", ggml_metal_experiment_step, ggml_op_desc(node), ggml_get_name(node), res, d1 - d0, ggml_metal_stat_barrier - b0);
+        }
+    }
 
 
     // EXPERIMENT: GGML_METAL_REPEAT=<op>|name:<prefix> encodes the matching nodes a second time after a barrier, to
@@ -2870,7 +2890,17 @@ int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+    // a Q8_0 matvec of 2..4 src1 rows (a speculative verify) takes the multi-row matvec below instead of the few-row MMA
+    // kernel: as fast here, and each row is computed as by the single-row matvec of a decode step, so the verify and the
+    // decode of a token agree (GGML_METAL_MV_NT_FIRST=0 restores the MMA kernel, =2 on odd graphs only)
+    static const int mv_nt_first = getenv("GGML_METAL_MV_NT_FIRST") ? atoi(getenv("GGML_METAL_MV_NT_FIRST")) : 1;
+    const bool mv_nt_shape = op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[1]->ne[1] >= 2 && op->src[1]->ne[1] <= 4 && op->src[0]->ne[0] % 32 == 0 && op->src[0]->ne[1] % N_R0_Q8_0 == 0 &&
+        op->src[1]->nb[0] == sizeof(float) && op->src[1]->ne[2]*op->src[1]->ne[3] == 1 && op->src[0]->ne[2]*op->src[0]->ne[3] == 1 &&
+        ggml_get_src_scale(op, 0) == nullptr;
+    const bool nt_first = mv_nt_shape && (mv_nt_first == 1 || (mv_nt_first == 2 && (ggml_metal_experiment_step & 1)));
+
+    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op) && !nt_first) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
@@ -2895,7 +2925,7 @@ int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         static const int mv_nt = getenv("GGML_METAL_MV_NT") ? atoi(getenv("GGML_METAL_MV_NT")) : 1;
         const bool on = mv_nt == 1 || (mv_nt == 2 && (ggml_metal_experiment_step & 1));
         if (on && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32 && ne11 >= 2 && ne11 <= 4 &&
-                ne00 % (N_SG_Q8_0*8*32) == 0 && ne01 % N_R0_Q8_0 == 0 && nb10 == sizeof(float) && ne12 == ne02 && ne13 == ne03 &&
+                ne00 % 32 == 0 && ne01 % N_R0_Q8_0 == 0 && nb10 == sizeof(float) && ne12 == ne02 && ne13 == ne03 &&
                 ne12*ne13 == 1 && ggml_get_src_scale(op, 0) == nullptr) {
             auto pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_nt(lib, op, ne11);
 
