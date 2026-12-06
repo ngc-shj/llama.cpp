@@ -2891,8 +2891,16 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // the embeddings placeholders for the 3 paths
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
+    // the ids of a batch read from the device (llama_set_tokens_dev_next): the host input stays in the graph so that it
+    // is allocated, the rows come from the token buffer of the source context
+    ggml_tensor * ids0 = inp->tokens;
+    if (cparams.tok_src) {
+        ggml_build_forward_expand(gf, inp->tokens);
+        ids0 = ggml_view_1d(ctx0, cparams.tok_src, ubatch.n_tokens, 0);
+    }
+
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+        embd0 = ggml_get_rows(ctx0, tok_embd, ids0);
         ggml_build_forward_order(gf, embd0);
 
         embd1 = inp->embd;
@@ -2947,7 +2955,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     std::array<ggml_tensor *, 3> inps = {};
 
     // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    inps[0] = build_tok(embd0, ids0);
 
     // vector embeddings path (ubatch.embd != nullptr)
     inps[1] = embd1;
@@ -4776,6 +4784,18 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
 
     res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_tokens_dev() const {
+    if (!cparams.tok_dev || !res->t_logits || res->t_logits->ne[1] == 0) {
+        return;
+    }
+
+    // the greedy pick of each output row, from row tok_dev_skip on (see llama_set_tokens_dev)
+    ggml_tensor * ids = ggml_argmax(ctx0, res->t_logits);
+    const int64_t n   = std::min<int64_t>(ids->ne[0], cparams.tok_dev->ne[0] - cparams.tok_dev_skip);
+    ggml_tensor * dst = ggml_view_1d(ctx0, cparams.tok_dev, n, cparams.tok_dev_skip*ggml_element_size(cparams.tok_dev));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, ids, n, 0), dst));
 }
 
 void llm_graph_context::build_sampling() const {

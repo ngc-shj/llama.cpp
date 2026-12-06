@@ -335,6 +335,9 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
 
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
+// the contexts of a device share its command queue, which runs its command buffers in order: a wait for an event
+// signaled on the same queue orders nothing
+bool ggml_metal_event_on_queue_of(ggml_metal_event_t ev, ggml_metal_device_t dev);
 
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
 void ggml_metal_device_free(ggml_metal_device_t dev);

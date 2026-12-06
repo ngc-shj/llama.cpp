@@ -36,6 +36,12 @@ struct llama_cparams {
     // pipelined decode (llama_set_decode_pipeline): one-token steps read their token from pipe_ring[parity] and write
     // the argmax of their logits to pipe_ring[1 - parity], so a step can be submitted before the previous one ends
     struct ggml_tensor * pipe_ring   = nullptr;
+
+    // token ids on the device: the argmax of output row i goes to tok_dev[tok_dev_skip + i] (llama_set_tokens_dev),
+    // and a batch whose ids are on the device reads them from tok_src (llama_set_tokens_dev_next)
+    struct ggml_tensor * tok_dev      = nullptr;
+    int32_t              tok_dev_skip = 0;
+    struct ggml_tensor * tok_src      = nullptr;
     int32_t              pipe_parity = 0;
 
     float rope_freq_base;

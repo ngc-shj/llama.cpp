@@ -1205,6 +1205,19 @@ extern "C" {
     // false when token_embd is in host memory (e.g. -ot token_embd=MTL0 makes it true)
     LLAMA_API bool llama_mtp_chain_supported(const struct llama_context * ctx);
 
+    // Token ids that stay on the device (EXPERIMENT, one sequence, greedy): with llama_set_tokens_dev(ctx, true, n_skip)
+    // the argmax of output row i of each decode goes to row n_skip + i of a device buffer (rows before n_skip are the
+    // host's, llama_set_tokens_dev_rows()). A context set up with llama_set_ctx_tokens_src(ctx, ctx_src) takes the ids of
+    // its next batch from rows [0, n_tokens) of that buffer after llama_set_tokens_dev_next(ctx, n_tokens), queued right
+    // behind the decode that wrote them (the ids in the batch are placeholders), e.g. a speculative verify of drafted
+    // tokens. The memory cells of that batch get the real ids once its outputs are synchronized.
+    // Returns false if the context has no device for it (or, for the reader, the token embeddings are not on it).
+    LLAMA_API bool llama_set_tokens_dev     (struct llama_context * ctx, bool value, int32_t n_skip);
+    LLAMA_API bool llama_set_tokens_dev_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const llama_token * data);
+    LLAMA_API bool llama_get_tokens_dev_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, llama_token * data);
+    LLAMA_API bool llama_set_ctx_tokens_src (struct llama_context * ctx, struct llama_context * ctx_src);
+    LLAMA_API void llama_set_tokens_dev_next(struct llama_context * ctx, int32_t n_tokens);
+
     // Pipelined greedy decode of one sequence (EXPERIMENT): one-token llama_decode calls take their input token from
     // the device (the argmax of the previous step) and return without waiting, so the next step can be queued while
     // one runs. Their batch token is a placeholder; the step outputs nothing to the host except its token:

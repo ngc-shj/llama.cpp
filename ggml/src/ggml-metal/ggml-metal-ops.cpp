@@ -299,6 +299,24 @@ int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const ggml_tensor * heads = node->src[2];
                 GGML_ASSERT(ggml_is_contiguous(tok) && ggml_is_contiguous(node));
 
+                if (ggml_get_op_params_i32(node, 2) == 1) {
+                    // window mode, see ggml_ngram_hash_win
+                    const int32_t dims[2] = { (int32_t) heads->ne[1], (int32_t) ggml_nelements(mix) };
+                    const int32_t eos = ggml_get_op_params_i32(node, 3);
+
+                    auto pipeline = ggml_metal_library_get_pipeline_named(ctx->lib, "kernel_ngram_hash_win");
+                    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+                    ggml_metal_encoder_set_bytes   (ctx->enc, (void *) dims, sizeof(dims), 0);
+                    ggml_metal_encoder_set_bytes   (ctx->enc, (void *) &eos, sizeof(eos),  1);
+                    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(tok),          2);
+                    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(mix),          3);
+                    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(node->src[3]), 4);
+                    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(heads),        5);
+                    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(node),         6);
+                    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (dims[0] + 31)/32, ggml_nelements(tok), 1, 32, 1, 1);
+                    break;
+                }
+
                 const uint32_t m0[2] = { (uint32_t) ggml_get_op_params_i32(node, 0), (uint32_t) ggml_get_op_params_i32(node, 1) };
                 const int32_t dims[2] = { (int32_t) heads->ne[1], (int32_t) mix->ne[0] };
 

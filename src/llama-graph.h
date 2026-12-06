@@ -989,6 +989,11 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.tok_dev != other.cparams.tok_dev || cparams.tok_dev_skip != other.cparams.tok_dev_skip ||
+            cparams.tok_src != other.cparams.tok_src) {
+            return false;
+        }
+
         if (cparams.pipe_ring != other.cparams.pipe_ring || cparams.pipe_parity != other.cparams.pipe_parity) {
             return false;
         }
@@ -1614,6 +1619,9 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+
+    // the argmax of the output rows into the token device buffer, see llama_set_tokens_dev()
+    void build_tokens_dev() const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;
