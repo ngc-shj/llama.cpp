@@ -3655,6 +3655,7 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
+        common_set_arch_options(ctx_dft, params);
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
         model_path = params.model.path;
@@ -3667,6 +3668,7 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
+        common_set_arch_options(ctx_dft, params);
         pimpl->context.reset(ctx_dft);
     }
 }
