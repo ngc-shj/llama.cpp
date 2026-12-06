@@ -2707,8 +2707,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    // a short K with a few hundred columns at most (decode, verification): cuBLAS costs more than the work
-    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne00 <= 64 &&
+    // a short K with a few hundred columns at most (decode, verification): cuBLAS costs more than the work; it sums in
+    // another order than cuBLAS, so only where the graph accepts that
+    if ((dst->flags & GGML_TENSOR_FLAG_ANY_ORDER) && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne00 <= 64 &&
             ne02 == 1 && ne03 == 1 && ne13 == 1 && nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float) &&
             nb12 == nb11*ne11 && nb2 == nb1*ne1 && ne11*ne12 > 1 && ne11*ne12 <= 256) {
         const int64_t M = ne01, N = ne11*ne12;
@@ -2718,8 +2719,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    // at most 128 rows of W against a prefill batch
-    if ((src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    // at most 128 rows of W against a prefill batch (another summation order than cuBLAS, as above)
+    if ((dst->flags & GGML_TENSOR_FLAG_ANY_ORDER) && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ne01 <= 128 && ne00 % 32 == 0 && ne11 >= 64 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             nb00 == ggml_type_size(src0->type) && nb10 == sizeof(float) && nb0 == sizeof(float) &&
             nb11 % 16 == 0 && (uintptr_t) src1->data % 16 == 0) {
@@ -4269,10 +4270,12 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             }
         }
 
-        // the sum is clamped from below, or a SCALE with scale 1 adds a bias (DeepSeek-V4.1, Inkling 2)
+        // the sum is clamped from below, or a SCALE with scale 1 adds a bias; the kernel multiplies by the reciprocal of
+        // the biased sum where the graph divides, so the bias only where the graph accepts that
         const ggml_tensor * denom = node_idx < n_nodes ? nodes[node_idx] : nullptr;
         const bool is_clamp = denom && denom->op == GGML_OP_CLAMP;
-        const bool is_bias  = denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
+        const bool is_bias  = denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f &&
+            (denom->flags & GGML_TENSOR_FLAG_ANY_ORDER);
         if ((!is_clamp && !is_bias) || denom->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
             return true;
