@@ -1064,3 +1064,18 @@ kernel void kernel_ngram_hash_win(
     const ulong mixed = (ulong) (long) tok[i]*m0 ^ term;
     dst[i*dims.x + h] = (int32_t) (mixed % (ulong) (uint) hp[1] + (uint) hp[2]);
 }
+
+// ggml_prefix_match: one thread
+kernel void kernel_prefix_match(
+        constant int & n,
+        device const int32_t * a,
+        device const int32_t * b,
+        device       int32_t * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    int m = 0;
+    while (m < n && a[m] == b[m]) {
+        m++;
+    }
+    dst[0] = m;
+    dst[1] = m + 1;
+}

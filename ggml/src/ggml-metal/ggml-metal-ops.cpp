@@ -292,6 +292,17 @@ int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
             } break;
+        case GGML_OP_PREFIX_MATCH:
+            {
+                const int32_t n = (int32_t) ggml_nelements(node->src[0]);
+                auto pipeline = ggml_metal_library_get_pipeline_named(ctx->lib, "kernel_prefix_match");
+                ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+                ggml_metal_encoder_set_bytes   (ctx->enc, (void *) &n, sizeof(n), 0);
+                ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(node->src[0]), 1);
+                ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(node->src[1]), 2);
+                ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(node),         3);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 1, 1, 1, 1, 1, 1);
+            } break;
         case GGML_OP_NGRAM_HASH:
             {
                 const ggml_tensor * tok   = node->src[0];
