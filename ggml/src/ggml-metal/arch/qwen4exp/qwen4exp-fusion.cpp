@@ -1071,9 +1071,10 @@ static int ggml_metal_op_qwen4exp_moe(ggml_metal_op_t ctx, int idx, int n_fuse) 
     }
 
     {
-        // several tokens: the 16-byte-load down kernel, RB rows per threadgroup (QWEN4_MOE_DOWN_V=0 disables, =2 on odd
-        // graphs only; QWEN4_MOE_DOWN_RB rows)
-        static const int down_v  = getenv("QWEN4_MOE_DOWN_V")  ? atoi(getenv("QWEN4_MOE_DOWN_V"))  : 1;
+        // EXPERIMENT: QWEN4_MOE_DOWN_V=1 runs several tokens through the 16-byte-load down kernel, RB rows per threadgroup
+        // (=2 on odd graphs only; QWEN4_MOE_DOWN_RB rows). Off: it sums in another order than the one-token kernel, so a
+        // verify row was not the decode step of its token, and the one-token kernel over the tokens is as fast
+        static const int down_v  = getenv("QWEN4_MOE_DOWN_V")  ? atoi(getenv("QWEN4_MOE_DOWN_V"))  : 0;
         static const int down_rb = getenv("QWEN4_MOE_DOWN_RB") ? atoi(getenv("QWEN4_MOE_DOWN_RB")) : 4;
         const bool v = !dd && nt > 1 && args.n_ff == 512 && (down_v == 1 || (down_v == 2 && (ggml_metal_experiment_step & 1)));
 
