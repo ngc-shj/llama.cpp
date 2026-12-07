@@ -1136,7 +1136,16 @@ static int ggml_metal_op_qwen4exp_moe(ggml_metal_op_t ctx, int idx, int n_fuse) 
         /*.tk_scale    =*/ 1.0f,
         /*.nb_lg1      =*/ tk_soft ? tk_soft->src[0]->nb[1] : 0,
         /*.dbg         =*/ getenv("QWEN4_MOE_DBG") ? atoi(getenv("QWEN4_MOE_DBG")) : 0,
+        /*.dedup       =*/ 0,
     };
+
+    // several tokens: the up kernel reads each unique expert once for all its tokens (verify -0.06 ms; QWEN4_MOE_UQ=0
+    // off, =2 on odd graphs only)
+    {
+        static const int uq = getenv("QWEN4_MOE_UQ") ? atoi(getenv("QWEN4_MOE_UQ")) : 1;
+        args.dedup = nt > 1 && !tk_soft && ggml_metal_qwen4exp_moe_nr_up() == 1 && args.n_used*nt <= 32 &&
+                     (uq == 1 || (uq == 2 && (ggml_metal_experiment_step & 1)));
+    }
 
     // EXPERIMENT: QWEN4_MOE_DD=1 reads an expert selected by several tokens once (measured slower: the second read
     // of an expert hits the system cache anyway, and the dedup costs parallelism)

@@ -72,6 +72,80 @@ static inline void qwen4exp_q6_K_rows(
     }
 }
 
+// qwen4exp_q6_K_rows for MT vectors, written as the one-vector code with a loop over the vectors around each
+// expression, so that every vector sums bitwise as with qwen4exp_q6_K_rows
+template <short NR, short NE00, short MT>
+static inline void qwen4exp_q6_K_rows_mt(
+        device const char  * src0_row0,
+        uint64_t             nb01,
+        device const float * const thread * yy,
+        ushort               tiisg,
+        thread float      (* sumf)[NR]) {
+    constexpr int ne00 = NE00;
+    constexpr uint8_t kmask1 = 0x03;
+    constexpr uint8_t kmask2 = 0x0C;
+    constexpr uint8_t kmask3 = 0x30;
+    constexpr uint8_t kmask4 = 0xC0;
+
+    const int nb = ne00/QK_K;
+
+    device const block_q6_K * x = (device const block_q6_K *) src0_row0;
+
+    float yl[MT][16];
+
+    const short tid = tiisg/2;
+    const short ix  = tiisg%2;
+    const short ip  = tid/8;         // 0 or 1
+    const short il  = tid%8;
+    const short l0  = 4*il;
+    const short is  = 8*ip + l0/16;
+
+    const short y_offset   = 128*ip + l0;
+    const short q_offset_l =  64*ip + l0;
+    const short q_offset_h =  32*ip + l0;
+
+    for (int i0 = 0; i0 < nb; i0 += 2) {
+        const int i = i0 + ix;
+        device const uint8_t * q1 = x[i].ql + q_offset_l;
+        device const uint8_t * q2 = q1 + 32;
+        device const uint8_t * qh = x[i].qh + q_offset_h;
+        device const int8_t  * sc = x[i].scales + is;
+        device const half    * dh = &x[i].d;
+
+        FOR_UNROLL (short m = 0; m < MT; ++m) {
+            device const float * y = yy[m] + i * QK_K + y_offset;
+
+            for (short l = 0; l < 4; ++l) {
+                yl[m][4*l + 0] = y[l +  0];
+                yl[m][4*l + 1] = y[l + 32];
+                yl[m][4*l + 2] = y[l + 64];
+                yl[m][4*l + 3] = y[l + 96];
+            }
+        }
+
+        for (short row = 0; row < NR; ++row) {
+            FOR_UNROLL (short m = 0; m < MT; ++m) {
+                float4 sums = {0.f, 0.f, 0.f, 0.f};
+
+                FOR_UNROLL (short l = 0; l < 4; ++l) {
+                    sums[0] += yl[m][4*l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
+                    sums[1] += yl[m][4*l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
+                    sums[2] += yl[m][4*l + 2] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
+                    sums[3] += yl[m][4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+                }
+
+                sumf[m][row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] + sums[2] * sc[4] + sums[3] * sc[6]);
+            }
+
+            q1 += nb01;
+            q2 += nb01;
+            qh += nb01;
+            sc += nb01;
+            dh += nb01/2;
+        }
+    }
+}
+
 // qwen4exp_q6_K_rows over rows staged in threadgroup memory
 template <short NR, short NE00>
 static inline void qwen4exp_q6_K_rows_tg(
@@ -658,6 +732,39 @@ static inline void qwen4exp_topk_moe(
     }
 }
 
+
+// the gate and up rows r0.. of expert id for the n_u tokens ut[] that selected it (in slots ue[]), the weights read once:
+// each token sums as for one (qwen4exp_q6_K_rows / _multi), so its swiglu is that of the one-token kernel
+template <short NR, short MT>
+static inline void qwen4exp_moe_up_users(
+        constant ggml_metal_kargs_qwen4exp_moe & args,
+        device const char * x,
+        device const char * gate_exps,
+        device const char * up_exps,
+        device       char * swiglu_exps,
+        int32_t id, int r0, thread const short * ut, thread const short * ue, ushort tiisg) {
+    device const float * yv[MT];
+    FOR_UNROLL (short m = 0; m < MT; ++m) {
+        yv[m] = (device const float *) (x + ut[m]*args.nb_x1);
+    }
+
+    float g[MT][NR] = { { 0.f } };
+    float u[MT][NR] = { { 0.f } };
+    qwen4exp_q6_K_rows_mt<NR, 2048, MT>(gate_exps + id*args.nb_gate_e2 + r0*args.nb_gate_e1, args.nb_gate_e1, yv, tiisg, g);
+    qwen4exp_q6_K_rows_mt<NR, 2048, MT>(up_exps   + id*args.nb_up_e2   + r0*args.nb_up_e1,   args.nb_up_e1,   yv, tiisg, u);
+
+    FOR_UNROLL (short m = 0; m < MT; ++m) {
+        FOR_UNROLL (short row = 0; row < NR; ++row) {
+            const float x0 = simd_sum(g[m][row]);
+            const float x1 = simd_sum(u[m][row]);
+            if (tiisg == 0) {
+                const float silu = x0 / (1.0f + exp(-x0));
+                ((device float *) (swiglu_exps + ut[m]*args.nb_ge2))[ue[m]*args.n_ff + r0 + row] = silu*x1;
+            }
+        }
+    }
+}
+
 template <short NR>
 static inline void qwen4exp_moe_up_impl(
         constant ggml_metal_kargs_qwen4exp_moe & args,
@@ -679,6 +786,48 @@ static inline void qwen4exp_moe_up_impl(
         uint3  tgpig,
         ushort tiisg,
         ushort sgitg) {
+    // several tokens with the ids in memory: simdgroup slot (tgpig.y, e) runs the unique expert of that index, for every
+    // token that selected it, so an expert is read once per verify instead of once per token
+    if (args.dedup && (int) tgpig.x < args.n_used*args.n_ff/(NR*4)) {
+        const int sg = tgpig.x*4 + sgitg;
+        const int e  = sg/(args.n_ff/NR);
+        const int r0 = (sg%(args.n_ff/NR))*NR;
+        const int uq = tgpig.y*args.n_used + e;
+
+        // lane l holds slot l (token l/n_used, slot l%n_used); the first lane of an id ranks the unique ids
+        const int n_slot = args.nt*args.n_used;
+        const int my = (int) tiisg < n_slot ? ((device const int32_t *) (ids + (tiisg/args.n_used)*args.nb_ids1))[tiisg%args.n_used] : -1;
+        bool first = (int) tiisg < n_slot;
+        for (short j = 0; j < 32; ++j) {
+            const int o = simd_shuffle(my, j);
+            if (j < (short) tiisg && o == my) {
+                first = false;
+            }
+        }
+        const uint rank = simd_prefix_exclusive_sum(first ? 1u : 0u);
+        const simd_vote::vote_t owner = (simd_vote::vote_t) simd_ballot(first && rank == (uint) uq);
+        if (owner == 0) {
+            return;
+        }
+        const int32_t id = simd_shuffle(my, (ushort) ctz(owner));
+
+        simd_vote::vote_t users = (simd_vote::vote_t) simd_ballot(my == id);
+        short ut[4], ue[4], n_u = 0;
+        while (users != 0 && n_u < 4) {
+            const int l = ctz(users);
+            users &= users - 1;
+            ut[n_u] = l/args.n_used; ue[n_u] = l%args.n_used; n_u++;
+        }
+
+        switch (n_u) {
+            case 1: qwen4exp_moe_up_users<NR, 1>(args, x, gate_exps, up_exps, swiglu_exps, id, r0, ut, ue, tiisg); break;
+            case 2: qwen4exp_moe_up_users<NR, 2>(args, x, gate_exps, up_exps, swiglu_exps, id, r0, ut, ue, tiisg); break;
+            case 3: qwen4exp_moe_up_users<NR, 3>(args, x, gate_exps, up_exps, swiglu_exps, id, r0, ut, ue, tiisg); break;
+            default: qwen4exp_moe_up_users<NR, 4>(args, x, gate_exps, up_exps, swiglu_exps, id, r0, ut, ue, tiisg); break;
+        }
+        return;
+    }
+
     // token tgpig.y of the ubatch
     {
         const int it = tgpig.y;
