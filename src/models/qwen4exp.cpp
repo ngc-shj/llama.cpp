@@ -675,6 +675,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         ggml_tensor * logits = nullptr;
         ggml_tensor * h_out  = nullptr; // the residual of the output rows (the next step's h)
         ggml_tensor * embd   = nullptr;
+        ggml_tensor * tok    = nullptr; // the greedy pick when the head knows it without the full logits (rescore)
     };
 
     // one forward of the head over every row of the batch; only the rows in out_ids go past the attention
@@ -764,6 +765,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 ggml_tensor * rows = ggml_get_rows(ctx0, model.output, vid);                         // [n_embd, k]
                 ggml_tensor * ex   = ggml_mul_mat(ctx0, rows, cur);                                  // [k, 1]
                 full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, ex, 1, rescore), vid);
+                // the pick over the candidates is the full argmax (every other logit is -1e30): the chained step
+                // takes it without the full-vocabulary scatter and argmax on its path
+                res_pass.tok = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, vid, 1, rescore), ggml_argmax(ctx0, ex));
             } else
             full = ggml_set_rows(ctx0, full, one ? ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]) : ggml_cont(ctx0, ggml_transpose(ctx0, sub)),
                     model.output_draft_ids);
@@ -800,7 +804,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
         pass_out p0 = run_pass(tok_embd, h, k0, 1);
 
-        ggml_tensor * next_tok = ggml_argmax(ctx0, p0.logits);
+        ggml_tensor * next_tok = p0.tok ? ggml_reshape_1d(ctx0, p0.tok, 1) : ggml_argmax(ctx0, p0.logits);
         ggml_tensor * tok_e2 = ggml_set_rows(ctx0, ggml_dup(ctx0, tok_embd), ggml_get_rows(ctx0, model.tok_embd, next_tok), k1);
         // the second draft step reads a blend of the target's last hidden (the verify's row k, 20%) and the first
         // step's residual: the residual alone is outside what the head was trained on (tokens per round on four
@@ -846,7 +850,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
             // row n_tokens - n_chain + c gets the argmax token and the residual of this pass's output row
             const int64_t r = n_tokens - n_chain + c;
-            ggml_tensor * next_tok = ggml_argmax(ctx0, po.logits);
+            ggml_tensor * next_tok = po.tok ? ggml_reshape_1d(ctx0, po.tok, 1) : ggml_argmax(ctx0, po.logits);
             ggml_tensor * next_e   = ggml_get_rows(ctx0, model.tok_embd, next_tok);
 
             auto splice = [&](ggml_tensor * all, ggml_tensor * row) {
