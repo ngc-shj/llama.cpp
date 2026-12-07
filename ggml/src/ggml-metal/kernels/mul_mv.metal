@@ -663,6 +663,12 @@ typedef decltype(kernel_mul_mv_q8_0_f32_nt<N_R0_Q8_0, 2>) kernel_mul_mv_q8_0_f32
 template [[host_name("kernel_mul_mv_q8_0_f32_nt2")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<N_R0_Q8_0, 2>;
 template [[host_name("kernel_mul_mv_q8_0_f32_nt3")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<N_R0_Q8_0, 3>;
 template [[host_name("kernel_mul_mv_q8_0_f32_nt4")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<N_R0_Q8_0, 4>;
+template [[host_name("kernel_mul_mv_q8_0_f32_nt2_nr1")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<1, 2>;
+template [[host_name("kernel_mul_mv_q8_0_f32_nt3_nr1")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<1, 3>;
+template [[host_name("kernel_mul_mv_q8_0_f32_nt4_nr1")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<1, 4>;
+template [[host_name("kernel_mul_mv_q8_0_f32_nt2_nr4")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<4, 2>;
+template [[host_name("kernel_mul_mv_q8_0_f32_nt3_nr4")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<4, 3>;
+template [[host_name("kernel_mul_mv_q8_0_f32_nt4_nr4")]] kernel kernel_mul_mv_q8_0_f32_nt_t kernel_mul_mv_q8_0_f32_nt<4, 4>;
 
 [[host_name("kernel_mul_mv_q8_0_f32")]]
 kernel void kernel_mul_mv_q8_0_f32(
