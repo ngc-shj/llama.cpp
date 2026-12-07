@@ -2439,6 +2439,8 @@ kernel void kernel_qwen4exp_router(
 
     threadgroup_barrier(mem_flags::mem_device);
     if (tiisg == 0 && sgitg == 0) {
+        // the logits of this threadgroup (written by this thread) before the count, for the last threadgroup
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         is_last[0] = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) == (uint) args.n_tg - 1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
