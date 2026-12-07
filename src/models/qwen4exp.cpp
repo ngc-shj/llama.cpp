@@ -802,8 +802,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
         ggml_tensor * next_tok = ggml_argmax(ctx0, p0.logits);
         ggml_tensor * tok_e2 = ggml_set_rows(ctx0, ggml_dup(ctx0, tok_embd), ggml_get_rows(ctx0, model.tok_embd, next_tok), k1);
-        ggml_tensor * h2     = ggml_set_rows(ctx0, ggml_dup(ctx0, ggml_reshape_2d(ctx0, h, hc*n_embd, n_tokens)),
-                ggml_reshape_2d(ctx0, p0.h_out, hc*n_embd, 1), k1);
+        // the second draft step reads a blend of the target's last hidden (the verify's row k) and the first step's
+        // residual: the residual alone is outside what the head was trained on (acceptance of the chained draft
+        // 2.58 -> 2.63 per round on code, 1.98 -> 2.07 on Japanese). Arch options qwen4exp.mtp_h2=<0: the residual,
+        // 1: the target's hidden, 2: the blend> and qwen4exp.mtp_h2_w=<percent of the target's hidden>
+        const int64_t h2_mode = cparams.arch_option("qwen4exp.mtp_h2", 2);
+        ggml_tensor * h_k  = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, h, hc*n_embd, n_tokens), k0);
+        ggml_tensor * h_p0 = ggml_reshape_2d(ctx0, p0.h_out, hc*n_embd, 1);
+        const float h2_w = cparams.arch_option("qwen4exp.mtp_h2_w", 30)/100.0f;
+        ggml_tensor * h_in2 = h2_mode == 1 ? h_k : h2_mode == 2 ? ggml_add(ctx0, ggml_scale(ctx0, h_k, h2_w), ggml_scale(ctx0, h_p0, 1.0f - h2_w)) : h_p0;
+        ggml_tensor * h2     = ggml_set_rows(ctx0, ggml_dup(ctx0, ggml_reshape_2d(ctx0, h, hc*n_embd, n_tokens)), h_in2, k1);
 
         pass_out p1 = run_pass(tok_e2, h2, k1, 1);
         res->t_embd = p1.embd;
