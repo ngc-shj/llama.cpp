@@ -1475,6 +1475,7 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
         return 1;
     }
 
-    // map the matched non-empty nodes back to the raw index span (views are included)
-    return std::min(GGML_METAL_FUSION_MAX, idxs[i_f - 1] - idx + 1);
+    // map the matched non-empty nodes back to the raw index span (views are included): it can exceed
+    // GGML_METAL_FUSION_MAX, which bounds the non-empty nodes, and a smaller cap would cut a pattern in two
+    return idxs[i_f - 1] - idx + 1;
 }
