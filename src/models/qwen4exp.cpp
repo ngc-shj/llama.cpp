@@ -334,9 +334,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
-// a Q4_0 copy of an 8-bit or wider head halves the largest read of a draft step
+// a Q2_K copy of an 8-bit or wider head, the largest read of a draft step, picks the candidates whose logits the
+// output rows give (qwen4exp.draft_rescore): 60% of a Q4_0 copy's bytes, the same acceptance
 ggml_type llama_model_qwen4exp::draft_head_type() const {
-    return ggml_type_size(output->type)*8.0/ggml_blck_size(output->type) >= 8 ? GGML_TYPE_Q4_0 : GGML_TYPE_COUNT;
+    return ggml_type_size(output->type)*8.0/ggml_blck_size(output->type) >= 8 ? GGML_TYPE_Q2_K : GGML_TYPE_COUNT;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
@@ -753,6 +754,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             full = ggml_fill(ctx0, full, -1e30f);
             // one row (a draft step) transposes as a reshape
             const bool one = sub->ne[1] == 1;
+            // the subset head (a 2-bit copy by default) only picks k candidates, whose logits come from the output
+            // rows (arch option qwen4exp.draft_rescore=<k>, 0 = the subset head's own logits)
+            const int64_t rescore = cparams.arch_option("qwen4exp.draft_rescore", model.output_draft->type == GGML_TYPE_Q2_K ? 32 : 0);
+            if (one && rescore > 0) {
+                ggml_tensor * cand = ggml_top_k(ctx0, sub, rescore);                                 // [k, 1]
+                ggml_tensor * vid  = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0,
+                        ggml_reshape_2d(ctx0, model.output_draft_ids, 1, model.output_draft_ids->ne[0]), cand), rescore);
+                ggml_tensor * rows = ggml_get_rows(ctx0, model.output, vid);                         // [n_embd, k]
+                ggml_tensor * ex   = ggml_mul_mat(ctx0, rows, cur);                                  // [k, 1]
+                full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, ex, 1, rescore), vid);
+            } else
             full = ggml_set_rows(ctx0, full, one ? ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]) : ggml_cont(ctx0, ggml_transpose(ctx0, sub)),
                     model.output_draft_ids);
             cur  = one ? ggml_reshape_2d(ctx0, full, n_vocab_out, 1) : ggml_cont(ctx0, ggml_transpose(ctx0, full));
