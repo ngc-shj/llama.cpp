@@ -2578,7 +2578,16 @@ kernel void kernel_qwen4exp_post_rms(
         shmem_f32[tiisg] = 0.0f;
     }
 
-    const float  p  = *(device const float *) (post + s*args.nb_p0 + t*args.nb_p1);
+    float p;
+    if (args.inj) {
+        // the unary sigmoid and scale kernels on the float4 of the token's n_hc logits
+        const float4 iv = *(device const float4 *) (post + t*args.nb_p1);
+        const float4 sg = 1 / (1 + exp(-iv));
+        const float4 w  = args.inj_scale * sg + args.inj_bias;
+        p = w[s];
+    } else {
+        p = *(device const float *) (post + s*args.nb_p0 + t*args.nb_p1);
+    }
     const float4 xv = ((device const float4 *) (x + t*args.nb_x1))[i];
     const float4 rv = ((device const float4 *) (residual + s*args.nb_r1 + t*args.nb_r2))[i];
 
