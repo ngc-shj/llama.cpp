@@ -94,6 +94,16 @@ typedef struct {
 } ggml_metal_kargs_qwen4exp_gdn_out_gate;
 
 typedef struct {
+    int32_t  n_st;     // tokens stored as pending
+    int32_t  n_share;  // value heads per key head
+    int32_t  ne0[4];   // row widths of k, v, gate, beta
+    uint64_t s_nb1[4];
+    uint64_t s_nb2[4];
+    uint64_t d_nb1[4];
+    uint64_t d_nb2[4];
+} ggml_metal_kargs_qwen4exp_gdn_store;
+
+typedef struct {
     int32_t  n_qk_heads;
     uint64_t nb_s1;
     uint64_t nb_x0;
