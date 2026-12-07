@@ -61,6 +61,7 @@ typedef struct {
     float    tk_scale;
     uint64_t nb_lg1;
     int32_t  dbg;
+    int32_t  dedup;
 } ggml_metal_kargs_qwen4exp_moe;
 
 typedef struct {
