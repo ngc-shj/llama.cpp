@@ -1154,6 +1154,16 @@ kernel void kernel_qwen4exp_gdn_gated_impl(
         device const char * w,
         device const char * z,
         device       char * dst,
+        constant ggml_metal_kargs_qwen4exp_gdn_store & args_st,
+        device const char * st_k,
+        device const char * st_v,
+        device const char * st_g,
+        device const char * st_b,
+        device       char * pend_k,
+        device       char * pend_v,
+        device       char * pend_g,
+        device       char * pend_b,
+        device atomic_uint * cnt,
         threadgroup float * shmem_f32 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
@@ -1228,6 +1238,46 @@ kernel void kernel_qwen4exp_gdn_gated_impl(
                 device float * dst_state = (device float *) state_out + i21*S_v*S_v + (sgitg*NR + r)*S_v;
                 FOR_UNROLL (short j = 0; j < NSG; j++) {
                     dst_state[tx*NSG + j] = ls[r][j];
+                }
+            }
+        }
+
+        // the inputs of the new tokens become the pending rows, over the rows just replayed: the v, gate and beta rows
+        // of this head once every thread here has read them, the k rows of the shared key head by the last of the
+        // threadgroups that read them
+        threadgroup_barrier(mem_flags::mem_device);
+
+        const int tid = sgitg*32 + tiisg;
+        for (int t = 0; t < args_st.n_st; t++) {
+            for (int e = tid; e < args_st.ne0[1]; e += 1024) {
+                ((device float *) (pend_v + i21*args_st.d_nb1[1] + t*args_st.d_nb2[1]))[e] =
+                    ((device const float *) (st_v + i21*args_st.s_nb1[1] + t*args_st.s_nb2[1]))[e];
+            }
+            if (tid < args_st.ne0[2]) {
+                ((device float *) (pend_g + i21*args_st.d_nb1[2] + t*args_st.d_nb2[2]))[tid] =
+                    ((device const float *) (st_g + i21*args_st.s_nb1[2] + t*args_st.s_nb2[2]))[tid];
+            }
+            if (tid < args_st.ne0[3]) {
+                ((device float *) (pend_b + i21*args_st.d_nb1[3] + t*args_st.d_nb2[3]))[tid] =
+                    ((device const float *) (st_b + i21*args_st.s_nb1[3] + t*args_st.s_nb2[3]))[tid];
+            }
+        }
+
+        threadgroup uint * is_last = (threadgroup uint *) (shmem_f32 + 4*S_v);
+        if (tid == 0) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            const bool last = atomic_fetch_add_explicit(cnt + i11, 1u, memory_order_relaxed) == (uint) args_st.n_share - 1;
+            if (last) {
+                atomic_store_explicit(cnt + i11, 0u, memory_order_relaxed);
+            }
+            is_last[0] = last;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_last[0]) {
+            for (int t = 0; t < args_st.n_st; t++) {
+                for (int e = tid; e < args_st.ne0[0]; e += 1024) {
+                    ((device float *) (pend_k + i11*args_st.d_nb1[0] + t*args_st.d_nb2[0]))[e] =
+                        ((device const float *) (st_k + i11*args_st.s_nb1[0] + t*args_st.s_nb2[0]))[e];
                 }
             }
         }
