@@ -2133,3 +2133,27 @@ kernel void kernel_qwen4exp_kpool_new(
         }
     }
 }
+
+// the output gate of the attention: CONT of the gate half of the q projection, SIGMOID, MUL with the attention output
+kernel void kernel_qwen4exp_attn_gate(
+        constant ggml_metal_kargs_qwen4exp_attn_gate & args,
+        device const char * gate,
+        device const char * att,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int t = tgpig.y;
+    const int i = tgpig.x*ntg.x + tpitg.x;
+    if (i >= args.n) {
+        return;
+    }
+
+    const int h = i / args.n_embd_head;
+    const int d = i % args.n_embd_head;
+
+    const float x = *(device const float *) (gate + t*args.nb_g2 + h*args.nb_g1 + d*sizeof(float));
+    const float s = 1 / (1 + exp(-x));
+
+    *(device float *) (dst + t*args.nb_d1 + i*sizeof(float)) = *(device const float *) (att + t*args.nb_p1 + i*sizeof(float)) * s;
+}
