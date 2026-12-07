@@ -574,6 +574,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+
+        // in graph order before the next layer's inputs (its recurrent state reads), so that the FFN block stays
+        // contiguous and fuses: otherwise the next layer's state copies land inside layer 0's shared expert
+        ggml_build_forward_expand(gf, res_hc);
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
