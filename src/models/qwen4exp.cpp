@@ -747,8 +747,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_tensor * sub  = build_lora_mm(model.output_draft, cur);                       // [n_sub, n]
             ggml_tensor * full = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, sub->ne[1], n_vocab_out); // [n, n_vocab]
             full = ggml_fill(ctx0, full, -1e30f);
-            full = ggml_set_rows(ctx0, full, ggml_cont(ctx0, ggml_transpose(ctx0, sub)), model.output_draft_ids);
-            cur  = ggml_cont(ctx0, ggml_transpose(ctx0, full));
+            // one row (a draft step) transposes as a reshape
+            const bool one = sub->ne[1] == 1;
+            full = ggml_set_rows(ctx0, full, one ? ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]) : ggml_cont(ctx0, ggml_transpose(ctx0, sub)),
+                    model.output_draft_ids);
+            cur  = one ? ggml_reshape_2d(ctx0, full, n_vocab_out, 1) : ggml_cont(ctx0, ggml_transpose(ctx0, full));
         } else {
             cur = build_lora_mm(model.output_draft ? model.output_draft : model.output, cur);
         }
