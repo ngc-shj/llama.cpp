@@ -859,7 +859,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 return out;
             };
             tok_e = splice(tok_e, next_e);
-            h_in  = splice(ggml_reshape_2d(ctx0, h_in, hc*n_embd, n_tokens), ggml_reshape_2d(ctx0, po.h_out, hc*n_embd, 1));
+            // as in the chain-accept branch: the step reads a blend with the target's hidden of the first output row
+            ggml_tensor * h_po = ggml_reshape_2d(ctx0, po.h_out, hc*n_embd, 1);
+            {
+                const int64_t h2_mode = cparams.arch_option("qwen4exp.mtp_h2", 2);
+                const float   h2_w    = cparams.arch_option("qwen4exp.mtp_h2_w", 20)/100.0f;
+                ggml_tensor * out0 = ggml_view_1d(ctx0, inp_out_ids, 1, 0);
+                ggml_tensor * h_t  = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, h, hc*n_embd, n_tokens), out0);
+                h_po = h2_mode == 1 ? h_t : h2_mode == 2 ? ggml_add(ctx0, ggml_scale(ctx0, h_t, h2_w), ggml_scale(ctx0, h_po, 1.0f - h2_w)) : h_po;
+            }
+            h_in  = splice(ggml_reshape_2d(ctx0, h_in, hc*n_embd, n_tokens), h_po);
         }
 
         ggml_tensor * t_logits = logits[0];
