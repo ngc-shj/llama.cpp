@@ -2157,3 +2157,59 @@ kernel void kernel_qwen4exp_attn_gate(
 
     *(device float *) (dst + t*args.nb_d1 + i*sizeof(float)) = *(device const float *) (att + t*args.nb_p1 + i*sizeof(float)) * s;
 }
+
+// DSV4_HC_POST (without comb) of one stream of one token, then the RMS_NORM + MUL of the next HC mix as
+// kernel_rms_norm_mul_f32_4 runs it (512 threads, a 2048 row each). Grid: n_hc x n_tokens threadgroups of 512 threads;
+// a stream reads only its own residual, so the new residual may be in place
+kernel void kernel_qwen4exp_post_rms(
+        constant ggml_metal_kargs_qwen4exp_post_rms & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * w_norm,
+        device       char * dst,
+        device       char * xn,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int s = tgpig.x;
+    const int t = tgpig.y;
+    const int i = tpitg;
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const float  p  = *(device const float *) (post + s*args.nb_p0 + t*args.nb_p1);
+    const float4 xv = ((device const float4 *) (x + t*args.nb_x1))[i];
+    const float4 rv = ((device const float4 *) (residual + s*args.nb_r1 + t*args.nb_r2))[i];
+
+    float4 r;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        r[j] = fma(xv[j], p, rv[j]);
+    }
+    ((device float4 *) (dst + s*args.nb_d1 + t*args.nb_d2))[i] = r;
+
+    float sumf = 0.0f;
+    sumf += dot(r, r);
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    // rsqrt, as the compiler emits 1.0f/sqrt in kernel_rms_norm_fuse_impl (here it rounded differently)
+    const float mean  = sumf/args.n_embd;
+    const float scale = rsqrt(mean + args.eps);
+
+    ((device float4 *) (xn + s*args.nb_xn1 + t*args.nb_xn2))[i] = (r*scale)*((device const float4 *) (w_norm + s*args.nb_wn1))[i];
+}
