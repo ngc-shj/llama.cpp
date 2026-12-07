@@ -2997,9 +2997,15 @@ int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    // an F32/F16/BF16 matvec of 2..4 src1 rows (a speculative verify) takes the single-row kernel below, one src1 row
+    // per threadgroup row, so each row is computed as by the decode step of its token (the small-batch kernels reduce in
+    // another order); GGML_METAL_MV_NT_FIRST=0 restores them
+    const bool mv_nt_float = mv_nt_first == 1 && ne11 >= 2 && ne11 <= 4 && ne12*ne13 == 1 &&
+        (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
+
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
-    if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
+    if (!mv_nt_float && op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
         (
          (
           (
