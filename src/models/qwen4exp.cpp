@@ -827,6 +827,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         res->t_h_nextn = ggml_concat(ctx0, p0.h_out, p1.h_out, 1);
         cb(res->t_h_nextn, "h_nextn", il);
         ggml_build_forward_expand(gf, res->t_h_nextn);
+
+        // the drafts stay on the device (their ids are all the host reads), and the rescored picks are the argmax of
+        // the logits: no full-vocabulary logits, scatter, argmax or sampler (arch option qwen4exp.draft_logits=1 keeps them)
+        if (p0.tok && p1.tok && cparams.arch_option("qwen4exp.draft_logits", 0) == 0) {
+            res->t_toks = { p0.tok, p1.tok };
+            return;
+        }
         res->t_logits = ggml_concat(ctx0, p0.logits, p1.logits, 1);
         cb(res->t_logits, "result_output", -1);
         return;
