@@ -1348,7 +1348,18 @@ static int ggml_metal_op_qwen4exp_router_topk(ggml_metal_op_t ctx, int idx, int 
         /*.nsg      =*/ 4,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_qwen4exp_router");
+    // several tokens run on a grid over the tokens (verify -0.045 ms against a token loop in each threadgroup).
+    // QWEN4_ROUTER=<v> (bit 1: one row per threadgroup, bit 2: a threadgroup per token), QWEN4_ROUTER_AB=1 odd graphs
+    static const int rt_env = getenv("QWEN4_ROUTER") ? atoi(getenv("QWEN4_ROUTER")) : 2;
+    static const bool rt_ab = getenv("QWEN4_ROUTER_AB") != nullptr;
+    const int rt = !rt_ab || (ggml_metal_experiment_step & 1) ? rt_env : 0;
+    const int rt_nr0 = (rt & 1) ? 1 : 2;
+    const int rt_ntg = 256/rt_nr0;
+    const int rt_ny  = (rt & 2) ? nt : 1;
+    args.n_tg = rt_ntg*rt_ny;
+
+    static const char * rt_names[4] = { "kernel_qwen4exp_router", "kernel_qwen4exp_router_nr1", "kernel_qwen4exp_router_tok", "kernel_qwen4exp_router_nr1_tok" };
+    auto pipeline = ggml_metal_library_get_pipeline_named(lib, rt_names[rt & 3]);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -1361,7 +1372,7 @@ static int ggml_metal_op_qwen4exp_router_topk(ggml_metal_op_t ctx, int idx, int 
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*32*sizeof(float) + 16 + 4*8*(sizeof(int32_t) + sizeof(float)), 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, 128, 1, 1, 32, 4, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, rt_ntg, rt_ny, 1, 32, 4, 1);
 
     return n_fuse;
 }
