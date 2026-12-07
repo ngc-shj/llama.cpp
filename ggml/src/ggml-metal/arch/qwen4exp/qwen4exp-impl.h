@@ -126,3 +126,22 @@ typedef struct {
     float    scale_q;
     float    scale_k;
 } ggml_metal_kargs_qwen4exp_gdn_conv_hist;
+
+typedef struct {
+    uint64_t nb_k1;   // row stride of the raw keys
+    uint64_t nb_d1;   // row stride of the pooled slots
+    float    scale;   // the mean over the members
+    float    bias;
+    float    eps;
+    int32_t  n_new;
+    int32_t  sect[4]; // the imrope sections
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+} ggml_metal_kargs_qwen4exp_kpool_new;
