@@ -179,6 +179,9 @@ typedef struct {
     uint64_t nb_xn2;
     float    eps;
     int32_t  n_embd;
+    int32_t  inj;       // post holds the raw inject logits: the weights are inj_scale*sigmoid(post) + inj_bias
+    float    inj_scale;
+    float    inj_bias;
 } ggml_metal_kargs_qwen4exp_post_rms;
 
 typedef struct {
