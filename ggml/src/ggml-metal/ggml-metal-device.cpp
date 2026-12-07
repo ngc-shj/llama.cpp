@@ -1339,7 +1339,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_nt(g
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
-    snprintf(base, 256, "kernel_mul_mv_q8_0_f32_nt%d", nt);
+    // rows per simdgroup (the sums of a row do not depend on it): one for the narrow outputs (<= 4096 rows, e.g. the
+    // projections back to n_embd), whose few threadgroups otherwise each run two rows; GGML_METAL_MV_NT_NR0=<1|2|4>
+    static const int nr0_env = getenv("GGML_METAL_MV_NT_NR0") ? atoi(getenv("GGML_METAL_MV_NT_NR0")) : 0;
+    int nr0 = nr0_env > 0 ? nr0_env : (ne01 <= 4096 ? 1 : N_R0_Q8_0);
+    if (ne01 % nr0 != 0) {
+        nr0 = N_R0_Q8_0;
+    }
+    if (nr0 == N_R0_Q8_0) {
+        snprintf(base, 256, "kernel_mul_mv_q8_0_f32_nt%d", nt);
+    } else {
+        snprintf(base, 256, "kernel_mul_mv_q8_0_f32_nt%d_nr%d", nt, nr0);
+    }
     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d", base, nsg, ne12, r2, r3);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1357,10 +1368,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_nt(g
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = N_R0_Q8_0;
+    res.nr0  = nr0;
     res.nr1  = nt;
     res.nsg  = nsg;
-    res.smem = 32*sizeof(float)*N_R0_Q8_0;
+    res.smem = 32*sizeof(float)*std::max(nr0, N_R0_Q8_0);
 
     return res;
 }
