@@ -145,3 +145,12 @@ typedef struct {
     float    beta_fast;
     float    beta_slow;
 } ggml_metal_kargs_qwen4exp_kpool_new;
+
+typedef struct {
+    int32_t  n_embd_head;
+    int32_t  n;       // values per token (n_head*n_embd_head)
+    uint64_t nb_g1;   // head stride of the gate view
+    uint64_t nb_g2;   // token stride of the gate view
+    uint64_t nb_p1;   // token stride of the attention output
+    uint64_t nb_d1;
+} ggml_metal_kargs_qwen4exp_attn_gate;

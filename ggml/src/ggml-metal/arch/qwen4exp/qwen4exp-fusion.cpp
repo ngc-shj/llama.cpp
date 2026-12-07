@@ -1508,6 +1508,77 @@ static int ggml_metal_op_qwen4exp_kpool_new(ggml_metal_op_t ctx, int idx, int n_
     return n_fuse;
 }
 
+// the output gate of a gated attention: CONT of the gate view of the q projection -> SIGMOID -> MUL with the
+// attention output
+static bool ggml_metal_fusion_check_qwen4exp_attn_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    static const bool off = getenv("GGML_QWEN4_ATTN_GATE_OFF") != nullptr;
+    if (off) {
+        return false;
+    }
+
+    const ggml_tensor * c = nodes[0], * act = nodes[1], * mul = nodes[2];
+    const ggml_tensor * g = c->src[0];
+    const ggml_tensor * p = mul->src[0];
+    if (g->type != GGML_TYPE_F32 || g->nb[0] != sizeof(float) || g->ne[3] != 1 || c->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(c) || ggml_nelements(c) != ggml_nelements(g) || c->ne[0] != g->ne[0]*g->ne[1] ||
+            c->ne[1] != g->ne[2] || c->ne[2] != 1 || ggml_get_unary_op(act) != GGML_UNARY_OP_SIGMOID || act->src[0] != c ||
+            !ggml_is_contiguous(act) || mul->src[1] != act || p->type != GGML_TYPE_F32 || !ggml_are_same_shape(p, c) ||
+            p->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(p) || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+
+    const int hi = node_idxs[idx + 2];
+    for (int j = 0; j < 2; ++j) {
+        if (!ggml_metal_fusion_uses_confined(gf, node_idxs[idx + j], hi, nodes, 3)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static int ggml_metal_op_qwen4exp_attn_gate(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    GGML_ASSERT(n_fuse == 3);
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * c   = ctx->node(idx + 0);
+    const ggml_tensor * mul = ctx->node(idx + 2);
+    const ggml_tensor * g   = c->src[0];
+    const ggml_tensor * p   = mul->src[0];
+
+    ggml_metal_kargs_qwen4exp_attn_gate args = {
+        /*.n_embd_head =*/ (int32_t) g->ne[0],
+        /*.n           =*/ (int32_t) c->ne[0],
+        /*.nb_g1       =*/ g->nb[1],
+        /*.nb_g2       =*/ g->nb[2],
+        /*.nb_p1       =*/ p->nb[1],
+        /*.nb_d1       =*/ mul->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_qwen4exp_attn_gate");
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(p),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul), 3);
+
+    const int nth = 256;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n + nth - 1)/nth, c->ne[1], 1, nth, 1, 1);
+
+    return n_fuse;
+}
+
 // ---- patterns --------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_qwen4exp_moe = {
@@ -1558,6 +1629,10 @@ static const std::vector<ggml_op> ops_qwen4exp_kpool_new = {
     GGML_OP_ROPE, GGML_OP_SET_ROWS
 };
 
+static const std::vector<ggml_op> ops_qwen4exp_attn_gate = {
+    GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL
+};
+
 static const std::vector<ggml_op> ops_qwen4exp_hc_mix = {
     GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE
 };
@@ -1574,4 +1649,5 @@ void ggml_metal_arch_register_qwen4exp(); void ggml_metal_arch_register_qwen4exp
     ggml_metal_register_fusion({ ops_qwen4exp_gdn_conv_rs,  {1, 2, 3, 4, 5, 7, 9}, ggml_metal_fusion_check_qwen4exp_gdn_conv, ggml_metal_op_qwen4exp_gdn_conv, true });
     ggml_metal_register_fusion({ ops_qwen4exp_gdn_conv_hist, {2, 5, 7}, ggml_metal_fusion_check_qwen4exp_gdn_conv_hist, ggml_metal_op_qwen4exp_gdn_conv_hist, true });
     ggml_metal_register_fusion({ ops_qwen4exp_kpool_new,    {},        ggml_metal_fusion_check_qwen4exp_kpool_new,    ggml_metal_op_qwen4exp_kpool_new,    true });
+    ggml_metal_register_fusion({ ops_qwen4exp_attn_gate,    {},        ggml_metal_fusion_check_qwen4exp_attn_gate,    ggml_metal_op_qwen4exp_attn_gate,    true });
 }
