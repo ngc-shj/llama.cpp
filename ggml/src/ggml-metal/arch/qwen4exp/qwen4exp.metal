@@ -2218,3 +2218,120 @@ kernel void kernel_qwen4exp_post_rms(
 
     ((device float4 *) (xn + s*args.nb_xn1 + t*args.nb_xn2))[i] = (r*scale)*((device const float4 *) (w_norm + s*args.nb_wn1))[i];
 }
+
+// RMS_NORM + MUL of one head of one token (kernel_rms_norm_mul_f32_4 with 64 threads, a 256 row), then the imrope
+// of kernel_rope_multi; STORE: the result goes to the f16 cache row of the token (SET_ROWS) instead of an f32 tensor.
+// Grid: n_head x n_tokens threadgroups of 64 threads
+template <bool STORE>
+kernel void kernel_qwen4exp_norm_rope(
+        constant ggml_metal_kargs_qwen4exp_norm_rope & args,
+        device const char    * x,
+        device const char    * w,
+        device const int32_t * pos,
+        device const int64_t * rows,
+        device       char    * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int h = tgpig.x;
+    const int t = tgpig.y;
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const float4 xv = ((device const float4 *) (x + h*args.nb_x1 + t*args.nb_x2))[tpitg];
+
+    float sumf = 0.0f;
+    sumf += dot(xv, xv);
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/256;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    threadgroup float * y = shmem_f32 + 32;
+    {
+        // as kernel_rms_norm_mul_f32_4 rounds it: the product contracted rounds differently
+#pragma METAL fp contract(off)
+        ((threadgroup float4 *) y)[tpitg] = (xv*scale)*((device const float4 *) w)[tpitg];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float corr_dims[2];
+    qwen4exp_rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+    const float inv_ndims = -1.f/args.n_dims;
+
+    device char * d = STORE ? dst + rows[t]*args.nb_d2 + h*args.nb_d1 : dst + h*args.nb_d1 + t*args.nb_d2;
+
+    float cos_theta;
+    float sin_theta;
+
+    for (int i0 = 2*tpitg; i0 < 256; i0 += 2*64) {
+        float o0, o1;
+        int   k0, k1;
+        if (i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int iw = i0 - args.n_offs;
+            const int ic = iw/2;
+
+            const int sect_dims = args.sect[0] + args.sect[1] + args.sect[2] + args.sect[3];
+            const int sector    = ic % sect_dims;
+
+            float theta_base;
+            if (sector % 3 == 1 && sector < 3 * args.sect[1]) {
+                theta_base = (float) pos[t + args.n_tokens * 1];
+            } else if (sector % 3 == 2 && sector < 3 * args.sect[2]) {
+                theta_base = (float) pos[t + args.n_tokens * 2];
+            } else if (sector % 3 == 0 && sector < 3 * args.sect[0]) {
+                theta_base = (float) pos[t + args.n_tokens * 0];
+            } else {
+                theta_base = (float) pos[t + args.n_tokens * 3];
+            }
+
+            const float theta = theta_base * pow(args.freq_base, inv_ndims*iw);
+
+            qwen4exp_rope_yarn(theta/1.0f, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            k0 = args.n_offs + ic;
+            k1 = k0 + args.n_dims/2;
+
+            const float x0 = y[k0];
+            const float x1 = y[k1];
+
+            // the contractions kernel_rope_multi compiles to
+            o0 = fma(x0, cos_theta, -(x1*sin_theta));
+            o1 = fma(x1, cos_theta, x0*sin_theta);
+        } else {
+            k0 = i0;
+            k1 = i0 + 1;
+            o0 = y[k0];
+            o1 = y[k1];
+        }
+        if (STORE) {
+            ((device half *) d)[k0] = (half) o0;
+            ((device half *) d)[k1] = (half) o1;
+        } else {
+            ((device float *) d)[k0] = o0;
+            ((device float *) d)[k1] = o1;
+        }
+    }
+}
+
+typedef decltype(kernel_qwen4exp_norm_rope<false>) kernel_qwen4exp_norm_rope_t;
+
+template [[host_name("kernel_qwen4exp_norm_rope")]]       kernel kernel_qwen4exp_norm_rope_t kernel_qwen4exp_norm_rope<false>;
+template [[host_name("kernel_qwen4exp_norm_rope_store")]] kernel kernel_qwen4exp_norm_rope_t kernel_qwen4exp_norm_rope<true>;
