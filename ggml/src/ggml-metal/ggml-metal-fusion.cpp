@@ -1273,6 +1273,19 @@ static bool ggml_metal_fusion_check_memory_ranges(
             return false;
         }
 
+        // 2D views of one tensor with the same row stride and disjoint columns, e.g. two column ranges of a cache
+        if (a->view_src && a->view_src == b->view_src && a->nb[1] == b->nb[1] && a->ne[2] == 1 && a->ne[3] == 1 &&
+                b->ne[2] == 1 && b->ne[3] == 1 && a->nb[0] == ggml_type_size(a->type) && b->nb[0] == ggml_type_size(b->type) &&
+                ggml_blck_size(a->type) == 1 && ggml_blck_size(b->type) == 1) {
+            const size_t a_col = a->view_offs % a->nb[1];
+            const size_t b_col = b->view_offs % b->nb[1];
+            const size_t a_w   = a->ne[0]*a->nb[0];
+            const size_t b_w   = b->ne[0]*b->nb[0];
+            if (a_col + a_w <= a->nb[1] && b_col + b_w <= b->nb[1] && (a_col + a_w <= b_col || b_col + b_w <= a_col)) {
+                return false;
+            }
+        }
+
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
         const int64_t b_start = (int64_t) b->data;
