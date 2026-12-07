@@ -2730,6 +2730,7 @@ template [[host_name("kernel_qwen4exp_norm_rope_store")]] kernel kernel_qwen4exp
 // the MoE router of 1..4 tokens, kernel_mul_mv_f32_f32_4 (2 rows per threadgroup, 4 simdgroups, a 2048 row) to the
 // logits, then the top-k routing of every token (qwen4exp_topk_moe, as the up kernel recomputed it) by the threadgroup
 // that finishes last, so the up kernel reads the expert ids and weights. cnt: a zero counter, reset by that threadgroup
+template <short NR0, bool TOKGRID>
 kernel void kernel_qwen4exp_router(
         constant ggml_metal_kargs_qwen4exp_router & args,
         device const char * src0,
@@ -2742,7 +2743,6 @@ kernel void kernel_qwen4exp_router(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    constexpr short NR0 = 2;
     const short NSG = args.nsg;
     constexpr short NW  = 32;
     constexpr short NB  = 32;
@@ -2752,8 +2752,8 @@ kernel void kernel_qwen4exp_router(
 
     const int r0 = tgpig.x*NR0;
 
-    // every token in this threadgroup, one after the other: the rows are read from memory once
-    for (int r1 = 0; r1 < args.nt; ++r1) {
+    // every token in this threadgroup, one after the other: the rows are read from memory once (or token tgpig.y)
+    for (int r1 = TOKGRID ? tgpig.y : 0; r1 < (TOKGRID ? (int) tgpig.y + 1 : args.nt); ++r1) {
 
     device const float4 * y4 = (device const float4 *) (src1 + r1*args.nb11);
 
@@ -2860,3 +2860,10 @@ kernel void kernel_qwen4exp_router(
         atomic_store_explicit(cnt, 0u, memory_order_relaxed);
     }
 }
+
+typedef decltype(kernel_qwen4exp_router<2, false>) kernel_qwen4exp_router_t;
+
+template [[host_name("kernel_qwen4exp_router")]]         kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<2, false>;
+template [[host_name("kernel_qwen4exp_router_nr1")]]     kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<1, false>;
+template [[host_name("kernel_qwen4exp_router_tok")]]     kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<2, true>;
+template [[host_name("kernel_qwen4exp_router_nr1_tok")]] kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<1, true>;
