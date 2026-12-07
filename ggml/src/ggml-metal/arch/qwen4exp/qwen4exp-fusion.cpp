@@ -1115,12 +1115,23 @@ static int ggml_metal_op_qwen4exp_moe(ggml_metal_op_t ctx, int idx, int n_fuse) 
     return n_fuse;
 }
 
-// a zero counter for the last-threadgroup handoff of kernel_qwen4exp_router; the threadgroup that uses it resets it
+// a zero counter for the last-threadgroup handoff of kernel_qwen4exp_router; the threadgroup that uses it resets it.
+// Freed at exit, before the device checks that no buffer is left in its residency sets
+static ggml_metal_buffer_t g_qwen4exp_counter = nullptr;
+
+static void ggml_metal_qwen4exp_counter_free() {
+    if (g_qwen4exp_counter) {
+        ggml_metal_buffer_free(g_qwen4exp_counter);
+        g_qwen4exp_counter = nullptr;
+    }
+}
+
 static ggml_metal_buffer_id ggml_metal_qwen4exp_counter(ggml_metal_device_t dev) {
-    static ggml_metal_buffer_t buf = nullptr;
+    ggml_metal_buffer_t & buf = g_qwen4exp_counter;
     static ggml_tensor t;
     if (!buf) {
         buf = ggml_metal_buffer_init(dev, 4096, true);
+        atexit(ggml_metal_qwen4exp_counter_free);
         GGML_ASSERT(buf);
         ggml_metal_buffer_clear(buf, 0);
         memset(&t, 0, sizeof(t));
