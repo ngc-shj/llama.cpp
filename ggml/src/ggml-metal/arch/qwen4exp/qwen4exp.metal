@@ -2008,3 +2008,128 @@ typedef decltype(kernel_qwen4exp_moe_down_v<4>) kernel_qwen4exp_moe_down_v_t;
 template [[host_name("kernel_qwen4exp_moe_down_v_rb2")]] kernel kernel_qwen4exp_moe_down_v_t kernel_qwen4exp_moe_down_v<2>;
 template [[host_name("kernel_qwen4exp_moe_down_v_rb4")]] kernel kernel_qwen4exp_moe_down_v_t kernel_qwen4exp_moe_down_v<4>;
 template [[host_name("kernel_qwen4exp_moe_down_v_rb8")]] kernel kernel_qwen4exp_moe_down_v_t kernel_qwen4exp_moe_down_v<8>;
+
+// the rope of kernels/rope.metal (forward only)
+static float qwen4exp_rope_yarn_ramp(const float low, const float high, const int i0) {
+    const float y = (i0 / 2 - low) / max(0.001f, high - low);
+    return 1.0f - min(1.0f, max(0.0f, y));
+}
+
+static void qwen4exp_rope_yarn(
+    float theta_extrap, float freq_scale, float corr_dims[2], int i0, float ext_factor, float mscale,
+    thread float * cos_theta, thread float * sin_theta) {
+    float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp;
+    if (ext_factor != 0.0f) {
+        float ramp_mix = qwen4exp_rope_yarn_ramp(corr_dims[0], corr_dims[1], i0) * ext_factor;
+        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
+
+        mscale *= 1.0f + 0.1f * log(1.0f / freq_scale);
+    }
+    *cos_theta = cos(theta) * mscale;
+    *sin_theta = sin(theta) * mscale;
+}
+
+static float qwen4exp_rope_yarn_corr_factor(int n_dims, int n_ctx_orig, float n_rot, float base) {
+    return n_dims * log(n_ctx_orig / (n_rot * 2 * M_PI_F)) / (2 * log(base));
+}
+
+static void qwen4exp_rope_yarn_corr_dims(
+    int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]
+) {
+    dims[0] = max(0.0f,         floor(qwen4exp_rope_yarn_corr_factor(n_dims, n_ctx_orig, beta_fast, freq_base)));
+    dims[1] = min(n_dims - 1.0f, ceil(qwen4exp_rope_yarn_corr_factor(n_dims, n_ctx_orig, beta_slow, freq_base)));
+}
+
+// the new pooled keys of the QSA indexer, one threadgroup (32 threads) per pool: the mean of the 4 member keys
+// (GET_ROWS + CONT + 3 ADD + SCALE), RMS_NORM + MUL, the imrope of kernel_rope_multi, SET_ROWS into the pooled slots;
+// 128 values per key
+kernel void kernel_qwen4exp_kpool_new(
+        constant ggml_metal_kargs_qwen4exp_kpool_new & args,
+        device const char    * keys,
+        device const int32_t * cells,
+        device const char    * w,
+        device const int32_t * pos,
+        device const int64_t * rep,
+        device       char    * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int i = tgpig.x;
+
+    float4 x = (float4) ((device const half4 *) (keys + cells[4*i + 0]*args.nb_k1))[tiisg];
+    FOR_UNROLL (short j = 1; j < 4; ++j) {
+        x += (float4) ((device const half4 *) (keys + cells[4*i + j]*args.nb_k1))[tiisg];
+    }
+    x = args.scale * x + args.bias;
+
+    shmem_f32[tiisg] = 0.0f;
+
+    float sumf = 0.0f;
+    sumf += dot(x, x);
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[0] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/128;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    threadgroup float * y = shmem_f32 + 32;
+    ((threadgroup float4 *) y)[tiisg] = (x*scale)*((device const float4 *) w)[tiisg];
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float corr_dims[2];
+    qwen4exp_rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+    const float inv_ndims = -1.f/args.n_dims;
+
+    device half * d = (device half *) (dst + rep[i]*args.nb_d1);
+
+    float cos_theta;
+    float sin_theta;
+
+    for (int i0 = 2*tiisg; i0 < 128; i0 += 2*32) {
+        if (i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int iw = i0 - args.n_offs;
+            const int ic = iw/2;
+
+            const int sect_dims = args.sect[0] + args.sect[1] + args.sect[2] + args.sect[3];
+            const int sector    = ic % sect_dims;
+
+            float theta_base;
+            if (sector % 3 == 1 && sector < 3 * args.sect[1]) {
+                theta_base = (float) pos[i + args.n_new * 1];
+            } else if (sector % 3 == 2 && sector < 3 * args.sect[2]) {
+                theta_base = (float) pos[i + args.n_new * 2];
+            } else if (sector % 3 == 0 && sector < 3 * args.sect[0]) {
+                theta_base = (float) pos[i + args.n_new * 0];
+            } else {
+                theta_base = (float) pos[i + args.n_new * 3];
+            }
+
+            const float theta = theta_base * pow(args.freq_base, inv_ndims*iw);
+
+            qwen4exp_rope_yarn(theta/1.0f, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            const int k0 = args.n_offs + ic;
+            const int k1 = k0 + args.n_dims/2;
+
+            const float x0 = y[k0];
+            const float x1 = y[k1];
+
+            d[k0] = (half) (x0*cos_theta - x1*sin_theta);
+            d[k1] = (half) (x0*sin_theta + x1*cos_theta);
+        } else {
+            d[i0 + 0] = (half) y[i0 + 0];
+            d[i0 + 1] = (half) y[i0 + 1];
+        }
+    }
+}
