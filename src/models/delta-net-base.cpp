@@ -235,7 +235,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
+        // in place, the gdn op reads the rows of the ubatch cells, and the new inputs are stored over them after it
+        if (inp->rs_in_place) {
+            return ggml_view_4d(ctx0, c, c->ne[0], c->ne[1], c->ne[2], n_seqs, c->nb[1], c->nb[2], c->nb[3], kv_head*c->nb[3]);
+        }
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
@@ -264,13 +267,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         store(b, cgb, n_pend);
     };
 
-    // the gathered copies are taken before the stores overwrite the pending rows, and the stores go before the gdn op
-    // so that the op, its state copy and the output consumers stay contiguous for fusion
-    ggml_build_forward_expand(gf, pk);
-    ggml_build_forward_expand(gf, pv);
-    ggml_build_forward_expand(gf, pgb);
-    store_inputs();
-
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
@@ -285,6 +281,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, hparams.n_embd_s()),
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+
+    store_inputs();
 
     return output;
 }
