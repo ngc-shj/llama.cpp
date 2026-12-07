@@ -154,3 +154,18 @@ typedef struct {
     uint64_t nb_p1;   // token stride of the attention output
     uint64_t nb_d1;
 } ggml_metal_kargs_qwen4exp_attn_gate;
+
+typedef struct {
+    uint64_t nb_x1;   // token stride of the sublayer output
+    uint64_t nb_r1;   // stream stride of the residual
+    uint64_t nb_r2;   // token stride of the residual
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_d1;   // stream stride of the new residual
+    uint64_t nb_d2;
+    uint64_t nb_wn1;  // stream stride of the norm weight
+    uint64_t nb_xn1;
+    uint64_t nb_xn2;
+    float    eps;
+    int32_t  n_embd;
+} ggml_metal_kargs_qwen4exp_post_rms;

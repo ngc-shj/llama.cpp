@@ -646,8 +646,8 @@ static bool ggml_metal_fusion_check_qwen4exp_moe_topk(
 
 // the chain of ggml_metal_fusion_check_qwen4exp_hc_mix in two kernels: the norm and hc_down|hc_inject matvec, which
 // also writes the normed streams, then the hc_up matvec with the gated mean
-static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
-    GGML_ASSERT(n_fuse == 7);
+// with_norm false: the rms_norm + mul of several tokens is already written (ggml_metal_op_qwen4exp_post_hc_mix)
+static void ggml_metal_op_qwen4exp_hc_mix_encode(ggml_metal_op_t ctx, int idx, bool with_norm) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -713,7 +713,8 @@ static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fus
     // several tokens always take this path: the matvec reads the weights once for all of them
     static const int hc_xn = getenv("QWEN4_HC_XN") ? atoi(getenv("QWEN4_HC_XN")) : 0;
     if (nt > 1 || hc_xn == 1 || (hc_xn == 2 && (ggml_metal_experiment_step & 1))) {
-        {
+        GGML_ASSERT(with_norm || nt > 1);
+        if (with_norm) {
             GGML_TENSOR_LOCALS( int32_t, ne0, norm->src[0], ne);
             GGML_TENSOR_LOCALS(uint64_t, nb0, norm->src[0], nb);
             GGML_TENSOR_LOCALS(uint64_t, nb,  mul,          nb);
@@ -856,6 +857,92 @@ static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fus
         ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_embd + nsg - 1)/nsg, nt, 1, 32, nsg, 1);
         }
     }
+
+}
+
+static int ggml_metal_op_qwen4exp_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    GGML_ASSERT(n_fuse == 7);
+
+    ggml_metal_op_qwen4exp_hc_mix_encode(ctx, idx, true);
+
+    return n_fuse;
+}
+
+// DSV4_HC_POST (without comb) of several tokens followed by an HC mix: the post and the mix's rms_norm + mul in one kernel
+static bool ggml_metal_fusion_check_qwen4exp_post_hc_mix(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    static const bool off = getenv("GGML_QWEN4_POST_HC_MIX_OFF") != nullptr;
+    if (off) {
+        return false;
+    }
+
+    const ggml_tensor * post = nodes[0], * norm = nodes[1];
+    const ggml_tensor * x = post->src[0], * res = post->src[1], * pc = post->src[2];
+    if (post->src[3] || norm->src[0] != post || post->type != GGML_TYPE_F32 || !ggml_is_contiguous(post) || post->ne[0] != 2048 ||
+            post->ne[1] != 4 || post->ne[2] < 2 || post->ne[2] > 4 || post->ne[3] != 1 ||
+            x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != 2048 || x->ne[1] != post->ne[2] || (x->nb[1] % 16) != 0 ||
+            res->type != GGML_TYPE_F32 || res->nb[0] != sizeof(float) || (res->nb[1] % 16) != 0 || (res->nb[2] % 16) != 0 ||
+            pc->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // the mix's own checks, on its nodes
+    if (!ggml_metal_fusion_check_qwen4exp_hc_mix(fusion, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+        return false;
+    }
+    const ggml_tensor * mul = nodes[2];
+    const ggml_tensor * w_norm = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    return (w_norm->nb[1] % 16) == 0 && (mul->nb[1] % 16) == 0 && (mul->nb[2] % 16) == 0;
+}
+
+static int ggml_metal_op_qwen4exp_post_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    GGML_ASSERT(n_fuse == 8);
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * post = ctx->node(idx + 0);
+    const ggml_tensor * norm = ctx->node(idx + 1);
+    const ggml_tensor * mul  = ctx->node(idx + 2);
+    const ggml_tensor * w_norm = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    ggml_metal_kargs_qwen4exp_post_rms args = {
+        /*.nb_x1  =*/ post->src[0]->nb[1],
+        /*.nb_r1  =*/ post->src[1]->nb[1],
+        /*.nb_r2  =*/ post->src[1]->nb[2],
+        /*.nb_p0  =*/ post->src[2]->nb[0],
+        /*.nb_p1  =*/ post->src[2]->nb[1],
+        /*.nb_d1  =*/ post->nb[1],
+        /*.nb_d2  =*/ post->nb[2],
+        /*.nb_wn1 =*/ w_norm->nb[1],
+        /*.nb_xn1 =*/ mul->nb[1],
+        /*.nb_xn2 =*/ mul->nb[2],
+        /*.eps    =*/ eps,
+        /*.n_embd =*/ (int32_t) post->ne[0],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_qwen4exp_post_rms");
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w_norm),       4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post),         5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),          6);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, post->ne[1], post->ne[2], 1, 512, 1, 1);
+
+    ggml_metal_op_qwen4exp_hc_mix_encode(ctx, idx + 1, false);
 
     return n_fuse;
 }
@@ -1633,12 +1720,18 @@ static const std::vector<ggml_op> ops_qwen4exp_attn_gate = {
     GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL
 };
 
+static const std::vector<ggml_op> ops_qwen4exp_post_hc_mix = {
+    GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT,
+    GGML_OP_DSV4_HC_PRE
+};
+
 static const std::vector<ggml_op> ops_qwen4exp_hc_mix = {
     GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE
 };
 
 // the decode of one token; the fused kernels read sources of early nodes after later nodes of the group would have run
 void ggml_metal_arch_register_qwen4exp(); void ggml_metal_arch_register_qwen4exp() {
+    ggml_metal_register_fusion({ ops_qwen4exp_post_hc_mix,  {0, 2, 4}, ggml_metal_fusion_check_qwen4exp_post_hc_mix,  ggml_metal_op_qwen4exp_post_hc_mix,  true });
     ggml_metal_register_fusion({ ops_qwen4exp_hc_mix,       {1, 3},    ggml_metal_fusion_check_qwen4exp_hc_mix,       ggml_metal_op_qwen4exp_hc_mix,       true });
     ggml_metal_register_fusion({ ops_qwen4exp_moe,          {},        ggml_metal_fusion_check_qwen4exp_moe,          ggml_metal_op_qwen4exp_moe,          true });
     ggml_metal_register_fusion({ ops_qwen4exp_moe_topk,     {},        ggml_metal_fusion_check_qwen4exp_moe_topk,     ggml_metal_op_qwen4exp_moe,          true });
