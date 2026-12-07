@@ -988,9 +988,20 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op);
 
+    // contiguous rows narrower than a threadgroup (a column of logits) run as one row, not one small threadgroup per row
+    if (!pipeline.cnt && ne00 < 256 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op)) {
+        const int64_t n = ggml_nelements(op);
+        args.ne00 = args.ne0 = n;
+        args.ne01 = args.ne1 = 1;
+        args.ne02 = args.ne2 = 1;
+        args.ne03 = args.ne3 = 1;
+        args.nb01 = args.nb02 = args.nb03 = n*nb00;
+        args.nb1  = args.nb2  = args.nb3  = n*nb0;
+    }
+
     if (pipeline.c4) {
-        args.ne00 = ne00/4;
-        args.ne0  = ne0/4;
+        args.ne00 = args.ne00/4;
+        args.ne0  = args.ne0/4;
     }
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -1009,7 +1020,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         const int nth = MIN(args.ne00, nth_max);
         const int nk0 = (args.ne00 + nth - 1)/nth;
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, nk0*ne01, ne02, ne03, nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, nk0*args.ne01, args.ne02, args.ne03, nth, 1, 1);
     }
 
     return 1;
