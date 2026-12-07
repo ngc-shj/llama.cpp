@@ -2360,7 +2360,9 @@ kernel void kernel_qwen4exp_router(
     const int nb = args.ne00/NB;
 
     const int r0 = tgpig.x*NR0;
-    const int r1 = tgpig.y;
+
+    // every token in this threadgroup, one after the other: the rows are read from memory once
+    for (int r1 = 0; r1 < args.nt; ++r1) {
 
     device const float4 * y4 = (device const float4 *) (src1 + r1*args.nb11);
 
@@ -2432,6 +2434,9 @@ kernel void kernel_qwen4exp_router(
                 dst_f32[r0 + row] = tot;
             }
         }
+    }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // the last threadgroup to finish routes every token

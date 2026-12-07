@@ -56,11 +56,12 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4exp_
     return res;
 }
 
-// EXPERIMENT: QWEN4_MOE_NR=<up>,<down> rows per simdgroup (default 1,1); QWEN4_MOE_NR_ALT for odd graph computes
+// EXPERIMENT: QWEN4_MOE_NR=<up>,<down> rows per simdgroup (default 1,2: two down rows per simdgroup, -0.2 ms per
+// 3-token verify, the same sums); QWEN4_MOE_NR_ALT for odd graph computes
 static void ggml_metal_qwen4exp_moe_nr(int & up, int & down) {
     static int u = -1, d = -1, ua = 0, da = 0;
     if (u < 0) {
-        u = 1; d = 1;
+        u = 1; d = 2;
         if (const char * e = getenv("QWEN4_MOE_NR"))     { sscanf(e, "%d,%d", &u, &d); }
         if (const char * e = getenv("QWEN4_MOE_NR_ALT")) { sscanf(e, "%d,%d", &ua, &da); }
     }
@@ -1213,7 +1214,7 @@ static int ggml_metal_op_qwen4exp_router_topk(ggml_metal_op_t ctx, int idx, int 
         /*.nb1      =*/ mm->nb[1],
         /*.nb_ids1  =*/ sort->nb[1],
         /*.nb_w1    =*/ div->nb[1],
-        /*.n_tg     =*/ 128*nt,
+        /*.n_tg     =*/ 128,
         /*.nt       =*/ nt,
         /*.tk_clamp =*/ ggml_get_op_params_f32(clamp, 0),
         /*.ne00     =*/ 2048,
@@ -1233,7 +1234,7 @@ static int ggml_metal_op_qwen4exp_router_topk(ggml_metal_op_t ctx, int idx, int 
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*32*sizeof(float) + 16 + 4*8*(sizeof(int32_t) + sizeof(float)), 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, 128, nt, 1, 32, 4, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, 128, 1, 1, 32, 4, 1);
 
     return n_fuse;
 }
