@@ -1659,6 +1659,8 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
 
+    t_toks.clear();
+
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
@@ -4953,6 +4955,15 @@ void llm_graph_context::build_tok_src_copy(ggml_tensor * ids) const {
 }
 
 void llm_graph_context::build_tokens_dev() const {
+    if (tok_dev_out && !res->t_toks.empty()) {
+        const int64_t n = std::min<int64_t>(res->t_toks.size(), tok_dev_out->ne[0] - tok_dev_skip);
+        for (int64_t i = 0; i < n; ++i) {
+            ggml_tensor * dst = ggml_view_1d(ctx0, tok_dev_out, 1, (tok_dev_skip + i)*ggml_element_size(tok_dev_out));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, res->t_toks[i], 1), dst));
+        }
+        return;
+    }
+
     // with backend samplers, build_sampling() writes the sampled ids
     if (!tok_dev_out || !samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
         return;

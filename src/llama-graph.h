@@ -1089,6 +1089,10 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
+    // the greedy pick of each output row (i32, one tensor per row) when the model has it without the logits: the device
+    // ids (llama_set_tokens_dev) are taken from these, and a graph that sets them may leave t_logits unset
+    std::vector<ggml_tensor *> t_toks;
+
     std::vector<ggml_tensor *> t_layer_inp;
 
     std::vector<ggml_tensor *> t_sampled;
