@@ -824,6 +824,13 @@ static void ggml_metal_op_qwen4exp_hc_mix_encode(ggml_metal_op_t ctx, int idx, b
     // measured equal to the default once the machine was quiet); =2 on odd graph computes only (in-process A/B)
     // several tokens always take this path: the matvec reads the weights once for all of them
     static const int hc_xn = getenv("QWEN4_HC_XN") ? atoi(getenv("QWEN4_HC_XN")) : 0;
+
+    // several tokens run the down matvec on a per-token grid with the one-token kernel (the same sums per token): more
+    // threadgroups than one that loops over the tokens, verify -0.2 ms; the up+pre kernel keeps its token loop (per
+    // token it was slower). QWEN4_HC_NT_SPLIT=<mask> (bit 1 down, bit 2 up+pre), QWEN4_HC_NT_SPLIT_AB=1 on odd graphs
+    static const int hc_split_env = getenv("QWEN4_HC_NT_SPLIT") ? atoi(getenv("QWEN4_HC_NT_SPLIT")) : 1;
+    static const bool hc_split_ab = getenv("QWEN4_HC_NT_SPLIT_AB") != nullptr;
+    const int hc_split = nt > 1 && (!hc_split_ab || (ggml_metal_experiment_step & 1)) ? hc_split_env : 0;
     if (nt > 1 || hc_xn == 1 || (hc_xn == 2 && (ggml_metal_experiment_step & 1))) {
         GGML_ASSERT(with_norm || nt > 1);
         if (with_norm) {
@@ -867,7 +874,7 @@ static void ggml_metal_op_qwen4exp_hc_mix_encode(ggml_metal_op_t ctx, int idx, b
             static const int nr0_env = getenv("QWEN4_HC_XN_NR0") ? atoi(getenv("QWEN4_HC_XN_NR0")) : 1;
             const int nr0 = nt > 1 ? 2 : nr0_env;
             char name[256];
-            if (nt > 1) {
+            if (nt > 1 && !(hc_split & 1)) {
                 snprintf(name, 256, "kernel_qwen4exp_hc_down_xn_nt%d_q8_0", nt);
             } else {
                 snprintf(name, 256, "kernel_qwen4exp_hc_down_xn_q8_0_nr%d", nr0);
@@ -885,7 +892,7 @@ static void ggml_metal_op_qwen4exp_hc_mix_encode(ggml_metal_op_t ctx, int idx, b
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float)*nr0, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_rows + nr0 - 1)/nr0, nt > 1 ? 1 : nt, 1, 32, N_SG_Q8_0, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_rows + nr0 - 1)/nr0, nt > 1 && !(hc_split & 1) ? 1 : nt, 1, 32, N_SG_Q8_0, 1);
         }
     } else {
 
@@ -935,7 +942,7 @@ static void ggml_metal_op_qwen4exp_hc_mix_encode(ggml_metal_op_t ctx, int idx, b
         ggml_metal_encoder_profile_next(enc, "QWEN4 hc_up_pre");
     }
 
-    if (nt > 1) {
+    if (nt > 1 && !(hc_split & 2)) {
         char name[256];
         snprintf(name, 256, "kernel_qwen4exp_hc_up_pre_nt%d_q8_0", nt);
         ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
