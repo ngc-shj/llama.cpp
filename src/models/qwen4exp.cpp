@@ -756,8 +756,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             // one row (a draft step) transposes as a reshape
             const bool one = sub->ne[1] == 1;
             // the subset head (a 2-bit copy by default) only picks k candidates, whose logits come from the output
-            // rows (arch option qwen4exp.draft_rescore=<k>, 0 = the subset head's own logits)
-            const int64_t rescore = cparams.arch_option("qwen4exp.draft_rescore", model.output_draft->type == GGML_TYPE_Q2_K ? 32 : 0);
+            // rows (arch option qwen4exp.draft_rescore=<k>, 0 = the subset head's own logits); 16 and 8 kept the
+            // tokens per round of 32 on four prompts, the draft is 0.02 ms faster
+            const int64_t rescore = cparams.arch_option("qwen4exp.draft_rescore", model.output_draft->type == GGML_TYPE_Q2_K ? 16 : 0);
             if (one && rescore > 0) {
                 ggml_tensor * cand = ggml_top_k(ctx0, sub, rescore);                                 // [k, 1]
                 ggml_tensor * vid  = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0,
