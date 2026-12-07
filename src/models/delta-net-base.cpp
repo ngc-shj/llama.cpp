@@ -264,6 +264,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         store(b, cgb, n_pend);
     };
 
+    // the gathered copies are taken before the stores overwrite the pending rows, and the stores go before the gdn op
+    // so that the op, its state copy and the output consumers stay contiguous for fusion
+    ggml_build_forward_expand(gf, pk);
+    ggml_build_forward_expand(gf, pv);
+    ggml_build_forward_expand(gf, pgb);
+    store_inputs();
+
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
@@ -278,8 +285,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, hparams.n_embd_s()),
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
-
-    store_inputs();
 
     return output;
 }
