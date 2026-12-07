@@ -89,7 +89,10 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4exp_
 
 static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4exp_moe_down(ggml_metal_library_t lib) {
     char name[256];
-    snprintf(name, 256, "kernel_qwen4exp_moe_down_nr%d", ggml_metal_qwen4exp_moe_nr_down());
+    // the epilogue inputs are loaded before the barrier (verify -0.017 ms); QWEN4_MOE_DOWN_EPRE=0 off, =2 odd graphs
+    static const int epre = getenv("QWEN4_MOE_DOWN_EPRE") ? atoi(getenv("QWEN4_MOE_DOWN_EPRE")) : 1;
+    const bool e = ggml_metal_qwen4exp_moe_nr_down() == 2 && (epre == 1 || (epre == 2 && (ggml_metal_experiment_step & 1)));
+    snprintf(name, 256, "kernel_qwen4exp_moe_down_nr%d%s", ggml_metal_qwen4exp_moe_nr_down(), e ? "_e" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

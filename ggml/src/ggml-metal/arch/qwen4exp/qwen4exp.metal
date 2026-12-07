@@ -989,7 +989,7 @@ template [[host_name("kernel_qwen4exp_moe_up_nr4")]] kernel kernel_qwen4exp_moe_
 // grid: n_embd/N_R0_Q6_K threadgroups of n_used simdgroups, one per selected expert, on N_R0_Q6_K output rows: each
 // simdgroup computes its expert's down rows (and simdgroups 0, 1 the shared down partial sums), then simdgroup 0 forms
 // the weighted sum in expert order, the gated shared output, and DSV4_HC_POST into the n_hc streams
-template <short NR>
+template <short NR, bool EPRE>
 kernel void kernel_qwen4exp_moe_down(
         constant ggml_metal_kargs_qwen4exp_moe & args,
         device const char * ids,
@@ -1056,17 +1056,36 @@ kernel void kernel_qwen4exp_moe_down(
         }
     }
 
+    // the epilogue's inputs are loaded before the barrier, so their latency overlaps the expert rows (EPRE)
+    float sig = 0.0f, wts[NU], rvs[NR][NHC], post_lane = 0.0f;
+    if (EPRE && sgitg == 0) {
+        sig = *(device const float *) sh_gate;
+        FOR_UNROLL (short e = 0; e < NU; ++e) {
+            wts[e] = ((device const float *) weights)[e];
+        }
+        if (tiisg == 0) {
+            FOR_UNROLL (short row = 0; row < NR; ++row) {
+                FOR_UNROLL (short s = 0; s < NHC; ++s) {
+                    rvs[row][s] = *(device const float *) (residual + (r0 + row)*sizeof(float) + s*args.nb_res1);
+                }
+            }
+        }
+        if (tiisg < NHC) {
+            post_lane = ((device const float *) post)[tiisg];
+        }
+    }
+
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sgitg != 0) {
         return;
     }
 
-    const float sig = *(device const float *) sh_gate;
-
-    float post_lane = 0.0f;
-    if (tiisg < NHC) {
-        post_lane = ((device const float *) post)[tiisg];
+    if (!EPRE) {
+        sig = *(device const float *) sh_gate;
+        if (tiisg < NHC) {
+            post_lane = ((device const float *) post)[tiisg];
+        }
     }
     float post_reg[NHC];
     FOR_UNROLL (short s = 0; s < NHC; ++s) {
@@ -1077,7 +1096,7 @@ kernel void kernel_qwen4exp_moe_down(
         // kernel_moe_reduce_f32
         float moe = 0.0f;
         FOR_UNROLL (short e = 0; e < NU; ++e) {
-            moe += sh_d[e*NR + row] * ((device const float *) weights)[e];
+            moe += sh_d[e*NR + row] * (EPRE ? wts[e] : ((device const float *) weights)[e]);
         }
 
         const float shexp = simd_sum(tiisg < N_SG_Q8_0 ? sh_s[tiisg*NR + row] : 0.0f);
@@ -1086,7 +1105,7 @@ kernel void kernel_qwen4exp_moe_down(
 
         if (tiisg == 0) {
             FOR_UNROLL (short s = 0; s < NHC; ++s) {
-                const float rv = *(device const float *) (residual + (r0 + row)*sizeof(float) + s*args.nb_res1);
+                const float rv = EPRE ? rvs[row][s] : *(device const float *) (residual + (r0 + row)*sizeof(float) + s*args.nb_res1);
                 float v = xv*post_reg[s] + rv;
                 if (args.dbg == 1) v = moe;
                 if (args.dbg == 2) v = shexp;
@@ -1098,11 +1117,12 @@ kernel void kernel_qwen4exp_moe_down(
     }
 }
 
-typedef decltype(kernel_qwen4exp_moe_down<2>) kernel_qwen4exp_moe_down_t;
+typedef decltype(kernel_qwen4exp_moe_down<2, false>) kernel_qwen4exp_moe_down_t;
 
-template [[host_name("kernel_qwen4exp_moe_down_nr1")]] kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<1>;
-template [[host_name("kernel_qwen4exp_moe_down_nr2")]] kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<2>;
-template [[host_name("kernel_qwen4exp_moe_down_nr4")]] kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<4>;
+template [[host_name("kernel_qwen4exp_moe_down_nr1")]]   kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<1, false>;
+template [[host_name("kernel_qwen4exp_moe_down_nr2")]]   kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<2, false>;
+template [[host_name("kernel_qwen4exp_moe_down_nr4")]]   kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<4, false>;
+template [[host_name("kernel_qwen4exp_moe_down_nr2_e")]] kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<2, true>;
 
 // Qwen4 sublayer output: the Q8_0 output projection (kernel_mul_mv_q8_0_f32_impl, N_SG_Q8_0 simdgroups on N_R0_Q8_0
 // rows), then DSV4_HC_POST with the 2*sigmoid(inject) weights computed as the unary sigmoid and scale kernels do
