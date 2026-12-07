@@ -188,3 +188,16 @@ typedef struct {
     float    beta_fast;
     float    beta_slow;
 } ggml_metal_kargs_qwen4exp_norm_rope;
+
+typedef struct {
+    uint64_t nb01;    // row stride of the router weight
+    uint64_t nb11;    // token stride of the input
+    uint64_t nb1;     // token stride of the logits
+    uint64_t nb_ids1; // token stride of the expert ids
+    uint64_t nb_w1;   // token stride of the expert weights
+    int32_t  n_tg;    // threadgroups of the dispatch
+    int32_t  nt;
+    float    tk_clamp;
+    int32_t  ne00;    // runtime, as the generic kernel has them: constants fold the sums in another order
+    int32_t  nsg;
+} ggml_metal_kargs_qwen4exp_router;

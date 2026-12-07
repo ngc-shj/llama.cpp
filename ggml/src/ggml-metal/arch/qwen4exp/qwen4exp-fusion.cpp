@@ -1115,6 +1115,118 @@ static int ggml_metal_op_qwen4exp_moe(ggml_metal_op_t ctx, int idx, int n_fuse) 
     return n_fuse;
 }
 
+// a zero counter for the last-threadgroup handoff of kernel_qwen4exp_router; the threadgroup that uses it resets it
+static ggml_metal_buffer_id ggml_metal_qwen4exp_counter(ggml_metal_device_t dev) {
+    static ggml_metal_buffer_t buf = nullptr;
+    static ggml_tensor t;
+    if (!buf) {
+        buf = ggml_metal_buffer_init(dev, 4096, true);
+        GGML_ASSERT(buf);
+        ggml_metal_buffer_clear(buf, 0);
+        memset(&t, 0, sizeof(t));
+        t.type  = GGML_TYPE_I32;
+        t.ne[0] = 16; t.ne[1] = t.ne[2] = t.ne[3] = 1;
+        t.nb[0] = sizeof(int32_t); t.nb[1] = t.nb[2] = t.nb[3] = 16*sizeof(int32_t);
+        t.data  = ggml_metal_buffer_get_base(buf);
+        snprintf(t.name, sizeof(t.name), "qwen4exp_counter");
+    }
+    return ggml_metal_buffer_get_id(buf, &t);
+}
+
+// the router matmul and the top-k routing in front of the 23-node MoE: the router kernel also routes (its last
+// threadgroup) into the ids and weights the MoE reads
+static bool ggml_metal_fusion_check_qwen4exp_router_topk(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    static const bool off = getenv("GGML_QWEN4_ROUTER_OFF") != nullptr;
+    if (off) {
+        return false;
+    }
+
+    const ggml_tensor * mm = nodes[0], * soft = nodes[1], * sort = nodes[2], * rows = nodes[3], * sum = nodes[4], * clamp = nodes[5], * div = nodes[6];
+    const ggml_tensor * w = mm->src[0], * x = mm->src[1];
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != 2048 || w->ne[1] != 256 || w->nb[0] != sizeof(float) || (w->nb[1] % 16) != 0 ||
+            w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->ne[0] != 2048 || x->nb[0] != sizeof(float) ||
+            (x->nb[1] % 16) != 0 || x->ne[1] < 1 || x->ne[1] > 4 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            !ggml_is_contiguous(mm) || ggml_get_src_scale(mm, 0) != nullptr || soft->src[0] != mm) {
+        return false;
+    }
+
+    float scale, max_bias;
+    memcpy(&scale,    (const float *) soft->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) soft->op_params + 1, sizeof(float));
+    if (soft->src[1] || soft->src[2] || scale != 1.0f || max_bias != 0.0f ||
+            sort->src[0] != soft || ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC || !ggml_is_contiguous(sort) ||
+            rows->src[1]->view_src != sort || rows->src[1]->view_offs != 0 || rows->src[1]->ne[0] != 8 || rows->src[0]->view_src != soft ||
+            sum->src[0]->view_src != rows || clamp->src[0] != sum || ggml_get_op_params_f32(clamp, 1) != INFINITY ||
+            div->src[0]->view_src != rows || div->src[1] != clamp || !ggml_is_contiguous(div) || div->ne[0] != 8 || div->ne[1] != x->ne[1]) {
+        return false;
+    }
+
+    // the routing goes to the ids view of the argsort and to the normalized weights, nothing else may read the rest
+    const int hi = node_idxs[idx + 6];
+    for (int j = 0; j < 6; ++j) {
+        if (j == 2) {
+            continue;
+        }
+        if (!ggml_metal_fusion_uses_confined(gf, node_idxs[idx + j], hi, nodes, 7)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static int ggml_metal_op_qwen4exp_router_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    GGML_ASSERT(n_fuse == 7);
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * mm    = ctx->node(idx + 0);
+    const ggml_tensor * sort  = ctx->node(idx + 2);
+    const ggml_tensor * clamp = ctx->node(idx + 5);
+    const ggml_tensor * div   = ctx->node(idx + 6);
+
+    const int nt = (int) mm->src[1]->ne[1];
+
+    ggml_metal_kargs_qwen4exp_router args = {
+        /*.nb01     =*/ mm->src[0]->nb[1],
+        /*.nb11     =*/ mm->src[1]->nb[1],
+        /*.nb1      =*/ mm->nb[1],
+        /*.nb_ids1  =*/ sort->nb[1],
+        /*.nb_w1    =*/ div->nb[1],
+        /*.n_tg     =*/ 128*nt,
+        /*.nt       =*/ nt,
+        /*.tk_clamp =*/ ggml_get_op_params_f32(clamp, 0),
+        /*.ne00     =*/ 2048,
+        /*.nsg      =*/ 4,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_qwen4exp_router");
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[0]),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[1]),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm),          3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sort),        4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(div),         5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_qwen4exp_counter(ctx->dev), 6);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*32*sizeof(float) + 16 + 4*8*(sizeof(int32_t) + sizeof(float)), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, 128, nt, 1, 32, 4, 1);
+
+    return n_fuse;
+}
+
 // ggml_metal_fusion_check_qwen4exp_out_post in one kernel
 static int ggml_metal_op_qwen4exp_out_post(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 4);
@@ -1854,6 +1966,10 @@ static const std::vector<ggml_op> ops_qwen4exp_norm_rope_store = {
     GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_SET_ROWS
 };
 
+static const std::vector<ggml_op> ops_qwen4exp_router_topk = {
+    GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_ARGSORT, GGML_OP_GET_ROWS, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV
+};
+
 static const std::vector<ggml_op> ops_qwen4exp_hc_mix = {
     GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE
 };
@@ -1863,6 +1979,7 @@ void ggml_metal_arch_register_qwen4exp(); void ggml_metal_arch_register_qwen4exp
     ggml_metal_register_fusion({ ops_qwen4exp_post_hc_mix,  {0, 2, 4}, ggml_metal_fusion_check_qwen4exp_post_hc_mix,  ggml_metal_op_qwen4exp_post_hc_mix,  true });
     ggml_metal_register_fusion({ ops_qwen4exp_hc_mix,       {1, 3},    ggml_metal_fusion_check_qwen4exp_hc_mix,       ggml_metal_op_qwen4exp_hc_mix,       true });
     ggml_metal_register_fusion({ ops_qwen4exp_moe,          {},        ggml_metal_fusion_check_qwen4exp_moe,          ggml_metal_op_qwen4exp_moe,          true });
+    ggml_metal_register_fusion({ ops_qwen4exp_router_topk,  {2, 6},    ggml_metal_fusion_check_qwen4exp_router_topk,  ggml_metal_op_qwen4exp_router_topk,  true });
     ggml_metal_register_fusion({ ops_qwen4exp_moe_topk,     {},        ggml_metal_fusion_check_qwen4exp_moe_topk,     ggml_metal_op_qwen4exp_moe,          true });
     ggml_metal_register_fusion({ ops_qwen4exp_out_post,     {},        ggml_metal_fusion_check_qwen4exp_out_post,     ggml_metal_op_qwen4exp_out_post,     true });
     ggml_metal_register_fusion({ ops_qwen4exp_gdn_gates,    {3},       ggml_metal_fusion_check_qwen4exp_gdn_gates,    ggml_metal_op_qwen4exp_gdn_gates,    true });

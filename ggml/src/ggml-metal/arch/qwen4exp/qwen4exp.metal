@@ -2335,3 +2335,130 @@ typedef decltype(kernel_qwen4exp_norm_rope<false>) kernel_qwen4exp_norm_rope_t;
 
 template [[host_name("kernel_qwen4exp_norm_rope")]]       kernel kernel_qwen4exp_norm_rope_t kernel_qwen4exp_norm_rope<false>;
 template [[host_name("kernel_qwen4exp_norm_rope_store")]] kernel kernel_qwen4exp_norm_rope_t kernel_qwen4exp_norm_rope<true>;
+
+// the MoE router of 1..4 tokens, kernel_mul_mv_f32_f32_4 (2 rows per threadgroup, 4 simdgroups, a 2048 row) to the
+// logits, then the top-k routing of every token (qwen4exp_topk_moe, as the up kernel recomputed it) by the threadgroup
+// that finishes last, so the up kernel reads the expert ids and weights. cnt: a zero counter, reset by that threadgroup
+kernel void kernel_qwen4exp_router(
+        constant ggml_metal_kargs_qwen4exp_router & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device       char * ids,
+        device       char * wts,
+        device atomic_uint * cnt,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR0 = 2;
+    const short NSG = args.nsg;
+    constexpr short NW  = 32;
+    constexpr short NB  = 32;
+    constexpr short NF  = 16;
+    constexpr short NF4 = NF/4;
+    const int nb = args.ne00/NB;
+
+    const int r0 = tgpig.x*NR0;
+    const int r1 = tgpig.y;
+
+    device const float4 * y4 = (device const float4 *) (src1 + r1*args.nb11);
+
+    device const float4 * ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax4[row] = (device const float4 *) (src0 + (r0 + row)*args.nb01);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+
+    const int ib0 = sgitg*NF + ix;
+
+    float4 yl4[NF4];
+
+    device const float4 * yb4 = y4 + (ib0*NB + il*NF)/4;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NF) {
+        for (short i = 0; i < NF4; ++i) {
+            yl4[i] = yb4[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const float4 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                sumq += dot(float4(xb4[i]), float4(yl4[i]));
+            }
+
+            sumf[row] += sumq;
+        }
+
+        yb4 += NSG*NF*NW/4;
+    }
+
+    device float * dst_f32 = (device float *) (dst + r1*args.nb1);
+
+    // helper_mv_reduce_and_write<NR0>
+    {
+        threadgroup float * shmem_f32[NR0];
+
+        for (short row = 0; row < NR0; ++row) {
+            shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+            if (sgitg == 0) {
+                shmem_f32[row][tiisg] = 0.0f;
+            }
+
+            sumf[row] = simd_sum(sumf[row]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (short row = 0; row < NR0; ++row) {
+            if (tiisg == 0) {
+                shmem_f32[row][sgitg] = sumf[row];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (short row = 0; row < NR0; ++row) {
+            float tot = simd_sum(shmem_f32[row][tiisg]);
+
+            if (tiisg == 0 && sgitg == 0) {
+                dst_f32[r0 + row] = tot;
+            }
+        }
+    }
+
+    // the last threadgroup to finish routes every token
+    threadgroup uint * is_last = (threadgroup uint *) (shmem + NR0*NW*sizeof(float));
+
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tiisg == 0 && sgitg == 0) {
+        is_last[0] = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) == (uint) args.n_tg - 1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!is_last[0]) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    threadgroup int32_t * ids_tg = (threadgroup int32_t *) (shmem + NR0*NW*sizeof(float) + 16) + 8*sgitg;
+    threadgroup float   * wts_tg = (threadgroup float   *) (shmem + NR0*NW*sizeof(float) + 16 + 4*8*sizeof(int32_t)) + 8*sgitg;
+
+    if (sgitg < args.nt) {
+        qwen4exp_topk_moe<256, 8>((device const float *) (dst + sgitg*args.nb1), args.tk_clamp, 0.0f, 1.0f, ids_tg, wts_tg, tiisg);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg < 8) {
+            ((device int32_t *) (ids + sgitg*args.nb_ids1))[tiisg] = ids_tg[tiisg];
+            ((device float   *) (wts + sgitg*args.nb_w1  ))[tiisg] = wts_tg[tiisg];
+        }
+    }
+    if (tiisg == 0 && sgitg == 0) {
+        atomic_store_explicit(cnt, 0u, memory_order_relaxed);
+    }
+}
