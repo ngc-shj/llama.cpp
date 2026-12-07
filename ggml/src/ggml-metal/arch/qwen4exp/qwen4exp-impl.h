@@ -169,3 +169,22 @@ typedef struct {
     float    eps;
     int32_t  n_embd;
 } ggml_metal_kargs_qwen4exp_post_rms;
+
+typedef struct {
+    int32_t  n_tokens;
+    uint64_t nb_x1;   // head stride of the input
+    uint64_t nb_x2;   // token stride of the input
+    uint64_t nb_d1;   // head stride of the output (bytes of a head in a cache row for the store)
+    uint64_t nb_d2;   // token stride of the output (row stride of the cache for the store)
+    float    eps;
+    int32_t  sect[4];
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+} ggml_metal_kargs_qwen4exp_norm_rope;
