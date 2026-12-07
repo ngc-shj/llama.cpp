@@ -2082,7 +2082,11 @@ kernel void kernel_qwen4exp_kpool_new(
     const float scale = 1.0f/sqrt(mean + args.eps);
 
     threadgroup float * y = shmem_f32 + 32;
-    ((threadgroup float4 *) y)[tiisg] = (x*scale)*((device const float4 *) w)[tiisg];
+    {
+        // as kernel_rms_norm_mul_f32_4 rounds it: the product contracted rounds differently
+#pragma METAL fp contract(off)
+        ((threadgroup float4 *) y)[tiisg] = (x*scale)*((device const float4 *) w)[tiisg];
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2125,8 +2129,9 @@ kernel void kernel_qwen4exp_kpool_new(
             const float x0 = y[k0];
             const float x1 = y[k1];
 
-            d[k0] = (half) (x0*cos_theta - x1*sin_theta);
-            d[k1] = (half) (x0*sin_theta + x1*cos_theta);
+            // the contractions kernel_rope_multi compiles to
+            d[k0] = (half) fma(x0, cos_theta, -(x1*sin_theta));
+            d[k1] = (half) fma(x1, cos_theta, x0*sin_theta);
         } else {
             d[i0 + 0] = (half) y[i0 + 0];
             d[i0 + 1] = (half) y[i0 + 1];
