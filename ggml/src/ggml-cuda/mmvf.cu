@@ -768,7 +768,8 @@ static bool mul_mat_vec_bf16_short_k_cuda(ggml_backend_cuda_context & ctx, const
     const bool fusion_ok = !fusion || (!fusion->gate && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
         !fusion->shared_up && !fusion->shared_gate &&
         (!fusion->x_bias || (fusion->x_bias->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->x_bias))));
-    if (ids || !fusion_ok || src0->type != GGML_TYPE_BF16 || K % 256 != 0 || K > 1024 ||
+    // it sums in another order than the generic kernel: only where the graph accepts that
+    if (!(dst->flags & GGML_TENSOR_FLAG_ANY_ORDER) || ids || !fusion_ok || src0->type != GGML_TYPE_BF16 || K % 256 != 0 || K > 1024 ||
             dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
             !ggml_is_contiguous(src1) || (src0->nb[1] % 16) != 0 || ((uintptr_t) src0->data % 16) != 0 ||
             ((uintptr_t) src1->data % 16) != 0) {
