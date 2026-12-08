@@ -674,18 +674,20 @@ static bool ggml_cuda_match_situ_noscale(const ggml_cgraph * cgraph, int i, ggml
 // (a per-head attention mask with a relative-position bias gathered from a per-query table)
 
 // the gate_up MUL_MAT_ID of a situ MoE through its expert scale and the activation, one fused MMQ:
-//   mul_mat_id(gate_up) -> reshape, repeat, get_rows, mul (expert scale) -> situ (ggml_cuda_match_situ_noscale)
+//   mul_mat_id(gate_up) -> reshape, repeat, get_rows, mul (expert scale) -> situ (ggml_cuda_match_situ_noscale), or a mul_mat_id
+//   that carries the expert scale itself -> situ
 // the gate and up halves of the stacked weight are the gate and up weights of the fused gate/up/GLU MMQ
 static bool ggml_cuda_try_mmid_situ(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int & last) {
     const ggml_tensor * mm = cgraph->nodes[i];
     const ggml_tensor * x = mm->src[0], * y = mm->src[1], * ids = mm->src[2];
     if (mm->op != GGML_OP_MUL_MAT_ID || x->type != GGML_TYPE_NVFP4 || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
-            x->ne[1] % 2 != 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
+            x->ne[1] % 2 != 0) {
         return false;
     }
     const ggml_tensor * scale = nullptr;
     const int i_mul = ggml_cuda_mmid_scale_mul(cgraph, i, scale);
-    if (i_mul < 0 || (cgraph->nodes[i_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+    // a separate scale mul is the only reader of the product; a scale of the node itself leaves the gate and up views
+    if (i_mul < 0 || (i_mul > i && !ggml_node_has_n_uses(cgraph, i, 1)) || (cgraph->nodes[i_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
     const ggml_tensor * mul = cgraph->nodes[i_mul];
