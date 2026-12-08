@@ -1,7 +1,7 @@
 //
 // test-state-lifetime - a background state copy (LLAMA_STATE_SEQ_FLAGS_ASYNC) must not write into a buffer after it was
-// handed back, nor read cells after they were cleared. The copies are held at the hook of a LLAMA_STATE_TEST_HOOKS build,
-// so every case is decided by order, not by timing:
+// handed back, nor read cells after they were cleared, nor move the tokens decoded while it runs to other cells. The
+// copies are held at the hook of a LLAMA_STATE_TEST_HOOKS build, so every case is decided by order, not by timing:
 //
 //   test-state-lifetime -m model.gguf
 //
@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -137,6 +138,75 @@ static bool test_dropped_checkpoint(llama_context * ctx) {
     return ok;
 }
 
+// the tokens that follow a save land in the same cells whether or not the save still reads in the background: a cell it
+// pins that a batch would reuse (a sliding-window cell gone out of the window) holds the batch until the copy ends, as
+// other cells would change the order the attention sums in, and with it the logits. The sliding-window cache is a ring
+// with room to spare (window + ubatch), so the pinned cells come up while other cells are still free.
+static bool test_placement_during_save(llama_model * model, const llama_vocab * vocab) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx    = 8192;
+    cparams.n_batch  = 2048;
+    cparams.n_ubatch = 2048;
+    cparams.swa_full = false;
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        fprintf(stderr, "failed to create the context\n");
+        return false;
+    }
+
+    const int n_prompt = 4000;
+    const int n_more   = 3072;
+    const int n_step   = 256;
+    const int n_vocab  = llama_vocab_n_tokens(vocab);
+
+    std::string text;
+    while ((int) text.size() < 8*(n_prompt + n_more)) {
+        text += "A lamp on the desk lit the pages of the ledger as the clerk counted the coins twice before closing. ";
+    }
+    std::vector<llama_token> tokens = common_tokenize(vocab, text, true, false);
+    tokens.resize(n_prompt + n_more);
+
+    auto run = [&](bool async, std::vector<float> & logits) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        bool ok = true;
+        for (int i = 0; ok && i < n_prompt; i += 2048) {
+            ok = llama_decode(ctx, llama_batch_get_one(tokens.data() + i, std::min(2048, n_prompt - i))) == 0;
+        }
+        std::vector<uint8_t> dst(llama_state_seq_get_size_ext(ctx, 0, FLAGS_SYNC));
+        std::thread rel;
+        if (async) {
+            // held for longer than the batches below take without waiting
+            hold();
+            rel = std::thread([] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+                release();
+            });
+        }
+        ok = ok && llama_state_seq_get_data_ext(ctx, dst.data(), dst.size(), 0, async ? FLAGS_ASYNC : FLAGS_SYNC) > 0;
+        for (int i = n_prompt; ok && i < n_prompt + n_more; i += n_step) {
+            ok = llama_decode(ctx, llama_batch_get_one(tokens.data() + i, n_step)) == 0;
+            if (ok) {
+                const float * l = llama_get_logits_ith(ctx, -1);
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+        }
+        if (async) {
+            rel.join();
+            llama_state_seq_wait(ctx);
+        }
+        return ok;
+    };
+
+    std::vector<float> ref, got;
+    const bool ran = run(false, ref) && run(true, got);
+    const bool same = ran && ref.size() == got.size() && std::memcmp(ref.data(), got.data(), ref.size()*sizeof(float)) == 0;
+    printf("placement during save (%d + %d tokens): logits %s -> %s\n", n_prompt, n_more,
+            !ran ? "NOT COMPUTED" : same ? "same as after a synchronous save" : "DIFFER", same ? "PASS" : "FAIL");
+
+    llama_free(ctx);
+    return same;
+}
+
 int main(int argc, char ** argv) {
     std::string model_path;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -179,6 +249,7 @@ int main(int argc, char ** argv) {
     ok &= decode_prompt(ctx, vocab, n_tokens) && test_dropped_checkpoint(ctx);
 
     llama_free(ctx);
+    ok &= test_placement_during_save(model, vocab);
     llama_model_free(model);
     llama_backend_free();
 
