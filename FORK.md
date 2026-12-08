@@ -22,6 +22,8 @@ fails on a change to any other file.
 `inkling-exp2` is the tuning history of Inkling 2 Mini, kept as it was (with its original commit trailers) because the
 tuning log and the paper cite its hashes; it is not a base for upstream submissions.
 
+To make another model fast on this fork, start with `TUNING.md`.
+
 ## What goes where
 
 | Change | Layer | Place |
