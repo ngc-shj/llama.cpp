@@ -183,7 +183,7 @@ int main() {
 
     // a batch that would reuse a cell a background state copy still reads (freed by seq_rm meanwhile) waits until the copy
     // releases it, from another thread, and takes the cell it takes without a copy; also in a cache that shares the
-    // cells
+    // cells. A sliding-window cache is not read in the background
     {
         struct pinning_io : llama_io_write_i {
             size_t n = 0;
@@ -205,6 +205,8 @@ int main() {
         llama_kv_cache shared(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, &kv, nullptr, nullptr,
                 [](int32_t il) { return il; });
+        llama_kv_cache swa(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 4, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
 
         llama_seq_id seq_id = 0;
         std::vector<llama_token>    token(16, 1);
@@ -258,6 +260,11 @@ int main() {
         copy.join();
         GGML_ASSERT(head_shared == 2);
 
+        pinning_io io_swa;
+        llama_ubatch first = ubatch_at(0, 4);
+        swa.apply_ubatch(swa.find_slot(first, false), first);
+        swa.state_write(io_swa, 0);
+        GGML_ASSERT(io_swa.unpins.empty());
     }
 
     llama_backend_free();

@@ -56,6 +56,8 @@ struct llama_context {
 
     void state_defer(std::function<void()> job, std::vector<std::function<void()>> unpins = {});
     void state_wait() const;
+    int  state_stage_large() const; // staging buffers over 64 MiB, for tests
+    size_t state_stage_large_used() const;
 
     // copies the ranges into a device buffer behind the queued work and records an event after them: the tensors and
     // offsets then name the copies. false (and nothing copied) when a tensor is not on a device of this context
@@ -72,6 +74,7 @@ struct llama_context {
         ggml_backend_event_ptr  ev;
         ggml_backend_t          backend = nullptr;
         bool                    busy    = false;
+        size_t                  used    = 0; // bytes staged for the job that reads it
     };
     struct state_job_info {
         std::thread th;
