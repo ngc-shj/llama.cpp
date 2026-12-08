@@ -3366,6 +3366,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 }
             } else {
                 ggml_flash_attn_ext_set_bias(cur, fa_bias_table, fa_bias_idx);
+                ggml_flash_attn_ext_set_bias_f16(cur);
             }
         }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);

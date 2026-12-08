@@ -11034,12 +11034,13 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const bool mask_row;    // query 0 of each stream sees no key
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const bool bias_f16;    // ggml_flash_attn_ext_set_bias_f16
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        return VARS_TO_STR15(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max, bias_f16);
     }
 
     double max_nmse_err() override {
@@ -11048,9 +11049,10 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0,
+                                     bool bias_f16 = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max), bias_f16(bias_f16) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -11083,6 +11085,9 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
             ggml_flash_attn_ext_set_sinks(out, s);
         }
         ggml_flash_attn_ext_set_bias(out, bias, bias_idxs);
+        if (bias_f16) {
+            ggml_flash_attn_ext_set_bias_f16(out);
+        }
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
@@ -15856,6 +15861,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    // mask + bias rounded to F16 (the CUDA mma kernel), with the GQA heads of a few queries in one tile
+    for (int64_t nb : {1, 4, 7, 65}) {
+        for (int64_t n_stream : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, n_stream, 17, false, true, GGML_TYPE_F16, 0.0f, false, false, 0, true));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768,  7, 2,   17, false, false, GGML_TYPE_F16, 0.0f, false, false, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512,  4, 1, 1025, false, true,  GGML_TYPE_F16, 0.0f, false, false, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512, 65, 1, 1025, false, true,  GGML_TYPE_F16, 0.0f, false, false, 0, true));
 
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));
@@ -16448,7 +16462,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // the flash attention of an Inkling 2 verify: 4 queries, 24 Q heads on 8 K/V heads, with and without the indexed bias
     for (int64_t kv : {512, 3072, 106496}) {
-        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, 4, 1, 1032, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, 4, 1, 1032, false, true, GGML_TYPE_F16, 0.0f, false, false, 0, true));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 4, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
 

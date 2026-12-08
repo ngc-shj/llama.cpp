@@ -5734,6 +5734,13 @@ void ggml_flash_attn_ext_add_indexed_bias(
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
 }
 
+void ggml_flash_attn_ext_set_bias_f16(
+        struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[6] != NULL && a->src[7] != NULL && ggml_get_op_params_i32(a, 5) != 2);
+    ggml_set_op_params_i32(a, 5, 1);
+}
+
 void ggml_flash_attn_ext_add_positional_bias(
         struct ggml_tensor * a,
         struct ggml_tensor * table,

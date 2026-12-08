@@ -2363,6 +2363,11 @@ extern "C" {
             struct ggml_tensor * table,
             struct ggml_tensor * positions);
 
+    // after ggml_flash_attn_ext_set_bias() with indices: mask + bias may be rounded to F16 once, as with the positional bias,
+    // so that a backend may take kernels that do; without it the bias is added in F32
+    GGML_API void ggml_flash_attn_ext_set_bias_f16(
+            struct ggml_tensor * a);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

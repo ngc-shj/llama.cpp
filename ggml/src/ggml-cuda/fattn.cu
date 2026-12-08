@@ -284,7 +284,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // GGML_CUDA_FA_NO_GQA_BIAS turns it off (A/B)
     static const bool no_gqa_bias = getenv("GGML_CUDA_FA_NO_GQA_BIAS") != nullptr;
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
-        (!ggml_flash_attn_ext_has_bias(KQV) || (!no_gqa_bias && ggml_flash_attn_ext_bias_is_indexed(KQV) && Q->ne[1] <= 4));
+        (!ggml_flash_attn_ext_has_bias(KQV) || (!no_gqa_bias && ggml_flash_attn_ext_bias_is_f16(KQV) && Q->ne[1] <= 4));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -651,7 +651,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_NONE;
 #endif// FLASH_ATTN_AVAILABLE
 
-    if (ggml_flash_attn_ext_bias_is_indexed(dst) || ggml_flash_attn_ext_bias_is_positional(dst)) {
+    // the mma kernel rounds mask + bias to F16: only for the biases that allow it
+    if (ggml_flash_attn_ext_bias_is_f16(dst) || ggml_flash_attn_ext_bias_is_positional(dst)) {
         // the bias is gathered while the MMA kernel loads its mask tiles, one Q head per CUDA block
         const int cc = ggml_cuda_info().devices[device].cc;
         const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2];

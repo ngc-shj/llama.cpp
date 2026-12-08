@@ -135,6 +135,11 @@ static inline bool ggml_flash_attn_ext_bias_is_positional(const struct ggml_tens
     return ggml_flash_attn_ext_has_bias(a) && ((const int32_t *) a->op_params)[5] == 2;
 }
 
+// ggml_flash_attn_ext_set_bias_f16: an indexed bias that may be added to the mask in F16
+static inline bool ggml_flash_attn_ext_bias_is_f16(const struct ggml_tensor * a) {
+    return ggml_flash_attn_ext_bias_is_indexed(a) && ((const int32_t *) a->op_params)[5] == 1;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : log1pf(expf(input));
 }
