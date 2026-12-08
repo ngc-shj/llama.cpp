@@ -1610,6 +1610,10 @@ static bool ggml_metal_fusion_check_qwen4exp_gdn_conv_gated(
     const ggml_tensor * act = nodes[5], * sq = nodes[7], * sk = nodes[9], * gdn = nodes[10];
     const ggml_tensor * q = gdn->src[0], * k = gdn->src[1], * v = gdn->src[2];
     const int64_t n_qk = sq->ne[1], nt = sq->ne[2];
+    // the kernel is instantiated for 2..4 tokens (a one-token replay keeps the separate conv)
+    if (nt < 2 || nt > 4) {
+        return false;
+    }
     // q, k: the scaled normed heads [128, n_qk, nt]; v: the channels after them in the conv output
     if (q->data != sq->data || k->data != sk->data || q->ne[1] != n_qk || k->ne[1] != n_qk || q->ne[2] != nt ||
             q->nb[1] != 512 || q->nb[2] != 512*n_qk || k->nb[1] != 512 || k->nb[2] != 512*n_qk ||
