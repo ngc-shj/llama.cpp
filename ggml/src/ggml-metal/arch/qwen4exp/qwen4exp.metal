@@ -146,11 +146,16 @@ static inline void qwen4exp_q6_K_rows_mt(
         FOR_UNROLL (short m = 0; m < MT; ++m) {
             device const float * y = yy[m] + i * QK_K + y_offset;
 
-            for (short l = 0; l < 4; ++l) {
-                yl[m][4*l + 0] = y[l +  0];
-                yl[m][4*l + 1] = y[l + 32];
-                yl[m][4*l + 2] = y[l + 64];
-                yl[m][4*l + 3] = y[l + 96];
+            // four float4 loads (y_offset is a multiple of 4)
+            const float4 a0 = *(device const float4 *) (y +  0);
+            const float4 a1 = *(device const float4 *) (y + 32);
+            const float4 a2 = *(device const float4 *) (y + 64);
+            const float4 a3 = *(device const float4 *) (y + 96);
+            FOR_UNROLL (short l = 0; l < 4; ++l) {
+                yl[m][4*l + 0] = a0[l];
+                yl[m][4*l + 1] = a1[l];
+                yl[m][4*l + 2] = a2[l];
+                yl[m][4*l + 3] = a3[l];
             }
         }
 
