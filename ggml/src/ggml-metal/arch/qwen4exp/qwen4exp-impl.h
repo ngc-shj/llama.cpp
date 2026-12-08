@@ -167,6 +167,13 @@ typedef struct {
 } ggml_metal_kargs_qwen4exp_attn_gate;
 
 typedef struct {
+    int32_t  k;       // candidates
+    int32_t  ne00;    // row width
+    uint64_t nb_ids;  // element stride of the subset's token ids
+    uint64_t nb_w1;   // row stride of the output weights
+} ggml_metal_kargs_qwen4exp_rescore;
+
+typedef struct {
     uint64_t nb_x1;   // token stride of the sublayer output
     uint64_t nb_r1;   // stream stride of the residual
     uint64_t nb_r2;   // token stride of the residual
