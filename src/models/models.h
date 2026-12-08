@@ -1645,6 +1645,7 @@ struct llama_model_dflash : public llama_model_base {
 
     // the Inkling DSpark draft (rnn head) takes the kernels its target takes, see llama_model_inkling2
     bool graph_any_order() const override { return hparams.dspark_f_rnn; }
+    bool graph_keep_view_parents() const override { return hparams.dspark_f_rnn; }
 
     enum variant_type {
         VARIANT_DFLASH,
@@ -2684,6 +2685,9 @@ struct llama_model_inkling2 : public llama_model_base {
     // the short-K bias tables, the router of a prefill batch and the biased expert normalization take kernels that sum
     // in another order than the reference ones; the Inkling outputs and goldens are defined with them
     bool graph_any_order() const override { return true; }
+
+    // the conv and gated-control fusions read inputs that view-parent reuse would place under their outputs
+    bool graph_keep_view_parents() const override { return true; }
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
