@@ -78,7 +78,6 @@ struct llama_context {
         int         ubatches = 0; // ubatches run since it started
         uint64_t    epoch    = 0; // memory changes counted when it started
         int         slot     = -1;
-        std::vector<std::function<void()>> unpins; // releases the KV cells the job reads, see llama_io_write_i::add_unpin()
         std::shared_ptr<std::atomic<bool>> done;
     };
     // join the jobs that have ended, without waiting for the others
