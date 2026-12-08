@@ -105,6 +105,18 @@ typedef struct {
 } ggml_metal_kargs_qwen4exp_gdn_store;
 
 typedef struct {
+    int32_t  n_qk;     // q (and k) heads of the conv channels: q, then k, then v
+    int32_t  n_dst;    // history taps stored
+    uint64_t nb_h1;    // tap stride of the history
+    uint64_t nb_hd1;   // tap stride of the new history
+    uint64_t nb_x1;    // token stride of the new inputs
+    uint64_t nb_w1;    // channel stride of the conv weights
+    float    eps;
+    float    scale_q;
+    float    scale_k;
+} ggml_metal_kargs_qwen4exp_gdn_conv_in;
+
+typedef struct {
     int32_t  n_qk_heads;
     uint64_t nb_s1;
     uint64_t nb_x0;
