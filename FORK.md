@@ -55,7 +55,8 @@ each new arch's names to its `MODEL_NAMES`.
 ## Tests
 
 - `tests/test-state-lifetime.cpp` (build with `-DLLAMA_STATE_TEST_HOOKS=ON`): a background state copy does not
-  outlive the buffer it writes into; it holds the copies at a test hook, so each case is decided by order.
+  outlive the buffer it writes into, and the tokens decoded while it runs land in the cells they land in without it
+  (same logits byte for byte); it holds the copies at a test hook, so each case is decided by order.
 
 ## Updating
 

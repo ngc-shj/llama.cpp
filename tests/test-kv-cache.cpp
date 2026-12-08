@@ -1,7 +1,12 @@
 #include "llama-kv-cache.h"
+#include "llama-io.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <thread>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -174,6 +179,92 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    // a batch that would reuse a cell a background state copy still reads (freed by seq_rm meanwhile) waits until the copy
+    // releases it, from another thread, and takes the cell it takes without a copy; also in a cache that shares the
+    // cells. A sliding-window cache is not read in the background
+    {
+        struct pinning_io : llama_io_write_i {
+            size_t n = 0;
+            bool deferrable = false;
+            std::vector<std::function<void()>> unpins;
+            void write(const void *, size_t size) override { n += size; }
+            void write_tensor(ggml_tensor *, size_t, size_t size) override { n += size; }
+            size_t n_bytes() override { return n; }
+            void set_deferrable(bool value) override { deferrable = value; }
+            bool defers() const override { return deferrable; }
+            void add_unpin(std::function<void()> unpin) override { unpins.push_back(std::move(unpin)); }
+        };
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        llama_kv_cache shared(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, &kv, nullptr, nullptr,
+                [](int32_t il) { return il; });
+        llama_kv_cache swa(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 4, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        llama_seq_id seq_id = 0;
+        std::vector<llama_token>    token(16, 1);
+        std::vector<llama_pos>      pos(16);
+        std::vector<int32_t>        n_seq_id(16, 1);
+        std::vector<llama_seq_id *> seq_ids(16, &seq_id);
+        auto ubatch_at = [&](llama_pos p0, uint32_t n) {
+            std::iota(pos.begin(), pos.begin() + n, p0);
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+            return ubatch;
+        };
+        auto add = [&](llama_pos p0, uint32_t n) {
+            const llama_ubatch ubatch = ubatch_at(p0, n);
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+        };
+
+        // positions 0-7 in cells 0-7, saved by a copy that has not run yet: the cells stay pinned
+        add(0, 8);
+        pinning_io io;
+        kv.state_write(io, 0);
+        GGML_ASSERT(!io.unpins.empty());
+
+        // cells 2-7 freed; the search starts over at cell 0 and reaches cell 2 first
+        GGML_ASSERT(kv.seq_rm(0, 2, -1));
+        const llama_ubatch next = ubatch_at(2, 1);
+        std::atomic<bool> released{false};
+        std::thread copy([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            released = true;
+            for (auto & unpin : io.unpins) {
+                unpin();
+            }
+        });
+        uint32_t head_shared = 0;
+        std::thread sharer([&] { head_shared = shared.find_slot(next, false).head(); });
+        GGML_ASSERT(kv.find_slot(next, false).head() == 2);
+        GGML_ASSERT(released);
+        sharer.join();
+        copy.join();
+        GGML_ASSERT(head_shared == 2);
+
+        pinning_io io_swa;
+        llama_ubatch first = ubatch_at(0, 4);
+        swa.apply_ubatch(swa.find_slot(first, false), first);
+        swa.state_write(io_swa, 0);
+        GGML_ASSERT(io_swa.unpins.empty());
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

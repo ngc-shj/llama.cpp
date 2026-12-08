@@ -5,6 +5,10 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -341,9 +345,13 @@ private:
 
     llama_kv_cells_vec & v_cells;
 
-    // per stream and cell: background state copies reading it, see llama_io_write_i::defers(); find_slot skips such cells
-    mutable std::vector<std::vector<uint8_t>> v_pins;
+    // per stream and cell: background state copies reading it, see llama_io_write_i::defers(); a copy releases its cells
+    // from its own thread when it has read them, and find_slot waits for a cell it would reuse (pins_wait())
+    std::vector<std::unique_ptr<std::atomic<uint8_t>[]>> v_pins;
+    mutable std::mutex              pins_mutex;
+    mutable std::condition_variable pins_cv;
     bool is_pinned(uint32_t strm, uint32_t idx) const;
+    void pins_wait(uint32_t strm, uint32_t idx) const;
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;

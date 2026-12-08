@@ -144,6 +144,14 @@ llama_kv_cache::llama_kv_cache(
         v_cells[s].resize(kv_size);
     }
 
+    // the pins of shared cells are the source cache's
+    if (!other) {
+        v_pins.resize(n_stream);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            v_pins[s].reset(new std::atomic<uint8_t>[kv_size]());
+        }
+    }
+
     // by default, all sequence ids are mapped to the 0th stream
     seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
 
@@ -933,7 +941,12 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 }
 
 bool llama_kv_cache::is_pinned(uint32_t strm, uint32_t idx) const {
-    return strm < v_pins.size() && idx < v_pins[strm].size() && v_pins[strm][idx] > 0;
+    return strm < v_pins.size() && v_pins[strm][idx].load() > 0;
+}
+
+void llama_kv_cache::pins_wait(uint32_t strm, uint32_t idx) const {
+    std::unique_lock<std::mutex> lock(pins_mutex);
+    pins_cv.wait(lock, [&] { return v_pins[strm][idx].load() == 0; });
 }
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
@@ -1117,9 +1130,13 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     }
                 }
 
-                // a background state copy still reads this cell
-                if (can_use && (other ? other : this)->is_pinned(seq_to_stream[seq_id], idx)) {
-                    can_use = false;
+                // a background state copy still reads this cell: wait until it has, as other cells would make the cell
+                // order (and so the order the attention sums in) depend on the copy's timing
+                if (can_use) {
+                    const llama_kv_cache * owner = other ? other : this;
+                    if (owner->is_pinned(seq_to_stream[seq_id], idx)) {
+                        owner->pins_wait(seq_to_stream[seq_id], idx);
+                    }
                 }
 
                 if (can_use) {
@@ -2507,26 +2524,24 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         state_write_meta(io, cr, seq_id);
         io.set_deferrable(true);
         if (io.defers()) {
-            if (v_pins.size() < n_stream) {
-                v_pins.resize(n_stream);
-            }
-            auto & pins = v_pins[s];
-            if (pins.size() < cells.size()) {
-                pins.resize(cells.size(), 0);
-            }
+            GGML_ASSERT(!other && s < v_pins.size());
+            auto * pins = v_pins[s].get();
             for (const auto & [i0, i1] : cr.data) {
                 for (uint32_t i = i0; i < i1; ++i) {
-                    GGML_ASSERT(pins[i] < UINT8_MAX);
-                    pins[i]++;
+                    GGML_ASSERT(pins[i].load() < UINT8_MAX);
+                    pins[i].fetch_add(1);
                 }
             }
+            // may run on the copy's thread
             io.add_unpin([this, s, ranges = cr.data]() {
-                auto & p = v_pins[s];
+                auto * p = v_pins[s].get();
                 for (const auto & [i0, i1] : ranges) {
                     for (uint32_t i = i0; i < i1; ++i) {
-                        p[i]--;
+                        p[i].fetch_sub(1);
                     }
                 }
+                { std::lock_guard<std::mutex> lock(pins_mutex); }
+                pins_cv.notify_all();
             });
         }
         state_write_data(io, cr);

@@ -710,8 +710,15 @@ void llama_context::state_defer(std::function<void()> job, std::vector<std::func
         state_job_join(0);
     }
     auto done = std::make_shared<std::atomic<bool>>(false);
-    state_jobs.push_back({ std::thread([job = std::move(job), done]() { job(); done->store(true); }), 0,
-            g_llama_memory_epoch.load(), state_stage_cur, std::move(unpins), done });
+    // the cells are released as soon as they have been read, from the job's thread: a context that shares them waits
+    // for that, not for this context to join the job
+    state_jobs.push_back({ std::thread([job = std::move(job), unpins = std::move(unpins), done]() {
+                job();
+                for (auto & unpin : unpins) {
+                    unpin();
+                }
+                done->store(true);
+            }), 0, g_llama_memory_epoch.load(), state_stage_cur, done });
     state_stage_cur = -1;
 }
 
@@ -721,9 +728,6 @@ void llama_context::state_job_join(size_t i) const {
     }
     if (state_jobs[i].slot >= 0) {
         state_stage_slots[state_jobs[i].slot].busy = false;
-    }
-    for (auto & unpin : state_jobs[i].unpins) {
-        unpin();
     }
     state_jobs.erase(state_jobs.begin() + i);
 }
