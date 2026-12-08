@@ -2,6 +2,10 @@
 #include "dequantize.h"
 #include "qwen4exp-impl.h"
 
+#ifndef QWEN4_Q6K_WORD
+#define QWEN4_Q6K_WORD 1
+#endif
+
 
 // kernel_mul_mv_q6_K_f32_impl for NR consecutive rows from src0_row0, partial sums per lane
 template <short NR, short NE00>
@@ -52,6 +56,32 @@ static inline void qwen4exp_q6_K_rows(
         }
 
         for (short row = 0; row < NR; ++row) {
+#if QWEN4_Q6K_WORD
+            // four weights per 32-bit word, and the fp operations of the per-byte code written out in the order its
+            // compiled form runs them (measured bitwise against kernel_mul_mv_q6_K_f32): per sum a product, then fmas
+            // over l; then sums[2]*sc[4] and fmas of sums[0], sums[1], sums[3]; then fma(d, ., sumf)
+            {
+                const uint w1 = as_type<uint>(uchar4(*(device const packed_uchar4 *) q1));
+                const uint w2 = as_type<uint>(uchar4(*(device const packed_uchar4 *) q2));
+                const uint wh = as_type<uint>(uchar4(*(device const packed_uchar4 *) qh));
+                const float4 f0 = float4(int4(as_type<uchar4>((w1 & 0x0F0F0F0Fu)        | ((wh & 0x03030303u) << 4))) - 32);
+                const float4 f1 = float4(int4(as_type<uchar4>((w2 & 0x0F0F0F0Fu)        | ((wh & 0x0C0C0C0Cu) << 2))) - 32);
+                const float4 f2 = float4(int4(as_type<uchar4>(((w1 >> 4) & 0x0F0F0F0Fu) |  (wh & 0x30303030u)))       - 32);
+                const float4 f3 = float4(int4(as_type<uchar4>(((w2 >> 4) & 0x0F0F0F0Fu) | ((wh & 0xC0C0C0C0u) >> 2))) - 32);
+                float s0 = yl[0]*f0[0], s1 = yl[1]*f1[0], s2 = yl[2]*f2[0], s3 = yl[3]*f3[0];
+                FOR_UNROLL (short l = 1; l < 4; ++l) {
+                    s0 = fma(yl[4*l + 0], f0[l], s0);
+                    s1 = fma(yl[4*l + 1], f1[l], s1);
+                    s2 = fma(yl[4*l + 2], f2[l], s2);
+                    s3 = fma(yl[4*l + 3], f3[l], s3);
+                }
+                float u = s2*(float) sc[4];
+                u = fma(s0, (float) sc[0], u);
+                u = fma(s1, (float) sc[2], u);
+                u = fma(s3, (float) sc[6], u);
+                sumf[row] = fma((float) dh[0], u, sumf[row]);
+            }
+#else
             float4 sums = {0.f, 0.f, 0.f, 0.f};
 
             FOR_UNROLL (short l = 0; l < 4; ++l) {
@@ -62,6 +92,7 @@ static inline void qwen4exp_q6_K_rows(
             }
 
             sumf[row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] + sums[2] * sc[4] + sums[3] * sc[6]);
+#endif
 
             q1 += nb01;
             q2 += nb01;
@@ -124,6 +155,32 @@ static inline void qwen4exp_q6_K_rows_mt(
         }
 
         for (short row = 0; row < NR; ++row) {
+#if QWEN4_Q6K_WORD
+            // the weights once for every vector, each vector in the fp order of qwen4exp_q6_K_rows
+            const uint w1 = as_type<uint>(uchar4(*(device const packed_uchar4 *) q1));
+            const uint w2 = as_type<uint>(uchar4(*(device const packed_uchar4 *) q2));
+            const uint wh = as_type<uint>(uchar4(*(device const packed_uchar4 *) qh));
+            const float4 f0 = float4(int4(as_type<uchar4>((w1 & 0x0F0F0F0Fu)        | ((wh & 0x03030303u) << 4))) - 32);
+            const float4 f1 = float4(int4(as_type<uchar4>((w2 & 0x0F0F0F0Fu)        | ((wh & 0x0C0C0C0Cu) << 2))) - 32);
+            const float4 f2 = float4(int4(as_type<uchar4>(((w1 >> 4) & 0x0F0F0F0Fu) |  (wh & 0x30303030u)))       - 32);
+            const float4 f3 = float4(int4(as_type<uchar4>(((w2 >> 4) & 0x0F0F0F0Fu) | ((wh & 0xC0C0C0C0u) >> 2))) - 32);
+            const float c0 = sc[0], c2 = sc[2], c4 = sc[4], c6 = sc[6];
+            const float dd = dh[0];
+            FOR_UNROLL (short m = 0; m < MT; ++m) {
+                float s0 = yl[m][0]*f0[0], s1 = yl[m][1]*f1[0], s2 = yl[m][2]*f2[0], s3 = yl[m][3]*f3[0];
+                FOR_UNROLL (short l = 1; l < 4; ++l) {
+                    s0 = fma(yl[m][4*l + 0], f0[l], s0);
+                    s1 = fma(yl[m][4*l + 1], f1[l], s1);
+                    s2 = fma(yl[m][4*l + 2], f2[l], s2);
+                    s3 = fma(yl[m][4*l + 3], f3[l], s3);
+                }
+                float u = s2*c4;
+                u = fma(s0, c0, u);
+                u = fma(s1, c2, u);
+                u = fma(s3, c6, u);
+                sumf[m][row] = fma(dd, u, sumf[m][row]);
+            }
+#else
             FOR_UNROLL (short m = 0; m < MT; ++m) {
                 float4 sums = {0.f, 0.f, 0.f, 0.f};
 
@@ -136,6 +193,7 @@ static inline void qwen4exp_q6_K_rows_mt(
 
                 sumf[m][row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] + sums[2] * sc[4] + sums[3] * sc[6]);
             }
+#endif
 
             q1 += nb01;
             q2 += nb01;
