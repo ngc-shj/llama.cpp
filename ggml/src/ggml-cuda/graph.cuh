@@ -52,6 +52,11 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    // launches of the current capture after the one that captured it
+    int64_t replays = 0;
+    // the next capture is cut into the short chunks of a graph that is not replayed, and the current one was
+    bool capture_short  = false;
+    bool captured_short = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
