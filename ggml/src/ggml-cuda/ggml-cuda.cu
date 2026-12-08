@@ -2752,6 +2752,16 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// the chunk size of a graph captured again before its previous capture was ever replayed (a prefill graph: n_kv grows every
+// ubatch): such a graph is launched once, and the GPU starts on its first chunk while the rest is captured
+static int ggml_cuda_graph_chunk_size_recaptured() {
+    static const int chunk_size = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE_RECAPTURED");
+        return env != nullptr ? atoi(env) : 512;
+    }();
+    return chunk_size;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -2789,7 +2799,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
-    const int         chunk_size = ggml_cuda_graph_chunk_size();
+    const int         chunk_size = graph && graph->capture_short ? ggml_cuda_graph_chunk_size_recaptured() : ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
@@ -3012,6 +3022,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
+            graph->replays = 0;
+            graph->captured_short = graph->capture_short;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -3028,6 +3040,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
+        graph->replays++;
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -3088,6 +3101,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 graph->warmup_complete = true;
                 use_cuda_graph = true;
                 cuda_graph_update_required = properties_changed || graph->instances.empty();
+                // a graph captured again before its last capture was ever replayed (prefill) goes out in short chunks;
+                // once such a capture would be replayed, it is captured again in long ones, which replay with fewer
+                // boundaries
+                graph->capture_short = properties_changed && !graph->instances.empty() && graph->replays == 0;
+                if (!cuda_graph_update_required && graph->captured_short) {
+                    cuda_graph_update_required = true;
+                }
             } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
