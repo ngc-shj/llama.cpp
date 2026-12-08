@@ -2941,3 +2941,63 @@ template [[host_name("kernel_qwen4exp_router")]]         kernel kernel_qwen4exp_
 template [[host_name("kernel_qwen4exp_router_nr1")]]     kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<1, false>;
 template [[host_name("kernel_qwen4exp_router_tok")]]     kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<2, true>;
 template [[host_name("kernel_qwen4exp_router_nr1_tok")]] kernel kernel_qwen4exp_router_t kernel_qwen4exp_router<1, true>;
+
+// the rescore of an MTP draft step: candidate c (a row of the vocabulary subset) maps to its token, whose Q8_0 output
+// row is dotted with the hidden state by simdgroup c, and the best token is written (the GET_ROWS, GET_ROWS, MUL_MAT,
+// ARGMAX, GET_ROWS of the graph; a draft only has to be deterministic). One threadgroup of k simdgroups
+kernel void kernel_qwen4exp_rescore(
+        constant ggml_metal_kargs_qwen4exp_rescore & args,
+        device const int32_t * cand,
+        device const char    * ids,
+        device const char    * w,
+        device const float   * x,
+        device       int32_t * tok,
+        threadgroup  float   * shmem [[threadgroup(0)]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    threadgroup int32_t * vids = (threadgroup int32_t *) (shmem + 32);
+
+    const int32_t vid = *(device const int32_t *) (ids + cand[sgitg]*args.nb_ids);
+
+    device const block_q8_0 * xb = (device const block_q8_0 *) (w + (uint64_t) vid*args.nb_w1);
+
+    constexpr short NQ = 8;
+    const short ix = tiisg/(N_SIMDWIDTH/NQ);
+    const short il = tiisg%(N_SIMDWIDTH/NQ);
+
+    float sumf = 0.0f;
+    for (int ib = ix; ib < args.ne00/QK8_0; ib += N_SIMDWIDTH/4) {
+        device const int8_t * qs = xb[ib].qs + il*NQ;
+        device const float  * y  = x + ib*QK8_0 + il*NQ;
+        float sumq = 0.0f;
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            sumq += qs[i]*y[i];
+        }
+        sumf += sumq*xb[ib].d;
+    }
+    sumf = simd_sum(sumf);
+    if (tiisg == 0) {
+        shmem[sgitg] = sumf;
+        vids[sgitg]  = vid;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0) {
+        return;
+    }
+
+    // the first of the largest, as the argmax kernel picks it
+    float v  = (int) tiisg < args.k ? shmem[tiisg] : -INFINITY;
+    int   ib = (int) tiisg < args.k ? (int) tiisg : 1 << 30;
+    FOR_UNROLL (short m = 16; m > 0; m >>= 1) {
+        const float vo = simd_shuffle_xor(v, m);
+        const int   io = simd_shuffle_xor(ib, m);
+        if (vo > v || (vo == v && io < ib)) {
+            v = vo; ib = io;
+        }
+    }
+    if (tiisg == 0) {
+        tok[0] = vids[ib];
+    }
+}
