@@ -514,6 +514,9 @@ extern "C" {
         // ...may be computed by a kernel that sums or rounds differently from the reference one: faster, not bitwise
         // the same; set by a graph that accepts it (see llama_model::graph_any_order())
         GGML_TENSOR_FLAG_ANY_ORDER       = 256,
+        // ...is not placed over a viewed parent by the allocator, as before upstream made that reuse live (#34030); set by
+        // a graph whose backend fusions are tuned for that placement (see llama_model::graph_keep_view_parents())
+        GGML_TENSOR_FLAG_KEEP_VIEW_PARENTS = 512,
     };
 
     enum ggml_tri_type {

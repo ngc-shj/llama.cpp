@@ -1083,6 +1083,10 @@ struct llama_model {
     // (GGML_TENSOR_FLAG_ANY_ORDER on every node); other archs keep the reference numerics
     virtual bool graph_any_order() const { return false; }
 
+    // whether the graphs of this arch keep the allocation without view-parent reuse
+    // (GGML_TENSOR_FLAG_KEEP_VIEW_PARENTS on every node): their fusions would copy the inputs placed over their outputs
+    virtual bool graph_keep_view_parents() const { return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

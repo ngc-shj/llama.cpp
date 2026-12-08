@@ -3808,6 +3808,11 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             ggml_graph_node(gf, i)->flags |= GGML_TENSOR_FLAG_ANY_ORDER;
         }
     }
+    if (graph_keep_view_parents()) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_graph_node(gf, i)->flags |= GGML_TENSOR_FLAG_KEEP_VIEW_PARENTS;
+        }
+    }
 
     return gf;
 }

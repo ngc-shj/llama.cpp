@@ -634,6 +634,10 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                     continue;
                 }
 
+                if (parent->view_src && (node->flags & GGML_TENSOR_FLAG_KEEP_VIEW_PARENTS)) {
+                    continue;
+                }
+
                 // if the node's data is external, then we cannot re-use it
                 if (!ggml_gallocr_is_own(galloc, parent->view_src ? parent->view_src : parent)) {
                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
