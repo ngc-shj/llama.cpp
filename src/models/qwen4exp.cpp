@@ -803,6 +803,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_build_forward_expand(gf, inp_out_ids);
         }
 
+        // the first id of the next verify: the verify's argmax at row k (in the graph before the passes, so that it does
+        // not split the second pass's fusable groups)
+        ggml_tensor * first = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, tok_ids, 1, n_tokens), k0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, first, 1), ggml_view_1d(ctx0, tok_dev_out, 1, 0)));
+
         pass_out p0 = run_pass(tok_embd, h, k0, 1);
 
         ggml_tensor * next_tok = p0.tok ? ggml_reshape_1d(ctx0, p0.tok, 1) : ggml_argmax(ctx0, p0.logits);
@@ -821,9 +826,6 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         pass_out p1 = run_pass(tok_e2, h2, k1, 1);
         res->t_embd = p1.embd;
 
-        // the first id of the next verify: the verify's argmax at row k
-        ggml_tensor * first = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, tok_ids, 1, n_tokens), k0);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, first, 1), ggml_view_1d(ctx0, tok_dev_out, 1, 0)));
 
         res->t_h_nextn = ggml_concat(ctx0, p0.h_out, p1.h_out, 1);
         cb(res->t_h_nextn, "h_nextn", il);

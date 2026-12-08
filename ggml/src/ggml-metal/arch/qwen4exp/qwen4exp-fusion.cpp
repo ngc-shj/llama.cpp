@@ -327,7 +327,11 @@ static bool ggml_metal_fusion_check_qwen4exp_moe(
     // routed experts: Q6_K gate/up [n_embd, n_ff, n_expert] and down [n_ff, n_embd, n_expert], one token's ids
     const int64_t n_ff   = gate->src[0]->ne[1];
     const int64_t n_used = ids->ne[0];
-    if (gate->src[0]->type != GGML_TYPE_Q6_K || up->src[0]->type != GGML_TYPE_Q6_K || down->src[0]->type != GGML_TYPE_Q6_K ||
+    // (Q8_0 experts: the MTP layer, one token, through the same kernels with Q8_0 rows; QWEN4_MOE_Q8_OFF=1 leaves it unfused)
+    static const bool q8_off = getenv("QWEN4_MOE_Q8_OFF") != nullptr;
+    const ggml_type te = gate->src[0]->type;
+    const bool q8_ok = te == GGML_TYPE_Q8_0 && nt == 1 && !q8_off && ggml_metal_qwen4exp_moe_nr_up() == 1 && ggml_metal_qwen4exp_moe_nr_down() == 2;
+    if (!(te == GGML_TYPE_Q6_K || q8_ok) || up->src[0]->type != te || down->src[0]->type != te ||
             gate->src[0]->ne[0] != n_embd || !ggml_are_same_shape(gate->src[0], up->src[0]) ||
             down->src[0]->ne[0] != n_ff || down->src[0]->ne[1] != n_embd || n_ff != 512 ||
             ids->type != GGML_TYPE_I32 || n_used != 8 ||
@@ -1192,18 +1196,21 @@ static int ggml_metal_op_qwen4exp_moe(ggml_metal_op_t ctx, int idx, int n_fuse) 
                      (uq == 1 || (uq == 2 && (ggml_metal_experiment_step & 1)));
     }
 
+    const bool q8 = gate->src[0]->type == GGML_TYPE_Q8_0;
+
     // EXPERIMENT: QWEN4_MOE_DD=1 reads an expert selected by several tokens once (measured slower: the second read
     // of an expert hits the system cache anyway, and the dedup costs parallelism)
     static const int moe_dd = getenv("QWEN4_MOE_DD") ? atoi(getenv("QWEN4_MOE_DD")) : 0;
-    const bool dd = nt > 1 && moe_dd && !tk_soft;
+    const bool dd = nt > 1 && moe_dd && !tk_soft && !q8;
 
     {
         // EXPERIMENT: QWEN4_MOE_UP_TG=1 stages the routed rows in threadgroup memory (=2 on odd graphs only)
         static const int up_tg = getenv("QWEN4_MOE_UP_TG") ? atoi(getenv("QWEN4_MOE_UP_TG")) : 0;
-        const bool tg = !dd && !tk_soft && ggml_metal_qwen4exp_moe_nr_up() == 1 && (up_tg == 1 || (up_tg == 2 && (ggml_metal_experiment_step & 1)));
+        const bool tg = !dd && !q8 && !tk_soft && ggml_metal_qwen4exp_moe_nr_up() == 1 && (up_tg == 1 || (up_tg == 2 && (ggml_metal_experiment_step & 1)));
 
         auto pipeline = dd ? ggml_metal_library_get_pipeline_qwen4exp_moe_named(lib, "kernel_qwen4exp_moe_up_dd")
                       : tg ? ggml_metal_library_get_pipeline_qwen4exp_moe_named(lib, "kernel_qwen4exp_moe_up_tg")
+                      : q8 ? ggml_metal_library_get_pipeline_qwen4exp_moe_named(lib, "kernel_qwen4exp_moe_up_q8_nr1")
                            : ggml_metal_library_get_pipeline_qwen4exp_moe_up(lib);
         if (tg) {
             pipeline.smem = std::max<size_t>(2*4*(args.n_embd/256)*210, 32*sizeof(float)*N_R0_Q8_0);
@@ -1256,6 +1263,7 @@ static int ggml_metal_op_qwen4exp_moe(ggml_metal_op_t ctx, int idx, int n_fuse) 
 
         auto pipeline = dd ? ggml_metal_library_get_pipeline_qwen4exp_moe_named(lib, "kernel_qwen4exp_moe_down_dd")
                        : v ? ggml_metal_library_get_pipeline_qwen4exp_moe_named(lib, vname)
+                      : q8 ? ggml_metal_library_get_pipeline_qwen4exp_moe_named(lib, "kernel_qwen4exp_moe_down_q8_nr2_e")
                            : ggml_metal_library_get_pipeline_qwen4exp_moe_down(lib);
 
         const int n_tg = dd ? args.n_embd : v ? args.n_embd/down_rb : args.n_embd/ggml_metal_qwen4exp_moe_nr_down();

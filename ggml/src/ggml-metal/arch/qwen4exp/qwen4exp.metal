@@ -146,6 +146,39 @@ static inline void qwen4exp_q6_K_rows_mt(
     }
 }
 
+// one simdgroup per NR consecutive Q8_0 rows of NE00 values from src0_row0, partial sums per lane (the caller reduces
+// them with simd_sum): the routed experts of the MTP layer, whose draft only has to be deterministic
+template <short NR, short NE00>
+static inline void qwen4exp_q8_0_rows_sg(
+        device const char  * src0_row0,
+        uint64_t             nb01,
+        device const float * yy,
+        ushort               tiisg,
+        thread float       * sumf) {
+    constexpr short NQ = 8;
+    constexpr int   nb = NE00/QK8_0;
+
+    const short ix = tiisg/(N_SIMDWIDTH/NQ);
+    const short il = tiisg%(N_SIMDWIDTH/NQ);
+
+    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/4) {
+        float yl[NQ];
+        device const float * y = yy + ib*QK8_0 + il*NQ;
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            yl[i] = y[i];
+        }
+        FOR_UNROLL (short row = 0; row < NR; ++row) {
+            device const block_q8_0 * xb = (device const block_q8_0 *) (src0_row0 + row*nb01) + ib;
+            device const int8_t * qs = xb->qs + il*NQ;
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i]*yl[i];
+            }
+            sumf[row] += sumq*xb->d;
+        }
+    }
+}
+
 // qwen4exp_q6_K_rows over rows staged in threadgroup memory
 template <short NR, short NE00>
 static inline void qwen4exp_q6_K_rows_tg(
@@ -765,7 +798,7 @@ static inline void qwen4exp_moe_up_users(
     }
 }
 
-template <short NR>
+template <short NR, bool Q8 = false>
 static inline void qwen4exp_moe_up_impl(
         constant ggml_metal_kargs_qwen4exp_moe & args,
         device const char * x,
@@ -788,7 +821,7 @@ static inline void qwen4exp_moe_up_impl(
         ushort sgitg) {
     // several tokens with the ids in memory: simdgroup slot (tgpig.y, e) runs the unique expert of that index, for every
     // token that selected it, so an expert is read once per verify instead of once per token
-    if (args.dedup && (int) tgpig.x < args.n_used*args.n_ff/(NR*4)) {
+    if (!Q8 && args.dedup && (int) tgpig.x < args.n_used*args.n_ff/(NR*4)) {
         const int sg = tgpig.x*4 + sgitg;
         const int e  = sg/(args.n_ff/NR);
         const int r0 = (sg%(args.n_ff/NR))*NR;
@@ -906,8 +939,13 @@ static inline void qwen4exp_moe_up_impl(
 
         float g[NR] = { 0.f };
         float u[NR] = { 0.f };
-        qwen4exp_q6_K_rows<NR, 2048>(gate_exps + id*args.nb_gate_e2 + r0*args.nb_gate_e1, args.nb_gate_e1, y, tiisg, g);
-        qwen4exp_q6_K_rows<NR, 2048>(up_exps   + id*args.nb_up_e2   + r0*args.nb_up_e1,   args.nb_up_e1,   y, tiisg, u);
+        if (Q8) {
+            qwen4exp_q8_0_rows_sg<NR, 2048>(gate_exps + id*args.nb_gate_e2 + r0*args.nb_gate_e1, args.nb_gate_e1, y, tiisg, g);
+            qwen4exp_q8_0_rows_sg<NR, 2048>(up_exps   + id*args.nb_up_e2   + r0*args.nb_up_e1,   args.nb_up_e1,   y, tiisg, u);
+        } else {
+            qwen4exp_q6_K_rows<NR, 2048>(gate_exps + id*args.nb_gate_e2 + r0*args.nb_gate_e1, args.nb_gate_e1, y, tiisg, g);
+            qwen4exp_q6_K_rows<NR, 2048>(up_exps   + id*args.nb_up_e2   + r0*args.nb_up_e1,   args.nb_up_e1,   y, tiisg, u);
+        }
 
         FOR_UNROLL (short row = 0; row < NR; ++row) {
             const float x0 = simd_sum(g[row]);
@@ -955,7 +993,7 @@ static inline void qwen4exp_moe_up_impl(
     }
 }
 
-template <short NR>
+template <short NR, bool Q8>
 kernel void kernel_qwen4exp_moe_up(
         constant ggml_metal_kargs_qwen4exp_moe & args,
         device const char * x,
@@ -976,20 +1014,21 @@ kernel void kernel_qwen4exp_moe_up(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    qwen4exp_moe_up_impl<NR>(args, x, ids, gate_exps, up_exps, gate_sh, up_sh, swiglu_exps, swiglu_sh,
+    qwen4exp_moe_up_impl<NR, Q8>(args, x, ids, gate_exps, up_exps, gate_sh, up_sh, swiglu_exps, swiglu_sh,
             w_sgate, inject, sig_out, post_out, logits, wts_out, shmem, tgpig, tiisg, sgitg);
 }
 
-typedef decltype(kernel_qwen4exp_moe_up<2>) kernel_qwen4exp_moe_up_t;
+typedef decltype(kernel_qwen4exp_moe_up<2, false>) kernel_qwen4exp_moe_up_t;
 
-template [[host_name("kernel_qwen4exp_moe_up_nr1")]] kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<1>;
-template [[host_name("kernel_qwen4exp_moe_up_nr2")]] kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<2>;
-template [[host_name("kernel_qwen4exp_moe_up_nr4")]] kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<4>;
+template [[host_name("kernel_qwen4exp_moe_up_nr1")]]    kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<1, false>;
+template [[host_name("kernel_qwen4exp_moe_up_nr2")]]    kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<2, false>;
+template [[host_name("kernel_qwen4exp_moe_up_nr4")]]    kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<4, false>;
+template [[host_name("kernel_qwen4exp_moe_up_q8_nr1")]] kernel kernel_qwen4exp_moe_up_t kernel_qwen4exp_moe_up<1, true>;
 
 // grid: n_embd/N_R0_Q6_K threadgroups of n_used simdgroups, one per selected expert, on N_R0_Q6_K output rows: each
 // simdgroup computes its expert's down rows (and simdgroups 0, 1 the shared down partial sums), then simdgroup 0 forms
 // the weighted sum in expert order, the gated shared output, and DSV4_HC_POST into the n_hc streams
-template <short NR, bool EPRE>
+template <short NR, bool EPRE, bool Q8 = false>
 kernel void kernel_qwen4exp_moe_down(
         constant ggml_metal_kargs_qwen4exp_moe & args,
         device const char * ids,
@@ -1030,8 +1069,13 @@ kernel void kernel_qwen4exp_moe_down(
         const short e = sgitg;
         const int32_t id = ((device const int32_t *) ids)[e];
         float d[NR] = { 0.f };
-        qwen4exp_q6_K_rows<NR, 512>(down_exps + id*args.nb_down_e2 + r0*args.nb_down_e1, args.nb_down_e1,
-                (device const float *) swiglu_exps + e*args.n_ff, tiisg, d);
+        if (Q8) {
+            qwen4exp_q8_0_rows_sg<NR, 512>(down_exps + id*args.nb_down_e2 + r0*args.nb_down_e1, args.nb_down_e1,
+                    (device const float *) swiglu_exps + e*args.n_ff, tiisg, d);
+        } else {
+            qwen4exp_q6_K_rows<NR, 512>(down_exps + id*args.nb_down_e2 + r0*args.nb_down_e1, args.nb_down_e1,
+                    (device const float *) swiglu_exps + e*args.n_ff, tiisg, d);
+        }
         FOR_UNROLL (short row = 0; row < NR; ++row) {
             const float v = simd_sum(d[row]);
             if (tiisg == 0) {
@@ -1123,6 +1167,7 @@ template [[host_name("kernel_qwen4exp_moe_down_nr1")]]   kernel kernel_qwen4exp_
 template [[host_name("kernel_qwen4exp_moe_down_nr2")]]   kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<2, false>;
 template [[host_name("kernel_qwen4exp_moe_down_nr4")]]   kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<4, false>;
 template [[host_name("kernel_qwen4exp_moe_down_nr2_e")]] kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<2, true>;
+template [[host_name("kernel_qwen4exp_moe_down_q8_nr2_e")]] kernel kernel_qwen4exp_moe_down_t kernel_qwen4exp_moe_down<2, true, true>;
 
 // Qwen4 sublayer output: the Q8_0 output projection (kernel_mul_mv_q8_0_f32_impl, N_SG_Q8_0 simdgroups on N_R0_Q8_0
 // rows), then DSV4_HC_POST with the 2*sigmoid(inject) weights computed as the unary sigmoid and scale kernels do
