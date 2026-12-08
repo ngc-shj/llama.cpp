@@ -20,6 +20,9 @@
 #include <vector>
 
 extern "C" LLAMA_API void llama_test_set_state_copy_hook(void (*hook)());
+extern "C" LLAMA_API void llama_test_set_state_stage_fail(bool fail);
+extern "C" LLAMA_API int  llama_test_state_stage_large(const llama_context * ctx);
+extern "C" LLAMA_API size_t llama_test_state_stage_large_used(const llama_context * ctx);
 
 static std::mutex              g_mutex;
 static std::condition_variable g_cv;
@@ -138,10 +141,115 @@ static bool test_dropped_checkpoint(llama_context * ctx) {
     return ok;
 }
 
-// the tokens that follow a save land in the same cells whether or not the save still reads in the background: a cell it
-// pins that a batch would reuse (a sliding-window cell gone out of the window) holds the batch until the copy ends, as
-// other cells would change the order the attention sums in, and with it the logits. The sliding-window cache is a ring
-// with room to spare (window + ubatch), so the pinned cells come up while other cells are still free.
+// a save whose device staging fails (an allocation that fails) reads at once: the same bytes as a synchronous save, and
+// nothing left for the background
+static bool test_stage_failure(llama_context * ctx) {
+    const size_t need = llama_state_seq_get_size_ext(ctx, 0, FLAGS_SYNC);
+    std::vector<uint8_t> ref(need), dst(need);
+    const size_t n_ref = llama_state_seq_get_data_ext(ctx, ref.data(), ref.size(), 0, FLAGS_SYNC);
+
+    llama_test_set_state_stage_fail(true);
+    hold();
+    const size_t n = llama_state_seq_get_data_ext(ctx, dst.data(), dst.size(), 0, FLAGS_ASYNC);
+    // a copy still held would keep the buffer: compare before letting any go
+    const bool same = n == n_ref && std::memcmp(ref.data(), dst.data(), n_ref) == 0;
+    release();
+    llama_state_seq_wait(ctx);
+    llama_test_set_state_stage_fail(false);
+
+    printf("staging fails (%zu bytes): %s -> %s\n", n_ref, same ? "same as a synchronous save" : "DIFFERS", same ? "PASS" : "FAIL");
+    return same;
+}
+
+// saves back to back keep one device staging buffer over 64 MiB, also after smaller saves made more slots: small saves
+// while copies are held, then two large ones while the first is still held
+static bool test_one_large_slot(llama_context * ctx, const llama_vocab * vocab) {
+    std::vector<std::vector<uint8_t>> dst;
+    bool ok = decode_prompt(ctx, vocab, 64);
+    hold();
+    for (size_t i = 0; ok && i < 2; ++i) {
+        dst.emplace_back(llama_state_seq_get_size_ext(ctx, 0, FLAGS_ASYNC));
+        ok = llama_state_seq_get_data_ext(ctx, dst.back().data(), dst.back().size(), 0, FLAGS_ASYNC) > 0;
+    }
+    release();
+    llama_state_seq_wait(ctx);
+
+    int large_max = 0;
+    ok = ok && decode_prompt(ctx, vocab, 1000);
+    hold();
+    std::thread rel = release_later();
+    for (size_t i = 0; ok && i < 2; ++i) {
+        dst.emplace_back(llama_state_seq_get_size_ext(ctx, 0, FLAGS_ASYNC));
+        ok = llama_state_seq_get_data_ext(ctx, dst.back().data(), dst.back().size(), 0, FLAGS_ASYNC) > 0;
+        large_max = std::max(large_max, llama_test_state_stage_large(ctx));
+    }
+    rel.join();
+    llama_state_seq_wait(ctx);
+
+    ok = ok && large_max == 1;
+    printf("staging buffers over 64 MiB after small and large saves: at most %d -> %s\n", large_max, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// with every slot busy, a small save takes the slot of a copy on a small slot, not the large one: a large save of one
+// sequence, then small saves of a short one, all held
+static bool test_small_waits_small(llama_model * model, const llama_vocab * vocab) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 4096;
+    cparams.n_batch   = 1024;
+    cparams.n_ubatch  = 512;
+    cparams.n_seq_max = 2;
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        fprintf(stderr, "failed to create the context\n");
+        return false;
+    }
+    bool ok = decode_prompt(ctx, vocab, 1000);
+    {
+        std::vector<llama_token> tokens = common_tokenize(vocab, "The quick brown fox jumps over the lazy dog.", true, false);
+        llama_batch batch = llama_batch_init((int32_t) tokens.size(), 0, 1);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            batch.token[i]     = tokens[i];
+            batch.pos[i]       = (llama_pos) i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 1;
+            batch.logits[i]    = i + 1 == tokens.size();
+        }
+        batch.n_tokens = (int32_t) tokens.size();
+        ok = ok && llama_decode(ctx, batch) == 0;
+        llama_batch_free(batch);
+    }
+    // the sizes first: asking for one waits for the copies in flight
+    const size_t size_large = llama_state_seq_get_size_ext(ctx, 0, FLAGS_ASYNC);
+    const size_t size_small = llama_state_seq_get_size_ext(ctx, 1, FLAGS_ASYNC);
+    std::vector<std::vector<uint8_t>> dst;
+    auto save = [&](llama_seq_id seq_id) {
+        dst.emplace_back(seq_id == 0 ? size_large : size_small);
+        return llama_state_seq_get_data_ext(ctx, dst.back().data(), dst.back().size(), seq_id, FLAGS_ASYNC) > 0;
+    };
+    hold();
+    std::thread rel = release_later();
+    ok = ok && save(0);
+    const size_t size_large_staged = llama_test_state_stage_large_used(ctx);
+    ok = ok && size_large_staged > (64u << 20);
+    for (int i = 0; ok && i < 3; ++i) {
+        ok = save(1);
+    }
+    // the large slot still holds the large copy, not the last small one
+    const bool large_busy = llama_test_state_stage_large_used(ctx) == size_large_staged;
+    rel.join();
+    llama_state_seq_wait(ctx);
+    llama_free(ctx);
+
+    printf("small save with every slot busy: saves %s, large slot %s -> %s\n", ok ? "made" : "FAILED",
+            large_busy ? "kept for the large copy" : "TAKEN BY A SMALL ONE", ok && large_busy ? "PASS" : "FAIL");
+    return ok && large_busy;
+}
+
+// the tokens that follow a save land in the same cells whether or not the save still reads in the background, as other
+// cells would change the order the attention sums in, and with it the logits. The sliding-window cache is a ring with
+// room to spare (window + ubatch), so the cells the save read come up for reuse while other cells are still free; they
+// are copied on the device when the save is made (a full-attention cell the copy pins would hold the batch instead).
 static bool test_placement_during_save(llama_model * model, const llama_vocab * vocab) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx    = 8192;
@@ -247,8 +355,11 @@ int main(int argc, char ** argv) {
     ok &= decode_prompt(ctx, vocab, n_tokens) && test_failed_save(ctx);
     ok &= decode_prompt(ctx, vocab, n_tokens) && test_clear_during_save(ctx);
     ok &= decode_prompt(ctx, vocab, n_tokens) && test_dropped_checkpoint(ctx);
+    ok &= decode_prompt(ctx, vocab, n_tokens) && test_stage_failure(ctx);
+    ok &= test_one_large_slot(ctx, vocab);
 
     llama_free(ctx);
+    ok &= test_small_waits_small(model, vocab);
     ok &= test_placement_during_save(model, vocab);
     llama_model_free(model);
     llama_backend_free();
