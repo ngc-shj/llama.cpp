@@ -755,9 +755,49 @@ void llama_context::state_wait_hazard() {
     }
 }
 
+#ifdef LLAMA_STATE_TEST_HOOKS
+// a test makes the device staging fail, as a failed allocation would, see tests/test-state-lifetime.cpp
+static bool g_state_stage_fail = false;
+
+extern "C" LLAMA_API void llama_test_set_state_stage_fail(bool fail) {
+    g_state_stage_fail = fail;
+}
+
+// the device staging buffers over 64 MiB of a context, and the bytes staged in that buffer by the job still reading it
+extern "C" LLAMA_API int llama_test_state_stage_large(const llama_context * ctx) {
+    return ctx->state_stage_large();
+}
+
+extern "C" LLAMA_API size_t llama_test_state_stage_large_used(const llama_context * ctx) {
+    return ctx->state_stage_large_used();
+}
+#endif
+
+size_t llama_context::state_stage_large_used() const {
+    for (const auto & sl : state_stage_slots) {
+        if (sl.buf && ggml_backend_buffer_get_size(sl.buf.get()) > (64u << 20)) {
+            return sl.busy ? sl.used : 0;
+        }
+    }
+    return 0;
+}
+
+int llama_context::state_stage_large() const {
+    int n = 0;
+    for (const auto & sl : state_stage_slots) {
+        n += sl.buf && ggml_backend_buffer_get_size(sl.buf.get()) > (64u << 20);
+    }
+    return n;
+}
+
 bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std::vector<size_t> & offsets, const std::vector<size_t> & sizes) {
     state_stage_cur = -1;
     state_reap();
+#ifdef LLAMA_STATE_TEST_HOOKS
+    if (g_state_stage_fail) {
+        return false;
+    }
+#endif
     if (tensors.empty()) {
         return false;
     }
@@ -777,25 +817,63 @@ bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std:
     if (backend == nullptr) {
         return false;
     }
-    // a free slot, or the oldest job's once it finishes
+    // copies over 64 MiB (the sliding-window cells of a checkpoint are 164 MiB on some models) go to the one slot that
+    // large, after the job that reads it, so saves back to back keep one such buffer; smaller ones to a free slot that
+    // holds them, any free slot but that one, a new one (up to three), or the slot of the oldest job once it finishes
+    const size_t large_min = 64u << 20;
+    const auto   is_large  = [&](const state_stage_slot & sl) {
+        return sl.buf && ggml_backend_buffer_get_size(sl.buf.get()) > large_min;
+    };
+    const auto   fits      = [&](const state_stage_slot & sl) {
+        return sl.buf && ggml_backend_buffer_get_type(sl.buf.get()) == buft && ggml_backend_buffer_get_size(sl.buf.get()) >= total;
+    };
     int k = -1;
+    int k_large = -1;
     for (size_t s = 0; s < state_stage_slots.size(); ++s) {
-        if (!state_stage_slots[s].busy) {
-            k = (int) s;
-            break;
+        if (is_large(state_stage_slots[s])) {
+            k_large = (int) s;
         }
+    }
+    if (total > large_min && k_large >= 0) {
+        for (size_t i = 0; i < state_jobs.size(); ) {
+            if (state_jobs[i].slot == k_large) {
+                state_job_join(i);
+            } else {
+                ++i;
+            }
+        }
+        k = k_large;
+    }
+    int k_free = -1;
+    for (size_t s = 0; k < 0 && s < state_stage_slots.size(); ++s) {
+        if (state_stage_slots[s].busy || (total <= large_min && (int) s == k_large)) {
+            continue;
+        }
+        if (fits(state_stage_slots[s])) {
+            k = (int) s;
+        } else if (k_free < 0) {
+            k_free = (int) s;
+        }
+    }
+    if (k < 0) {
+        k = k_free;
     }
     if (k < 0 && state_stage_slots.size() < 3) {
         state_stage_slots.emplace_back();
         k = (int) state_stage_slots.size() - 1;
     }
-    while (k < 0 && !state_jobs.empty()) {
-        const int slot = state_jobs[0].slot;
-        state_job_join(0);
-        k = slot;
-    }
+    // the oldest job that frees a slot (a small copy: a small slot, not the large one); without one the reads are done
+    // at once by the caller
     if (k < 0) {
-        return false;
+        size_t i = 0;
+        while (i < state_jobs.size() && (state_jobs[i].slot < 0 || (total <= large_min && state_jobs[i].slot == k_large))) {
+            ++i;
+        }
+        if (i == state_jobs.size()) {
+            return false;
+        }
+        k = state_jobs[i].slot;
+        state_job_join(i);
     }
     auto & sl = state_stage_slots[k];
     if (!sl.buf || ggml_backend_buffer_get_type(sl.buf.get()) != buft || ggml_backend_buffer_get_size(sl.buf.get()) < total) {
@@ -836,6 +914,7 @@ bool llama_context::state_stage(std::vector<const ggml_tensor *> & tensors, std:
     }
     ggml_backend_event_record(sl.ev.get(), backend);
     sl.busy = true;
+    sl.used = total;
     state_stage_cur = k;
     return true;
 }

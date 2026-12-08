@@ -2522,7 +2522,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
-        io.set_deferrable(true);
+        // the cells of a sliding window are reused once the window has moved past them, which the next batches may do
+        // while a background copy still reads them: they are copied on the device behind the queued work instead, so
+        // no batch waits for the copy or goes to other cells (see find_slot())
+        io.set_deferrable(swa_type == LLAMA_SWA_TYPE_NONE);
         if (io.defers()) {
             GGML_ASSERT(!other && s < v_pins.size());
             auto * pins = v_pins[s].get();
