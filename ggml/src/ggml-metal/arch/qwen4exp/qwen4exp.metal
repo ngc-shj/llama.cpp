@@ -1585,6 +1585,327 @@ typedef decltype(kernel_qwen4exp_gdn_gated_impl<false>) kernel_qwen4exp_gdn_gate
 template [[host_name("kernel_qwen4exp_gdn_gated")]]     kernel kernel_qwen4exp_gdn_gated_t kernel_qwen4exp_gdn_gated_impl<false>;
 template [[host_name("kernel_qwen4exp_gdn_gated_rep")]] kernel kernel_qwen4exp_gdn_gated_t kernel_qwen4exp_gdn_gated_impl<true>;
 
+template<short NT>
+kernel void kernel_qwen4exp_gdn_conv_gated_impl(
+        constant ggml_metal_kargs_gated_delta_net        & args,
+        constant ggml_metal_kargs_qwen4exp_gdn_out_gate  & args_og,
+        device const char * hist,
+        device const int32_t * win,
+        device const char * xnew,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * state_out,
+        device const char * pk,
+        device const char * pv,
+        device const char * pgb,
+        device const char * n_rep,
+        device const char * w,
+        device const char * z,
+        device       char * dst,
+        constant ggml_metal_kargs_qwen4exp_gdn_store & args_st,
+        device const char * conv_w,
+        device       char * hist_out,
+        device const char * st_g,
+        device const char * st_b,
+        device       char * pend_k,
+        device       char * pend_v,
+        device       char * pend_g,
+        device       char * pend_b,
+        device atomic_uint * cnt,
+        constant ggml_metal_kargs_qwen4exp_gdn_conv_in & cargs,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short S_v = 128;
+    constexpr short NSG = 4;
+    constexpr short NR  = 4; // rows per simdgroup
+
+    const uint tx  = tiisg;
+    const uint i21 = tgpig.x; // head
+
+    const uint i01 = i21 % args.ne01;
+    const uint i11 = i21 % args.ne11;
+
+    const float scale = 1.0f / sqrt((float)FC_qwen4exp_gdn_gated_ne20);
+
+    // the short conv of the q, k and v heads this head reads, as kernel_qwen4exp_gdn_conv_hist computes them (one
+    // simdgroup per 128 channels, 4 per lane), into threadgroup memory instead of the device
+    threadgroup float * qs = shmem_f32 + 4*S_v + 8;
+    threadgroup float * ks = qs + NT*S_v;
+    threadgroup float * vs = ks + NT*S_v;
+    threadgroup uint  * conv_last = (threadgroup uint *) (vs + NT*S_v);
+
+    float keep[4][3 + NT];
+    if (sgitg < 3) {
+        const int h  = sgitg == 0 ? (int) i01 : sgitg == 1 ? cargs.n_qk + (int) i11 : 2*cargs.n_qk + (int) i21;
+        const int c0 = h*128 + 4*tiisg;
+
+        const int w0 = win[0], w1 = win[1], w2 = win[2];
+
+        float4 vc[NT];
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            const int c = c0 + j;
+            thread float * tap = keep[j];
+            tap[0] = *(device const float *) (hist + w0*cargs.nb_h1 + c*sizeof(float));
+            tap[1] = *(device const float *) (hist + w1*cargs.nb_h1 + c*sizeof(float));
+            tap[2] = *(device const float *) (hist + w2*cargs.nb_h1 + c*sizeof(float));
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                tap[3 + t] = *(device const float *) (xnew + t*cargs.nb_x1 + c*sizeof(float));
+            }
+
+            // the v channels are this head's only: their history is stored here, after its taps are read
+            if (sgitg == 2) {
+                for (int kk = 0; kk < cargs.n_dst; ++kk) {
+                    *(device float *) (hist_out + kk*cargs.nb_hd1 + c*sizeof(float)) = tap[3 + NT - cargs.n_dst + kk];
+                }
+            }
+
+            const float4 w = *(device const float4 *) (conv_w + c*cargs.nb_w1);
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                float sumf = 0.0f;
+                sumf += dot(float4(tap[t], tap[t + 1], tap[t + 2], tap[t + 3]), w);
+                vc[t][j] = sumf/(1.0f + exp(-sumf));
+            }
+        }
+
+        if (sgitg == 2) {
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                ((threadgroup float4 *) (vs + t*S_v))[tiisg] = vc[t];
+            }
+        } else {
+            const bool is_q = sgitg == 0;
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                float sumf = 0.0f;
+                sumf += dot(vc[t], vc[t]);
+                sumf = simd_sum(sumf);
+
+                // the threadgroup reduction of the one-simdgroup kernel: lane 0's sum and zeros
+                sumf = simd_sum(tiisg == 0 ? sumf : 0.0f);
+
+                const float mean  = sumf/128;
+                const float scale_n = 1.0f/sqrt(mean + cargs.eps);
+
+                ((threadgroup float4 *) ((is_q ? qs : ks) + t*S_v))[tiisg] = (vc[t]*scale_n)*(is_q ? cargs.scale_q : cargs.scale_k);
+            }
+        }
+    }
+
+    // the q and k channels are shared with the other value heads of the key head: their history is stored by the last
+    // of those threadgroups, once all have read their taps
+    threadgroup_barrier(mem_flags::mem_device);
+    if (sgitg == 0 && tiisg == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const bool last = atomic_fetch_add_explicit(cnt + 128 + i11, 1u, memory_order_relaxed) == (uint) args_st.n_share - 1;
+        if (last) {
+            atomic_store_explicit(cnt + 128 + i11, 0u, memory_order_relaxed);
+        }
+        conv_last[0] = last;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (conv_last[0] && sgitg < 2) {
+        const int h  = sgitg == 0 ? (int) i01 : cargs.n_qk + (int) i11;
+        const int c0 = h*128 + 4*tiisg;
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            for (int kk = 0; kk < cargs.n_dst; ++kk) {
+                *(device float *) (hist_out + kk*cargs.nb_hd1 + (c0 + j)*sizeof(float)) = keep[j][3 + NT - cargs.n_dst + kk];
+            }
+        }
+    }
+
+    float ls[NR][NSG];
+
+    FOR_UNROLL (short r = 0; r < NR; r++) {
+        const uint i20 = sgitg*NR + r;
+        device const float * s_ptr = (device const float *) (s) + i21*S_v*S_v + i20*S_v;
+        FOR_UNROLL (short j = 0; j < NSG; j++) {
+            ls[r][j] = s_ptr[tx*NSG + j];
+        }
+    }
+
+    threadgroup const float * q_ptr = qs;
+    threadgroup const float * k_ptr = ks;
+    threadgroup const float * v_ptr = vs;
+
+    device const float * b_ptr = (device const float *) (b) + i21;
+    device const float * g_ptr = (device const float *) (g) + i21;
+
+    {
+        const int n_r = ((device const int32_t *) n_rep)[0];
+
+        device const char * pk_ptr  = pk  + i11*args.nb61;
+        device const char * pv_ptr  = pv  + i21*args.nb71;
+        device const char * pgb_ptr = pgb + i21*args.nb81;
+
+        for (int t = 0; t < n_r; t++) {
+            device const float * k_t = (device const float *) (pk_ptr  + t*args.nb62);
+            device const float * g_t = (device const float *) (pgb_ptr + t*args.nb82);
+
+            const float beta_t = *(device const float *) (pgb_ptr + (args.n_pend + t)*args.nb82);
+            const float g_exp  = exp(g_t[0]);
+
+            FOR_UNROLL (short r = 0; r < NR; r++) {
+                const float v_t = ((device const float *) (pv_ptr + t*args.nb72))[sgitg*NR + r];
+
+                float s_k = 0.0f;
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[r][j] *= g_exp;
+
+                    s_k += ls[r][j]*k_t[is];
+                }
+
+                s_k = simd_sum(s_k);
+
+                const float d = (v_t - s_k)*beta_t;
+
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[r][j] += k_t[is]*d;
+                }
+            }
+        }
+
+        if (args.keep) {
+            FOR_UNROLL (short r = 0; r < NR; r++) {
+                device float * dst_state = (device float *) state_out + i21*S_v*S_v + (sgitg*NR + r)*S_v;
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    dst_state[tx*NSG + j] = ls[r][j];
+                }
+            }
+        }
+
+        // the inputs of the new tokens become the pending rows, over the rows just replayed: the v, gate and beta rows
+        // of this head once every thread here has read them, the k rows of the shared key head by the last of the
+        // threadgroups that read them
+        threadgroup_barrier(mem_flags::mem_device);
+
+        const int tid = sgitg*32 + tiisg;
+        for (int t = 0; t < args_st.n_st; t++) {
+            for (int e = tid; e < args_st.ne0[1]; e += 1024) {
+                ((device float *) (pend_v + i21*args_st.d_nb1[1] + t*args_st.d_nb2[1]))[e] =
+                    vs[t*S_v + e];
+            }
+            if (tid < args_st.ne0[2]) {
+                ((device float *) (pend_g + i21*args_st.d_nb1[2] + t*args_st.d_nb2[2]))[tid] =
+                    ((device const float *) (st_g + i21*args_st.s_nb1[2] + t*args_st.s_nb2[2]))[tid];
+            }
+            if (tid < args_st.ne0[3]) {
+                ((device float *) (pend_b + i21*args_st.d_nb1[3] + t*args_st.d_nb2[3]))[tid] =
+                    ((device const float *) (st_b + i21*args_st.s_nb1[3] + t*args_st.s_nb2[3]))[tid];
+            }
+        }
+
+        threadgroup uint * is_last = (threadgroup uint *) (shmem_f32 + 4*S_v);
+        if (tid == 0) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            const bool last = atomic_fetch_add_explicit(cnt + i11, 1u, memory_order_relaxed) == (uint) args_st.n_share - 1;
+            if (last) {
+                atomic_store_explicit(cnt + i11, 0u, memory_order_relaxed);
+            }
+            is_last[0] = last;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_last[0]) {
+            for (int t = 0; t < args_st.n_st; t++) {
+                for (int e = tid; e < args_st.ne0[0]; e += 1024) {
+                    ((device float *) (pend_k + i11*args_st.d_nb1[0] + t*args_st.d_nb2[0]))[e] =
+                        ks[t*S_v + e];
+                }
+            }
+        }
+    }
+
+    for (short t = 0; t < args.ne22; t++) {
+        const float g_exp = exp(g_ptr[0]);
+
+        FOR_UNROLL (short r = 0; r < NR; r++) {
+            const uint i20 = sgitg*NR + r;
+
+            float s_k = 0.0f;
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                ls[r][j] *= g_exp;
+
+                s_k += ls[r][j]*k_ptr[is];
+            }
+
+            s_k = simd_sum(s_k);
+
+            const float d = (v_ptr[i20] - s_k)*b_ptr[0];
+
+            float y = 0.0f;
+
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                ls[r][j] += k_ptr[is]*d;
+
+                y += ls[r][j]*q_ptr[is];
+            }
+
+            y = simd_sum(y);
+
+            if (tx == 0) {
+                shmem_f32[t*S_v + i20] = y*scale;
+            }
+        }
+
+        q_ptr += S_v;
+        k_ptr += S_v;
+        v_ptr += S_v;
+
+        b_ptr += args.ne21;
+        g_ptr += args.ne21;
+    }
+
+    if (!args.keep) {
+        FOR_UNROLL (short r = 0; r < NR; r++) {
+            device float * dst_state = (device float *) state_out + i21*S_v*S_v + (sgitg*NR + r)*S_v;
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                dst_state[tx*NSG + j] = ls[r][j];
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg >= args.ne22) {
+        return;
+    }
+
+    // the output gate of token sgitg in the code of kernel_qwen4exp_gdn_out_gate (fast math rounds other forms
+    // differently), with the x row in threadgroup memory and ntg.x = 32
+    threadgroup const float4 * x4 = (threadgroup const float4 *) (shmem_f32 + sgitg*S_v);
+    device const float4 * w4 = (device const float4 *) w;
+    device const float4 * z4 = (device const float4 *) (z + i21*args_og.nb_z1 + sgitg*args_og.nb_z2);
+    device       float4 * d4 = (device       float4 *) (dst + i21*args_og.nb_d1 + sgitg*args_og.nb_d2);
+
+    const int ne00_t = args_og.ne00/4;
+
+    float sumf = 0.0f;
+    for (int i00 = tiisg; i00 < ne00_t; i00 += 32) {
+        sumf += dot(x4[i00], x4[i00]);
+    }
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args_og.ne00;
+    const float scale_n = 1.0f/sqrt(mean + args_og.eps);
+
+    for (int i00 = tiisg; i00 < ne00_t; i00 += 32) {
+        const float4 y  = (x4[i00]*scale_n)*w4[i00];
+        const float4 zv = z4[i00];
+        const float4 sg = 1 / (1 + exp(-zv));
+        d4[i00] = y*sg;
+    }
+}
+
+typedef decltype(kernel_qwen4exp_gdn_conv_gated_impl<3>) kernel_qwen4exp_gdn_conv_gated_t;
+
+template [[host_name("kernel_qwen4exp_gdn_conv_gated_nt2")]] kernel kernel_qwen4exp_gdn_conv_gated_t kernel_qwen4exp_gdn_conv_gated_impl<2>;
+template [[host_name("kernel_qwen4exp_gdn_conv_gated_nt3")]] kernel kernel_qwen4exp_gdn_conv_gated_t kernel_qwen4exp_gdn_conv_gated_impl<3>;
+template [[host_name("kernel_qwen4exp_gdn_conv_gated_nt4")]] kernel kernel_qwen4exp_gdn_conv_gated_t kernel_qwen4exp_gdn_conv_gated_impl<4>;
+
 // Qwen4 gated delta net input of one token: the short conv over [state ; x] (kernel_ssm_conv_f32_f32_4 + silu), the
 // conv state shift into the cache, and the RMS norm + scale of the q and k heads (kernel_rms_norm_fuse_impl<float4>
 // with 32 threads per 128-wide head, FC_norm_use_scale). One simdgroup per 128 channels, 4 channels per thread.

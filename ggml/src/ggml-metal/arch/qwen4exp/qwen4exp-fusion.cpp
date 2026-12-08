@@ -1584,11 +1584,71 @@ static int ggml_metal_op_qwen4exp_gdn_out_gate(ggml_metal_op_t ctx, int idx, int
 }
 
 // ggml_metal_fusion_check_qwen4exp_gdn_gated in one kernel
+static bool ggml_metal_fusion_check_qwen4exp_gdn_conv_hist(
+        const ggml_metal_fusion * fusion, const ggml_tensor * const * nodes, const ggml_cgraph * gf, const int * node_idxs,
+        int idx, ggml_metal_fusion_mode mode);
+
+// the replay conv of ggml_metal_fusion_check_qwen4exp_gdn_conv_hist, then ggml_metal_fusion_check_qwen4exp_gdn_gated_rep
+// on its q, k and v: the conv runs in the gated delta net kernel, for the heads each threadgroup reads
+static bool ggml_metal_fusion_check_qwen4exp_gdn_conv_gated(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    // GGML_QWEN4_GDN_CONV_GATED_OFF=1 off, =2 on odd graph computes only
+    static const int off = getenv("GGML_QWEN4_GDN_CONV_GATED_OFF") ? atoi(getenv("GGML_QWEN4_GDN_CONV_GATED_OFF")) : 0;
+    if (off == 1 || (off == 2 && !(ggml_metal_experiment_step & 1))) {
+        return false;
+    }
+    if (!ggml_metal_fusion_check_qwen4exp_gdn_conv_hist(fusion, nodes, gf, node_idxs, idx, mode) ||
+        !ggml_metal_fusion_check_qwen4exp_gdn_gated_rep(fusion, nodes + 10, gf, node_idxs, idx + 10, mode)) {
+        return false;
+    }
+
+    const ggml_tensor * act = nodes[5], * sq = nodes[7], * sk = nodes[9], * gdn = nodes[10];
+    const ggml_tensor * q = gdn->src[0], * k = gdn->src[1], * v = gdn->src[2];
+    const int64_t n_qk = sq->ne[1], nt = sq->ne[2];
+    // q, k: the scaled normed heads [128, n_qk, nt]; v: the channels after them in the conv output
+    if (q->data != sq->data || k->data != sk->data || q->ne[1] != n_qk || k->ne[1] != n_qk || q->ne[2] != nt ||
+            q->nb[1] != 512 || q->nb[2] != 512*n_qk || k->nb[1] != 512 || k->nb[2] != 512*n_qk ||
+            v->data != (char *) act->data + 2*128*n_qk*sizeof(float) || v->nb[1] != 512 || v->nb[2] != act->nb[1] ||
+            v->ne[1] != gdn->src[3]->ne[1] || act->ne[0] != 2*128*n_qk + 128*v->ne[1] || n_qk > 64 ||
+            nodes[12]->src[0]->data != sk->data || nodes[13]->src[0]->data != v->data) {
+        return false;
+    }
+
+    const int hi = node_idxs[idx + 19];
+    for (int j = 0; j < 10; ++j) {
+        if (!ggml_metal_fusion_uses_confined(gf, node_idxs[idx + j], hi, nodes, 20)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int ggml_metal_op_qwen4exp_gdn_gated(ggml_metal_op_t ctx, int idx, int n_fuse) {
-    GGML_ASSERT(n_fuse == 6 || n_fuse == 10);
+    GGML_ASSERT(n_fuse == 6 || n_fuse == 10 || n_fuse == 20);
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
+
+    // 20: the conv of ggml_metal_fusion_check_qwen4exp_gdn_conv_hist in front, computed by the same kernel
+    const ggml_tensor * cv_win = nullptr, * cv_cat = nullptr, * cv_cpy = nullptr, * cv_conv = nullptr, * cv_nq = nullptr,
+                      * cv_sq = nullptr, * cv_sk = nullptr;
+    const int n_total = n_fuse;
+    if (n_fuse == 20) {
+        cv_win  = ctx->node(idx + 0);
+        cv_cat  = ctx->node(idx + 1);
+        cv_cpy  = ctx->node(idx + 2);
+        cv_conv = ctx->node(idx + 4);
+        cv_nq   = ctx->node(idx + 6);
+        cv_sq   = ctx->node(idx + 7);
+        cv_sk   = ctx->node(idx + 9);
+        idx    += 10;
+        n_fuse -= 10;
+    }
 
     const int n_store = n_fuse - 6;
 
@@ -1681,15 +1741,29 @@ static int ggml_metal_op_qwen4exp_gdn_gated(ggml_metal_op_t ctx, int idx, int n_
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_qwen4exp_gdn_gated(lib, pk != nullptr);
+    if (cv_win) {
+        char name[64];
+        snprintf(name, sizeof(name), "kernel_qwen4exp_gdn_conv_gated_nt%d", (int) ne22);
+        const char * base = name;
+        char pname[96];
+        snprintf(pname, sizeof(pname), "%s_ne20=128", base);
+        pipeline = ggml_metal_library_get_pipeline(lib, pname);
+        if (!pipeline.pipeline) {
+            ggml_metal_cv_t cvv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cvv, 128, FC_GATED_DELTA_NET + 0);
+            pipeline = ggml_metal_library_compile_pipeline(lib, base, pname, cvv);
+            ggml_metal_cv_free(cvv);
+        }
+    }
     GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 1024);
 
     int ida = 0;
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args,    sizeof(args),               ida++);
     ggml_metal_encoder_set_bytes   (enc, &args_og, sizeof(args_og),            ida++);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cv_win ? cv_win->src[0] : op->src[0]), ida++); // q | conv history
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cv_win ? cv_win->src[1] : op->src[1]), ida++); // k | its window
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cv_win ? cv_cat->src[1] : op->src[2]), ida++); // v | new inputs
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
@@ -1715,7 +1789,10 @@ static int ggml_metal_op_qwen4exp_gdn_gated(ggml_metal_op_t ctx, int idx, int n_
     }
     ggml_metal_encoder_set_bytes(enc, &args_st, sizeof(args_st), ida++);
     for (int i = 0; i < 4; ++i) {
-        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(n_store ? ctx->node(idx + 2 + i)->src[0] : op->src[0]), ida++);
+        // with the conv: the conv weights and the new history in place of the k and v sources (read from threadgroup memory)
+        const ggml_tensor * t = cv_win && i == 0 ? cv_conv->src[1] : cv_win && i == 1 ? cv_cpy->src[1] :
+                                n_store ? ctx->node(idx + 2 + i)->src[0] : op->src[0];
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(t), ida++);
     }
     for (int i = 0; i < 4; ++i) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(n_store ? ctx->node(idx + 2 + i)->src[1] : out), ida++);
@@ -1725,11 +1802,29 @@ static int ggml_metal_op_qwen4exp_gdn_gated(ggml_metal_op_t ctx, int idx, int n_
     cnt.offs += 64*sizeof(uint32_t);
     ggml_metal_encoder_set_buffer(enc, cnt, ida++);
 
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, (4*128 + 4)*sizeof(float), 0);
+    if (cv_win) {
+        float eps;
+        memcpy(&eps, cv_nq->op_params, sizeof(float));
+        ggml_metal_kargs_qwen4exp_gdn_conv_in cargs = {
+            /*.n_qk    =*/ (int32_t) cv_nq->src[0]->ne[1],
+            /*.n_dst   =*/ (int32_t) cv_cpy->src[0]->ne[1],
+            /*.nb_h1   =*/ cv_win->src[0]->nb[1],
+            /*.nb_hd1  =*/ cv_cpy->src[1]->nb[1],
+            /*.nb_x1   =*/ cv_cat->src[1]->nb[1],
+            /*.nb_w1   =*/ cv_conv->src[1]->nb[1],
+            /*.eps     =*/ eps,
+            /*.scale_q =*/ ggml_get_op_params_f32(cv_sq, 0),
+            /*.scale_k =*/ ggml_get_op_params_f32(cv_sk, 0),
+        };
+        ggml_metal_encoder_set_bytes(enc, &cargs, sizeof(cargs), ida++);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, (4*128 + 8 + 3*ne22*128 + 4)*sizeof(float), 0);
+    } else {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, (4*128 + 4)*sizeof(float), 0);
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne21, 1, 1, 32, 32, 1);
 
-    return n_fuse;
+    return n_total;
 }
 
 // ggml_metal_fusion_check_qwen4exp_gdn_conv in one kernel
@@ -2389,6 +2484,13 @@ static const std::vector<ggml_op> ops_qwen4exp_attn_gate = {
     GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL
 };
 
+static const std::vector<ggml_op> ops_qwen4exp_gdn_conv_gated = {
+    GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+    GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE,
+    GGML_OP_GATED_DELTA_NET, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY,
+    GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL
+};
+
 static const std::vector<ggml_op> ops_qwen4exp_rescore = {
     GGML_OP_GET_ROWS, GGML_OP_GET_ROWS, GGML_OP_MUL_MAT, GGML_OP_ARGMAX, GGML_OP_GET_ROWS
 };
@@ -2421,6 +2523,7 @@ static const std::vector<ggml_op> ops_qwen4exp_hc_mix = {
 
 // the decode of one token; the fused kernels read sources of early nodes after later nodes of the group would have run
 void ggml_metal_arch_register_qwen4exp(); void ggml_metal_arch_register_qwen4exp() {
+    ggml_metal_register_fusion({ ops_qwen4exp_gdn_conv_gated, {},     ggml_metal_fusion_check_qwen4exp_gdn_conv_gated, ggml_metal_op_qwen4exp_gdn_gated, true });
     ggml_metal_register_fusion({ ops_qwen4exp_rescore,     {},        ggml_metal_fusion_check_qwen4exp_rescore,     ggml_metal_op_qwen4exp_rescore,     true });
     ggml_metal_register_fusion({ ops_qwen4exp_post_hc_mix_inj, {2, 4, 6}, ggml_metal_fusion_check_qwen4exp_post_hc_mix_inj, ggml_metal_op_qwen4exp_post_hc_mix, true });
     ggml_metal_register_fusion({ ops_qwen4exp_post_hc_mix,  {0, 2, 4}, ggml_metal_fusion_check_qwen4exp_post_hc_mix,  ggml_metal_op_qwen4exp_post_hc_mix,  true });
