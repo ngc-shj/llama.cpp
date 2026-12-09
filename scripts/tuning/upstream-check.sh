@@ -32,5 +32,6 @@ for M in $CHECK_MODELS; do
 done
 tuning_gate > /dev/null
 LD_LIBRARY_PATH=$COMMON_BIN "$COMMON_BIN/test-backend-ops" -o FLASH_ATTN_EXT > "$tmp/tbo.log" 2>&1
-echo "test-backend-ops FLASH_ATTN_EXT rc=$? $(grep -E 'tests passed' "$tmp/tbo.log" | tail -1)"
+# one line per backend: the last one can be a backend that runs none of the tests (BLAS on macOS: 0/0)
+echo "test-backend-ops FLASH_ATTN_EXT rc=$? $(grep -E '^Backend [0-9]|tests passed|backends passed' "$tmp/tbo.log" | sed -E 's/^ +//' | tr '\n' ' ')"
 rm -rf "$tmp"
