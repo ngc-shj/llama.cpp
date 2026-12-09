@@ -1011,8 +1011,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
+    // a product with few output tiles (a narrow projection, or a short batch) leaves most of the GPU idle with 128-row
+    // src1 tiles: under 128 threadgroups it takes 32-row ones, which sum each output in the same order
+    // (GGML_METAL_MM_N32=0 keeps the 128-row tiles)
+    static const bool mm_n32_on = getenv("GGML_METAL_MM_N32") == nullptr || atoi(getenv("GGML_METAL_MM_N32")) != 0;
+    const int64_t n_tg_wide = ((op->ne[0] + NRA - 1)/NRA) * ((op->ne[1] + NRB - 1)/NRB) * op->ne[2] * op->ne[3];
+    const bool n32 = mm_n32_on && has_tensor && !prec_f32 && tsrc1 == GGML_TYPE_F32 && n_tg_wide < 128;
+    const int  nrb = n32 ? NRB/N_MM_BLOCK_X : NRB;
+
     const bool bc_out = has_tensor
-        ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
+        ? (op->ne[0] % NRA != 0 || op->ne[1] % nrb != 0)
         : (op->ne[0] % 64  != 0 || op->ne[1] % 32  != 0);
 
     GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
@@ -1028,7 +1036,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         (tsrc0 == GGML_TYPE_F16 || (tsrc0 == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
         (op->src[0]->nb[1] % 16 == 0) && ((uintptr_t) op->src[0]->data % 16 == 0);
 
-    const char * infix = direct ? "_tensor_direct" : (use_tensor ? "_tensor" : "");
+    const char * infix = direct ? (n32 ? "_tensor_n32_direct" : "_tensor_direct") : (use_tensor ? (n32 ? "_tensor_n32" : "_tensor") : "");
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -1052,7 +1060,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     if (use_tensor) {
         res.nr0 = NRA;
-        res.nr1 = NRB;
+        res.nr1 = nrb;
 
         const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
         res.smem = direct ? 0 : smem_a;
