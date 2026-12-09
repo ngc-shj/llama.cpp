@@ -3,6 +3,9 @@
 #include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
+#include <initializer_list>
+#include <vector>
+
 static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
@@ -37,10 +40,6 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
-
-#include <initializer_list>
-#include <vector>
-
 // A model-specific fusion: if the subgraph at node i is one it handles, it computes it and returns the number of nodes
 // to skip (0: none); otherwise -1. Before it launches anything it checks its range with ggml_cuda_fusion_range_ok().
 // The directory arch/<name>/ defines
@@ -69,4 +68,5 @@ struct ggml_cuda_moe_weighted_reduction_match {
 };
 bool ggml_cuda_match_moe_weighted_reduction(const ggml_cgraph * cgraph, int node_idx, ggml_cuda_moe_weighted_reduction_match & match);
 // mul_mat_id at i -> reshape [-> repeat] -> get_rows(ids) -> mul: the per-expert weight scale; the index of the mul or -1
+// (i itself when the scale is a source of the node, ggml_mul_mat_id_ext)
 int  ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml_tensor *& scale);
