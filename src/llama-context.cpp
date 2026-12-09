@@ -3365,8 +3365,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
-    // the cells of the batch now exist: the next synchronize gives them the ids read on the device
-    if (n_tokens_dev > 0) {
+    // the cells of the batch now exist: the next synchronize gives them the ids read on the device, for a model whose
+    // graph reads the ids of earlier cells (the PLE / Engram n-gram history); for any other model the ids would only
+    // cost a blocking device read per batch
+    if (n_tokens_dev > 0 && model.hparams.ple_n_heads > 0) {
         tok_patch.assign(n_tokens_dev, LLAMA_TOKEN_NULL);
         tok_patch_seq = *batch_inp.tokens[0].seq_ids.begin();
         tok_patch_pos = batch_inp.tokens[0].pos[0];
