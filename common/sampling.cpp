@@ -378,7 +378,10 @@ struct common_sampler * common_sampler_init(
         // a greedy chain (see below) picks the largest logit: the samplers that only cut the tail or rescale cannot change
         // it, and are replaced by one top-k of 1 (each one is work per token and graph nodes with backend sampling, and the
         // top-k keeps the candidates a backend chain copies to the host to one per row)
-        const bool greedy_end = params.n_probs == 0 && !params.samplers.empty() &&
+        // on the backend the chain stays as given: its temperature of 0 is an argmax there, and a top-k of 1 put in place
+        // of the cuts adds a radix top-k ahead of it (measured on CUDA: 0.05 ms per verify step of Inkling 2)
+        const bool on_backend = params.backend_sampling && !grmr && !rbudget;
+        const bool greedy_end = !on_backend && params.n_probs == 0 && !params.samplers.empty() &&
             ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
              (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1)) &&
             std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end();
