@@ -235,8 +235,9 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     if (h_rows) {
         GGML_ASSERT(ubatch->data && ubatch->data->embd_state_row.size() == (size_t) n_tokens);
         ggml_backend_tensor_set(h_rows, ubatch->data->embd_state_row.data(), 0, n_tokens*ggml_element_size(h_rows));
-        // the graph adds the rows to a host state, see llama_set_embeddings_nextn_dev_self()
-        if (h == nullptr) {
+        // the graph adds the rows to a host state, see llama_set_embeddings_nextn_dev_self(); a graph that keeps the
+        // gathered rows in h (inp->h = build_inp_embd_state(), as the MTP graphs of upstream do) has no host state
+        if (h == nullptr || !(h->flags & GGML_TENSOR_FLAG_INPUT)) {
             return;
         }
     }
