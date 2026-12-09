@@ -67,3 +67,10 @@ git rebase --onto <new upstream> <old upstream> common
 git rebase --onto common <old common> arch/<name>      # for each arch branch
 scripts/check-common-layer.sh
 ```
+
+Then check that each arch still takes its fused paths, not only that its outputs match: an upstream change can make a
+fusion stop matching, or make it copy inputs the allocator now places under its output, and both stay exact while the
+arch gets slower. Compare the fusion hit and staging counts of the arch (for Inkling 2, `GGML_INKLING_FUSION_STATS=1`)
+before and after on the same requests, with the CUDA kernel counts per step. Two such cases on the rebase onto
+de96f03cd: the expert scale moved into `ggml_mul_mat_id_ext`, and the allocator began to reuse view parents in place
+(`llama_model::graph_keep_view_parents()`).
