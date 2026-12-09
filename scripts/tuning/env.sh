@@ -48,8 +48,8 @@ tuning_start() {
     extra=("$@")
     TUNING_FREE=$(tuning_gate)
     # shellcheck disable=SC2086
-    env "${envs[@]}" LD_LIBRARY_PATH="$BIN" "$BIN/llama-server" --host 127.0.0.1 --port "$PORT" -m "$MODEL" \
-        $SERVER_ARGS "${extra[@]}" > "$log" 2>&1 &
+    env ${envs[@]+"${envs[@]}"} LD_LIBRARY_PATH="$BIN" "$BIN/llama-server" --host 127.0.0.1 --port "$PORT" -m "$MODEL" \
+        $SERVER_ARGS ${extra[@]+"${extra[@]}"} > "$log" 2>&1 &
     SERVER_PID=$!
     until curl -sf "127.0.0.1:$PORT/health" > /dev/null; do
         if ! kill -0 "$SERVER_PID" 2> /dev/null; then

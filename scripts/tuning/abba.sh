@@ -15,7 +15,7 @@ for a in $order; do
     envs=(${!env_var:-X_TUNING_ARM=$a})
     # shellcheck disable=SC2206
     extra=(${!args_var:-})
-    tuning_start "$log" "${envs[@]}" -- "${extra[@]}" || exit 1
+    tuning_start "$log" "${envs[@]}" -- ${extra[@]+"${extra[@]}"} || exit 1
     line="$(date +%T) $a"
     for c in $checks; do
         line="$line | $(python3 "$TUNING_DIR/client.py" "$c")"
