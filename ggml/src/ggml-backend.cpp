@@ -2275,6 +2275,11 @@ static void ggml_backend_sched_keep_input(ggml_backend_sched_t sched, int backen
 // upload a host user input to its device copy, by changed chunks for a kept copy
 static void ggml_backend_sched_upload_input(ggml_backend_sched_t sched, ggml_backend_t backend, const ggml_tensor * input, ggml_tensor * input_cpy) {
     const size_t n = ggml_nbytes(input);
+    // an empty input sends nothing, as upstream's async input path did (ggml_nbytes(input) > 0): a copy of zero bytes
+    // is no work on CUDA but fails on Metal, which makes no buffer of length 0
+    if (n == 0) {
+        return;
+    }
     const uint8_t * src = (const uint8_t *) input->data;
     ggml_backend_sched_kept_input * kept = nullptr;
     if (sched->kept_bound) {
