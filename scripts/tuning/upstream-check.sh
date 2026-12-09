@@ -26,6 +26,8 @@ for M in $CHECK_MODELS; do
     gu=$(BIN=$UPSTREAM_BIN MODEL=$M SERVER_ARGS="-ngl 999 -c 8192 -np 1 --jinja -fa on" "$TUNING_DIR/check.sh" golden | tail -1)
     gc=$(BIN=$COMMON_BIN MODEL=$M SERVER_ARGS="-ngl 999 -c 8192 -np 1 --jinja -fa on" "$TUNING_DIR/check.sh" golden | tail -1)
     same=DIFFERENT; [ "$gu" = "$gc" ] && same=same
+    # a server that did not start prints no golden: two empty lines are no match
+    [[ "$gu" == golden\ * && "$gc" == golden\ * ]] || same=MISSING
     echo "$m$r | greedy $same: upstream ${gu#golden } / common ${gc#golden }"
 done
 tuning_gate > /dev/null
