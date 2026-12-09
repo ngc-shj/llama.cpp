@@ -284,7 +284,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // GGML_CUDA_FA_NO_GQA_BIAS turns it off (A/B)
     static const bool no_gqa_bias = getenv("GGML_CUDA_FA_NO_GQA_BIAS") != nullptr;
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
-        (!ggml_flash_attn_ext_has_indexed_bias(KQV) || (!no_gqa_bias && ggml_get_op_params_i32(KQV, 5) == 1 && Q->ne[1] <= 4));
+        (!ggml_flash_attn_ext_has_bias(KQV) || (!no_gqa_bias && ggml_flash_attn_ext_bias_is_indexed(KQV) && Q->ne[1] <= 4));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -660,8 +660,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             Q->ne[0] == V->ne[0] && (Q->ne[0] == 64 || Q->ne[0] == 128) && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
             idx->type == GGML_TYPE_I32 && idx->nb[0] == sizeof(int32_t) &&
             (ggml_flash_attn_ext_bias_is_positional(dst) ? table->type == GGML_TYPE_F16 : table->type == GGML_TYPE_F32) &&
-            table->nb[0] == ggml_type_size(table->type);
-        return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+            table->nb[0] == ggml_type_size(table->type) && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+            ((const float *) dst->op_params)[2] == 0.0f;
+        if (ok) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // the tile and vec kernels take the other indexed biases
+        if (ggml_flash_attn_ext_bias_is_positional(dst)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
     }
 
     const ggml_tensor * KQV   = dst;

@@ -2256,7 +2256,7 @@ ggml_tensor * llama_model_base::stack_rows(const std::vector<ggml_tensor *> & pa
                 t->type != first->type || t->ne[0] != first->ne[0] || t->ne[2] != 1 || t->ne[3] != 1 ||
                 !ggml_is_contiguous(t) || t->buffer == nullptr || (ggml_backend_buffer_is_host(t->buffer) && !host_ok) ||
                 ggml_backend_buffer_get_type(t->buffer) != ggml_backend_buffer_get_type(first->buffer) ||
-                get_w_scale(t) != nullptr) {
+                w_scales.get(t) != nullptr || w_scales.get_input(t) != nullptr) {
             return nullptr;
         }
         ne1 += t->ne[1];

@@ -2542,8 +2542,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * ids  = dst->src[2];
 
     if (ggml_cuda_mmid_tiled(src0)) {
-        ggml_cuda_mul_mat_id_tiled(ctx, src0, src1, ids, dst, nullptr, false, 0.0f, 0.0f);
-        return false;
+        // the tiled kernels apply a per-expert weight scale themselves
+        const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+        const bool fold = scale && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) && ggml_nelements(scale) == src0->ne[2];
+        ggml_cuda_mul_mat_id_tiled(ctx, src0, src1, ids, dst, fold ? scale : nullptr, false, 0.0f, 0.0f);
+        return fold;
     }
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);

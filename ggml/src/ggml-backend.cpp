@@ -21,8 +21,8 @@
 #include <string.h>
 #include <algorithm>
 #include <unordered_map>
-#include <unordered_set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __APPLE__
@@ -1751,12 +1751,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         int * cur_backend_id = &tensor_backend_id(node);
         if (node->view_src != NULL) {
             const int view_backend_id = tensor_backend_id(node->view_src);
-            if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id))) {
+            if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id, node))) {
                 // An in-place result must be written to the original buffer even if the scheduler copies its inputs.
                 *cur_backend_id = -1;
                 ggml_backend_sched_set_if_supported(sched, node, view_backend_id, cur_backend_id);
                 for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
-                    if (ggml_backend_sched_buffer_supported(sched, node->view_src, b)) {
+                    if (ggml_backend_sched_buffer_supported(sched, node->view_src, b, node)) {
                         ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
                     }
                 }
@@ -2497,7 +2497,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
         }
-        // the host data of other async copies can be overwritten by later splits or by the user after this function returns
+        // the host data of other async copies can be overwritten by later splits or by the user after this returns
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }

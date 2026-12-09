@@ -2564,6 +2564,12 @@ bool ggml_cuda_fusion_range_ok(const ggml_cgraph * cgraph, int first, int last, 
 // returns the index of the mul, or -1
 int ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml_tensor *& scale) {
     const ggml_tensor * mm = cgraph->nodes[i];
+    // the scale as a source of the node (ggml_mul_mat_id_ext): the node is its own scaled product
+    if (const ggml_tensor * s = ggml_get_src_scale(mm, 0)) {
+        scale = s;
+        return s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == mm->src[0]->ne[2] &&
+            ggml_get_src_scale(mm, 1) == nullptr ? i : -1;
+    }
     int j = i + 1;
     if (j + 2 >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RESHAPE) {
         return -1;
@@ -2588,7 +2594,6 @@ int ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml
     return j + 1;
 }
 
-
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // the fusions of model-specific subgraphs first, see fusion.cuh
     for (const ggml_cuda_fusion_fn fn : ggml_cuda_fusions()) {
@@ -2607,10 +2612,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // tiled NVFP4 experts: only the tiled kernels read them
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_mmid_tiled(node->src[0])) {
-        // the per-expert weight scale
+        // the per-expert weight scale as a separate mul (a weight scale of the node itself goes to the kernel in
+        // ggml_cuda_mul_mat_id)
         const ggml_tensor * scale = nullptr;
-        const int i_mul = ggml_node_has_n_uses(cgraph, i, 1) && node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 ?
-            ggml_cuda_mmid_scale_mul(cgraph, i, scale) : -1;
+        const int i_mul = ggml_node_has_n_uses(cgraph, i, 1) && node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_get_src_scale(node, 0) == nullptr ? ggml_cuda_mmid_scale_mul(cgraph, i, scale) : -1;
         if (i_mul >= 0 && !(cgraph->nodes[i_mul]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             ggml_cuda_mul_mat_id_tiled(*cuda_ctx, node->src[0], node->src[1], node->src[2], cgraph->nodes[i_mul], scale, false, 0.0f, 0.0f);
             return i_mul - i;

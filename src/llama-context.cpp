@@ -3801,7 +3801,7 @@ llm_graph_params llama_context::graph_params(
         /*.tok_src       =*/ tok_src_cur,
         /*.tok_dev_out   =*/ tok_dev,
         /*.tok_dev_skip  =*/ tok_dev_skip,
-        /*.w_scales    =*/ &model.w_scales,
+        /*.w_scales      =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
