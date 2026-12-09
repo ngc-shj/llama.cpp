@@ -60,6 +60,15 @@ Where the evidence is: `llama.cpp/INKLING-TUNING.md` in github.com/ngc-shj/infer
 - `common` must keep upstream's results for models that do not opt in: four dense models (greedy md5 and KLD against
   upstream at ubatch 512 and 1) and the new model's upstream graph with and without its draft, plus
   `test-backend-ops -o FLASH_ATTN_EXT`. A KLD at the noise floor once hid a greedy difference; compare the bytes.
+- Known exception (Metal): with a draft (MTP or a draft model), the output differs from upstream's, and the fork's is
+  the one that matches greedy decoding without a draft. Upstream computes the 2..4-row matmuls of a speculative verify
+  with the few-row MMA kernel (Q8_0) or the small-batch matvec kernels (F32/F16/BF16), which sum in another order than
+  the single-row matvec of a decode step; the verify rows then round differently from the decode of the same tokens,
+  and an accepted draft can change the text. Two commits give each verify row the single-row arithmetic, "ggml-metal:
+  Q8_0 matvecs of 2..4 rows as single-row matvecs" and "ggml-metal: single-row kernel for F32/F16/BF16 matvecs of 2..4
+  rows"; `GGML_METAL_MV_NT_FIRST=0` restores upstream's kernels and upstream's MTP output
+  (Qwen4-35B-A3B, 4 server prompts: 2 differ from upstream with the fork's default, 0 with `=0`). Upstream has the
+  same verify-vs-decode mismatch, which is worth reporting there.
 
 ## Measuring
 
