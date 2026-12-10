@@ -2404,6 +2404,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        // deferred rows at or past where this batch starts belong to a sequence the caller removed from the cache
+        // (a new prompt from position 0): writing them would put the old positions back into the draft cache
+        for (const auto & t : batch_in.tokens) {
+            if (t.seq_id < 0 || t.seq_id >= (llama_seq_id) fold.size()) {
+                continue;
+            }
+            auto & fr = fold[t.seq_id];
+            while (!fr.empty() && fr.back().pos >= t.pos[0]) {
+                fr.pop_back();
+            }
+        }
+
         // the draft queued behind this verify already wrote the draft cache of its rows (draft_ahead)
         if (ahead_pending) {
             fold[0].clear();
