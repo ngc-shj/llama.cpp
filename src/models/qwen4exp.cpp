@@ -3,6 +3,9 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
 #include <algorithm>
 #include <cinttypes>
 
@@ -1007,6 +1010,12 @@ public:
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
 
+    // every pool selected: build_qsa_sel skips the query side, and no op reads pool_cells, pool_idxs, pool_mask or
+    // tail_idxs, so they live in host_buf, outside the graph (see build_inp_kpool)
+    bool skip_sel = false;
+    ggml_context_ptr        host_ctx;
+    ggml_backend_buffer_ptr host_buf;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -1023,21 +1032,48 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
-    ggml_set_input(inp->tail_idxs);
+    // while the budget covers every pool, the selection keeps every visible cell: the kq_mask is that selection,
+    // so build_qsa_sel skips the query side of the indexer (unless the arch option qwen4exp.qsa_always_select=1)
+    inp->skip_sel = (int64_t) n_pool <= (int64_t) (hparams.indexer_top_k / kpool) &&
+                    !cparams.arch_option("qwen4exp.qsa_always_select", 0);
 
-    // set_input fills them all, so keep them allocated even when no op reads them
-    ggml_build_forward_expand(gf, inp->pool_cells);
-    ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
-    ggml_build_forward_expand(gf, inp->tail_idxs);
+    // set_input_kpool fills these four every ubatch, but only the query side reads them. A graph input that no op
+    // reads keeps the offset and size of the allocation that placed it: ggml_gallocr_needs_realloc checks node
+    // sources only, so a later graph of the same shape with more pools would write them past their slot, over the
+    // inputs placed after them (new_pool_rep among them, then set_rows scatters out of bounds). When skipped, keep
+    // them out of the graph, in a host buffer sized for this graph.
+    ggml_context * ctx_pool = ctx0;
+    if (inp->skip_sel) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        inp->host_ctx.reset(ggml_init(params));
+        ctx_pool = inp->host_ctx.get();
+    }
+
+    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    inp->pool_cells = ggml_new_tensor_1d(ctx_pool, GGML_TYPE_I32, n_pool);
+    inp->pool_idxs  = ggml_new_tensor_2d(ctx_pool, GGML_TYPE_I32, kpool, n_pool);
+    inp->pool_mask  = ggml_new_tensor_2d(ctx_pool, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->tail_idxs  = ggml_new_tensor_2d(ctx_pool, GGML_TYPE_I32, kpool - 1, n_tokens);
+
+    if (inp->skip_sel) {
+        inp->host_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_pool, ggml_backend_cpu_buffer_type()));
+        GGML_ASSERT(inp->host_buf != nullptr);
+    } else {
+        ggml_set_input(inp->pool_cells);
+        ggml_set_input(inp->pool_idxs);
+        ggml_set_input(inp->pool_mask);
+        ggml_set_input(inp->tail_idxs);
+
+        // set_input fills them all, so keep them allocated even when no op reads them
+        ggml_build_forward_expand(gf, inp->pool_cells);
+        ggml_build_forward_expand(gf, inp->pool_idxs);
+        ggml_build_forward_expand(gf, inp->pool_mask);
+        ggml_build_forward_expand(gf, inp->tail_idxs);
+    }
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
@@ -1108,10 +1144,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
 
-    // while the budget covers every pool, the selection keeps every visible cell: the kq_mask is that selection,
-    // so the query side of the indexer (projection, norm, rope, scores, top-k, mask) is skipped (unless the arch
-    // option qwen4exp.qsa_always_select=1)
-    if (n_pool <= (int64_t) (hparams.indexer_top_k / kpool) && !cparams.arch_option("qwen4exp.qsa_always_select", 0)) {
+    // every pool selected (see build_inp_kpool): the kq_mask is the selection, so the query side of the indexer
+    // (projection, norm, rope, scores, top-k, mask) is skipped
+    if (inp_kpool->skip_sel) {
         return nullptr;
     }
 
