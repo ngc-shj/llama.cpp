@@ -1285,6 +1285,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
+    ggml_backend_sched_grow_callback callback_grow;
+    void * callback_grow_user_data;
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -2281,6 +2284,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
 
         const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
+        if (shared && sched->callback_grow != NULL) {
+            sched->callback_grow(sched, sched->callback_grow_user_data);
+        }
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
@@ -3038,9 +3044,26 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     sched->callback_realloc_user_data = user_data;
 }
 
+void ggml_backend_sched_set_grow_callback(ggml_backend_sched_t sched, ggml_backend_sched_grow_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_grow = callback;
+    sched->callback_grow_user_data = user_data;
+}
+
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_splits;
+}
+
+bool ggml_backend_sched_uses_backend(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    const int backend_id = ggml_backend_sched_backend_id(sched, backend);
+    for (int i = 0; i < sched->n_splits; i++) {
+        if (sched->splits[i].backend_id == backend_id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {

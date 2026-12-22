@@ -353,6 +353,9 @@ extern "C" {
     // `graph_size_changed` is true if the graph size changed since the last allocation
     typedef void (*ggml_backend_sched_realloc_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
+    // called before a scheduler that shares its compute buffers reserves them again, which can grow (free) them
+    typedef void (*ggml_backend_sched_grow_callback)(ggml_backend_sched_t sched, void * user_data);
+
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
@@ -375,6 +378,8 @@ extern "C" {
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+    // Whether a split of the last graph runs on backend
+    GGML_API bool                 ggml_backend_sched_uses_backend(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
@@ -416,6 +421,10 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // Set a callback to be called before shared compute buffers are reserved again during a graph allocation: the other
+    // users of the buffers must be done with them first
+    GGML_API void                 ggml_backend_sched_set_grow_callback(ggml_backend_sched_t sched, ggml_backend_sched_grow_callback callback, void * user_data);
 
     //
     // Meta backend

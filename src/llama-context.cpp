@@ -1193,6 +1193,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_grow_callback(sched.get(), sched_grow_sync, this);
 
     if (parent != nullptr) {
         sched_child = true;
@@ -1301,21 +1302,65 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
-void llama_context::sched_sync_family() {
+void llama_context::sched_sync_family(bool on_device) {
+    // a graph queued behind the other context's last one on each backend it used: the backends run their queue in order
+    const auto order_on_device = [&](llama_context * other) {
+        if (!on_device || other->backend_ptrs.size() != backend_ptrs.size()) {
+            return false;
+        }
+        if (family_ev.size() != backend_ptrs.size()) {
+            family_ev.clear();
+            family_ev.resize(backend_ptrs.size());
+        }
+        std::vector<size_t> used;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            ggml_backend_t b = other->backend_ptrs[i];
+            if (!ggml_backend_sched_uses_backend(other->sched.get(), b) &&
+                    !(other->sched_other && ggml_backend_sched_uses_backend(other->sched_other.get(), b))) {
+                continue;
+            }
+            if (!family_ev[i]) {
+                family_ev[i].reset(ggml_backend_event_new(ggml_backend_get_device(b)));
+            }
+            // a backend without events (the CPU) ran its part on the host, but its outputs may still be uploaded; Metal
+            // waits on the host, as for the layer input buffer
+            ggml_backend_dev_t dev = ggml_backend_get_device(b);
+            if (!family_ev[i] || dev != ggml_backend_get_device(backend_ptrs[i]) ||
+                    strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+                return false;
+            }
+            used.push_back(i);
+        }
+        for (const size_t i : used) {
+            ggml_backend_event_record(family_ev[i].get(), other->backend_ptrs[i]);
+            ggml_backend_event_wait(backend_ptrs[i], family_ev[i].get());
+        }
+        return true;
+    };
+    const auto sync = [&](llama_context * other) {
+        if (!order_on_device(other)) {
+            ggml_backend_sched_synchronize(other->sched.get());
+        }
+    };
+
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
-        ggml_backend_sched_synchronize(root->sched.get());
+        sync(root);
     }
     for (llama_context * child : root->ctx_children) {
         if (child != this) {
-            ggml_backend_sched_synchronize(child->sched.get());
+            sync(child);
         }
     }
 }
 
+void llama_context::sched_grow_sync(ggml_backend_sched_t /*sched*/, void * user_data) {
+    static_cast<llama_context *>(user_data)->sched_sync_family(false);
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
-    sched_sync_family();
+    sched_sync_family(!sched_need_reserve && getenv("LLAMA_SHARE_HOST_SYNC") == nullptr);
 
     if (!sched_need_reserve) {
         return;
