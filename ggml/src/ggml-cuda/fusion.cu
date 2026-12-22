@@ -2525,6 +2525,27 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 0;
     }
 
+    // consecutive products of the same src1 (see ggml_cuda_group_mul_mats) in few-row MMQ launches together
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_group_enabled()) {
+        int n = 1;
+        while (n < MMQ_FEW_GROUP_MAX && i + n < cgraph->n_nodes && cgraph->nodes[i + n]->op == GGML_OP_MUL_MAT &&
+                cgraph->nodes[i + n]->src[1] == node->src[1]) {
+            ++n;
+        }
+        if (n > 1 && ggml_cuda_mul_mat_q_few_group_ok(cgraph->nodes + i, n, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            int outputs[MMQ_FEW_GROUP_MAX];
+            for (int m = 0; m < n; ++m) {
+                outputs[m] = i + m;
+            }
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, n)) {
+                cuda_ctx->mmvq_node_src1 = node->src[1];
+                ggml_cuda_mul_mat_q_few_group(*cuda_ctx, cgraph->nodes + i, n);
+                cuda_ctx->mmvq_node_src1 = nullptr;
+                return n - 1;
+            }
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -2830,6 +2851,55 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
             }
         }
+    }
+}
+
+bool ggml_cuda_mul_mat_group_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_MM_GROUP");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// the first node of a fusion that starts at a matmul: its next node is a bias, a GLU or the other half of a gate/up pair
+static bool ggml_cuda_mul_mat_fusion_head(const ggml_cgraph * cgraph, const int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_op next = cgraph->nodes[i + 1]->op;
+    return next == GGML_OP_ADD || next == GGML_OP_ADD_ID || next == GGML_OP_GLU || next == GGML_OP_MUL_MAT;
+}
+
+static bool ggml_cuda_mul_mat_groupable(const ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT && node->src[2] == nullptr && ggml_is_quantized(node->src[0]->type) &&
+        node->src[0]->op == GGML_OP_NONE && node->src[0]->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(node->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+void ggml_cuda_group_mul_mats(ggml_cgraph * cgraph) {
+    if (!ggml_cuda_mul_mat_group_enabled()) {
+        return;
+    }
+    // a later product of the same src1 (an attention's q, k, v and gate) moves up behind the first: a weight and src1 are all
+    // it reads, both there already. The products that start a fusion with their next node stay where they are.
+    constexpr int horizon = 64;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (!ggml_cuda_mul_mat_groupable(node) || ggml_cuda_mul_mat_fusion_head(cgraph, i)) {
+            continue;
+        }
+        int n = 1;
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + horizon && n < MMQ_FEW_GROUP_MAX; ++j) {
+            ggml_tensor * other = cgraph->nodes[j];
+            if (other->src[1] != node->src[1] || !ggml_cuda_mul_mat_groupable(other) || other->src[0]->type != node->src[0]->type ||
+                    other->src[0]->ne[0] != node->src[0]->ne[0] || ggml_cuda_mul_mat_fusion_head(cgraph, j)) {
+                continue;
+            }
+            std::rotate(cgraph->nodes + i + n, cgraph->nodes + j, cgraph->nodes + j + 1);
+            ++n;
+        }
+        i += n - 1;
     }
 }
 

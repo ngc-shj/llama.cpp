@@ -35,6 +35,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
+// GGML_CUDA_MM_GROUP=0 turns the grouping of products of the same src1 off
+bool ggml_cuda_mul_mat_group_enabled();
+
+// move the later products of the same src1 behind the first, for one launch of few-row MMQ (called from graph_optimize)
+void ggml_cuda_group_mul_mats(ggml_cgraph * cgraph);
+
 // [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
