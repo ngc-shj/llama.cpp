@@ -36,6 +36,9 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/common-math.cuh"
+#include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -1045,6 +1048,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     if (mmq_few_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmq_few_q8_buf));
+    }
+    if (l2_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(l2_stream));
+        CUDA_CHECK(cudaEventDestroy(l2_fork));
+        CUDA_CHECK(cudaEventDestroy(l2_join));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -2744,6 +2752,112 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     }
 }
 
+// L2 prefetch of the next weights: a few-row product reads its weights at the DRAM bandwidth, while the short kernels
+// between two products (norms, rope, attention) leave the DRAM idle. After a product, a side stream prefetches the first
+// bytes of the next products' weights into L2, which they then read from there. Nothing reads what it writes, so the
+// main stream never waits for it, only the end of a graph or chunk does. GGML_CUDA_L2_PREFETCH=0 turns it off.
+struct ggml_cuda_l2_ranges {
+    const char * p[MMQ_FEW_GROUP_MAX];
+    size_t       n[MMQ_FEW_GROUP_MAX];
+    int          count;
+};
+
+static __global__ void k_l2_prefetch(const ggml_cuda_l2_ranges r) {
+    const size_t step = size_t(gridDim.x)*blockDim.x*128;
+#pragma unroll
+    for (int k = 0; k < MMQ_FEW_GROUP_MAX; ++k) {
+        if (k >= r.count) {
+            break;
+        }
+        for (size_t off = (size_t(blockIdx.x)*blockDim.x + threadIdx.x)*128; off < r.n[k]; off += step) {
+            ggml_cuda_prefetch_l2(r.p[k] + off);
+        }
+    }
+}
+
+static size_t ggml_cuda_l2_budget(const bool attn) {
+    static const size_t small = [] {
+        const char * env = getenv("GGML_CUDA_L2_PF_SMALL");
+        return env ? (size_t) atoll(env) : (size_t) 4 << 20;
+    }();
+    static const size_t big = [] {
+        const char * env = getenv("GGML_CUDA_L2_PF_ATTN");
+        return env ? (size_t) atoll(env) : (size_t) 16 << 20;
+    }();
+    return attn ? big : small;
+}
+
+static bool ggml_cuda_l2_prefetch_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_L2_PREFETCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_cuda_l2_weight_mm(const ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT && node->src[0]->op == GGML_OP_NONE && node->src[0]->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(node->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_is_quantized(node->src[0]->type) &&
+        ggml_is_contiguous(node->src[0]) && node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] <= 3*MMQ_FEW_NCOLS;
+}
+
+static void ggml_cuda_l2_join(ggml_backend_cuda_context & ctx) {
+    if (ctx.l2_open) {
+        CUDA_CHECK(cudaEventRecord(ctx.l2_join, ctx.l2_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.l2_join, 0));
+        ctx.l2_open = false;
+    }
+}
+
+// after the nodes up to last: if it was a few-row product of weights, prefetch the next products'
+static void ggml_cuda_l2_prefetch(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int last) {
+    if (!ggml_cuda_l2_prefetch_enabled() || ctx.curr_stream_no != 0 || !ggml_cuda_l2_weight_mm(cgraph->nodes[last])) {
+        return;
+    }
+    constexpr int horizon = 64;
+    int  j      = last + 1;
+    int  window = 0;
+    bool attn   = false;
+    for (; j < cgraph->n_nodes && j <= last + horizon; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+            break;
+        }
+        if (!ggml_cuda_is_view_or_noop(n)) {
+            ++window;
+            attn = attn || n->op == GGML_OP_FLASH_ATTN_EXT;
+        }
+    }
+    if (window == 0 || j >= cgraph->n_nodes || j > last + horizon || !ggml_cuda_l2_weight_mm(cgraph->nodes[j])) {
+        return;
+    }
+
+    ggml_cuda_l2_ranges r = {};
+    size_t budget = ggml_cuda_l2_budget(attn);
+    for (int k = j; k < cgraph->n_nodes && r.count < MMQ_FEW_GROUP_MAX && budget > 0; ++k) {
+        const ggml_tensor * mm = cgraph->nodes[k];
+        if (k > j && (mm->op != GGML_OP_MUL_MAT || mm->src[1] != cgraph->nodes[j]->src[1] || !ggml_cuda_l2_weight_mm(mm))) {
+            break;
+        }
+        const size_t n = std::min(budget, ggml_nbytes(mm->src[0]));
+        r.p[r.count] = (const char *) mm->src[0]->data;
+        r.n[r.count] = n;
+        r.count++;
+        budget -= n;
+    }
+
+    if (ctx.l2_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.l2_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ctx.l2_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ctx.l2_join, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(ctx.l2_fork, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.l2_stream, ctx.l2_fork, 0));
+    k_l2_prefetch<<<64, 256, 0, ctx.l2_stream>>>(r);
+    CUDA_CHECK(cudaGetLastError());
+    ctx.l2_open = true;
+}
+
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
@@ -2901,6 +3015,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             const auto cut_point = [&]() {
                 if (use_cuda_graph && chunk_size > 0 && cut_i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx) &&
                         cuda_ctx->graph_forks_open == 0) {
+                    ggml_cuda_l2_join(*cuda_ctx);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = cut_i + chunk_size;
@@ -2979,6 +3094,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
                     i += nodes_to_skip;
+                    if (!is_concurrent_event_active) {
+                        ggml_cuda_l2_prefetch(*cuda_ctx, cgraph, i);
+                    }
                     continue;
                 }
 #ifndef NDEBUG
@@ -3007,11 +3125,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_ASSERT(ok);
 
                 if (!is_concurrent_event_active) {
+                    ggml_cuda_l2_prefetch(*cuda_ctx, cgraph, i);
                     try_launch_concurrent_event(node);
                }
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            ggml_cuda_l2_join(*cuda_ctx);
         }
 
         cuda_ctx->graph_cut_point = nullptr;
