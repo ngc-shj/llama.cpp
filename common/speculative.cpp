@@ -1895,6 +1895,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // greedy draft tokens kept on the device for the verify (-1: not set up yet, 0: off, 1: on), and the draft
+    // whose tokens are still to be read back, see collect()
+    int          dev_tokens = -1;
+    llama_seq_id deferred_seq = -1;
+    int32_t      deferred_n_block = 0;
+
+    void dev_tokens_init() {
+        const char * env = getenv("LLAMA_SPEC_DEV_TOKENS");
+        dev_tokens = 0;
+        const bool want = use_dev_features && params.p_min <= 0.0f && !params.probabilistic && n_seq == 1 &&
+            (env == nullptr || atoi(env) != 0);
+        // row 0 of the verify is the anchor the host writes, the graph's walk writes the draft rows after it
+        if (want && llama_set_tokens_dev(params.ctx_dft, true, 1)) {
+            if (llama_set_ctx_tokens_src(params.ctx_tgt, params.ctx_dft)) {
+                dev_tokens = 1;
+            } else {
+                llama_set_tokens_dev(params.ctx_dft, false, 0);
+            }
+        }
+        LOG_INF("%s: DFlash2 draft tokens for the verify via %s\n", __func__, dev_tokens ? "device buffer" : "host");
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -1932,6 +1954,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        GGML_ASSERT(deferred_seq < 0 && "collect the deferred draft before the next one");
+        if (dev_tokens < 0) {
+            dev_tokens_init();
+        }
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -1962,10 +1989,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        // a lone greedy block at batch row 0 is the verify batch shifted by one: the verify reads it on the device
+        const llama_seq_id defer_seq = dev_tokens > 0 && i_block_beg[0] == 0 && dparams[0].allow_deferred &&
+            !(params.probabilistic && dparams[0].result_q) && n_block[0] - 1 >= params.n_min &&
+            llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[0].id_last) ? 0 : -1;
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            return;
+        }
+
+        if (defer_seq >= 0) {
+            auto & dp = dparams[defer_seq];
+            dp.result->assign(n_block[defer_seq] - 1, dp.id_last);
+            dp.deferred      = true;
+            deferred_seq     = defer_seq;
+            deferred_n_block = n_block[defer_seq];
             return;
         }
 
@@ -2055,6 +2096,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
         }
+    }
+
+    void collect(common_speculative_draft_params_vec & dparams) override {
+        if (deferred_seq < 0) {
+            return;
+        }
+        const llama_seq_id seq_id = deferred_seq;
+        deferred_seq = -1;
+
+        auto & dp     = dparams[seq_id];
+        auto & result = *dp.result; // may have been truncated to n_max
+
+        // the ids the verify read: rows 1.. of the token device buffer, written by the walk in the graph
+        std::vector<llama_token> ids(deferred_n_block - 1);
+        GGML_ASSERT(llama_get_tokens_dev_rows(params.ctx_dft, 1, (int64_t) ids.size(), ids.data()));
+        for (size_t i = 0; i < result.size() && i < ids.size(); ++i) {
+            result[i] = ids[i];
+        }
+        dp.deferred = false;
     }
 };
 

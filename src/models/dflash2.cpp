@@ -206,6 +206,22 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
+
+    // with a token device buffer (llama_set_tokens_dev) the greedy walk of the host runs here too, on the same lattice
+    // rows: the verify reads the draft tokens on the device, queued right behind this block
+    if (g.tok_dev_out && n_blocks == 1 && tokens_per_block == block_size) {
+        const size_t  es   = ggml_element_size(packed);
+        ggml_tensor * pred = nullptr; // the host starts from candidate 0 at position 1, where every predecessor row is the same
+        for (int64_t i = 1; i < block_size; ++i) {
+            const size_t  row    = i * packed->nb[1];
+            ggml_tensor * scores = ggml_view_2d(ctx0, packed, top_k, top_k, top_k * es, row + top_k * es);
+            ggml_tensor * sel    = pred ? ggml_get_rows(ctx0, scores, pred) : ggml_view_2d(ctx0, scores, top_k, 1, top_k * es, 0);
+            pred = ggml_argmax(ctx0, sel);
+            // the candidate ids as rows of one value; build_tokens_dev() converts the F32 id
+            ggml_tensor * cand = ggml_view_2d(ctx0, packed, 1, top_k, es, row);
+            res->t_toks.push_back(ggml_get_rows(ctx0, cand, pred));
+        }
+    }
 }
 
 llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
