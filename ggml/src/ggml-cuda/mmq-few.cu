@@ -1598,16 +1598,12 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const bool nvfp4_order = src0->type == GGML_TYPE_NVFP4;
         const int  layout = 2*int(ds_layout) + nvfp4_order;
 
-        // as in mul_mat_vec_q: the main stream keeps its q8_1 copy for the next product of the same src1, the buffer is made outside a capture
+        // as in mul_mat_vec_q: the main stream keeps its q8_1 copy for the next product of the same src1
         constexpr size_t q_buf_size = 4u << 20;
         bool shared = ctx.curr_stream_no == 0 && (size_t) q_size <= q_buf_size && src1 == ctx.mmvq_node_src1;
         if (shared && ctx.mmq_few_q8_buf == nullptr) {
-            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-            if (capture == cudaStreamCaptureStatusNone) {
-                CUDA_CHECK(cudaMalloc(&ctx.mmq_few_q8_buf, q_buf_size));
-            }
-            shared = ctx.mmq_few_q8_buf != nullptr;
+            // a few-row batch is seldom run outside a capture, and a relaxed capture lets cudaMalloc through
+            CUDA_CHECK(cudaMalloc(&ctx.mmq_few_q8_buf, q_buf_size));
         }
         auto & cached = ctx.mmq_few_q8;
         const bool hit = shared && cached.epoch == ctx.graph_epoch && cached.src1 == src1 && cached.data == src1->data && cached.layout == layout &&
