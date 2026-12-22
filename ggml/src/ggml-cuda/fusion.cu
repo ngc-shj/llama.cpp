@@ -2706,9 +2706,37 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    // the type of the few-row product at node k on the result of node k - 1, GGML_TYPE_COUNT if there is none
+    const auto few_row_q8_type = [&](const int k) {
+        static const bool enabled = [] {
+            const char * env = getenv("GGML_CUDA_GATED_Q8");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (k >= cgraph->n_nodes || !enabled || !ggml_cuda_mul_mat_group_enabled()) {
+            return GGML_TYPE_COUNT;
+        }
+        const ggml_tensor * mm = cgraph->nodes[k];
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != cgraph->nodes[k - 1] || mm->src[2] != nullptr ||
+                !ggml_cuda_should_use_mmq_few(mm->src[0], mm->src[1], nullptr, mm, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            return GGML_TYPE_COUNT;
+        }
+        return mm->src[0]->type;
+    };
+
+    if (node->op == GGML_OP_GLU) {
+        const ggml_type q8_type = few_row_q8_type(i + 1);
+        if (q8_type != GGML_TYPE_COUNT && ggml_cuda_op_glu_q8(*cuda_ctx, node, q8_type)) {
+            return GGML_CUDA_FUSED_ONE;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        const ggml_type q8_type = few_row_q8_type(i + 2);
+        if (q8_type != GGML_TYPE_COUNT && ggml_cuda_op_unary_mul_q8(*cuda_ctx, node, cgraph->nodes[i + 1], q8_type)) {
+            return 1;
+        }
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }

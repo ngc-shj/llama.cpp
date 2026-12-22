@@ -2,6 +2,8 @@
 #include "common-launch.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
+#include "mmq-few.cuh"
+#include "quantize.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -779,6 +781,99 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
+    }
+}
+
+/* gated ops of a few rows with the q8_1 copy of the few-row product that follows */
+
+// op(x)*g as in unary_gated_op_kernel, block x is a row; also stores the row in the q8_1 layout of quantize_mmq_few_q8_1
+template <float (*op)(float), mmq_q8_1_ds_layout ds_layout>
+static __global__ void unary_gated_q8_kernel(const float * x, const float * g, float * dst, int4 * q8,
+        const int nc, const int64_t sx, const int64_t sg, const int ncg) {
+    const int row = blockIdx.x;
+    const int i0  = 4*(blockDim.x*blockIdx.y + threadIdx.x);
+    if (i0 >= nc) {
+        return;
+    }
+    const float4 xv = *(const float4 *) (x + row*sx + i0);
+    const float4 gv = *(const float4 *) (g + row*sg + i0);
+    float4 r;
+    r.x = op(xv.x) * gv.x;
+    r.y = op(xv.y) * gv.y;
+    r.z = op(xv.z) * gv.z;
+    r.w = op(xv.w) * gv.w;
+    *(float4 *) (dst + int64_t(row)*nc + i0) = r;
+    int4 * yg = q8 + (int64_t(i0/QK_K)*ncg + row/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
+    quantize_mmq_few_store<ds_layout, false>(r, yg, i0 % QK_K, row % MMQ_FEW_NCOLS);
+}
+
+template <float (*op)(float)>
+static bool unary_gated_q8_impl(ggml_backend_cuda_context & ctx, const float * x, const float * g, const int64_t sx, const int64_t sg,
+        ggml_tensor * dst, const ggml_type q8_type) {
+    const int64_t nc    = dst->ne[0];
+    const int64_t nrows = dst->ne[1];
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[2]*dst->ne[3] != 1 || nc % QK_K != 0 ||
+            nrows % MMQ_FEW_NCOLS != 0 || nrows > 3*MMQ_FEW_NCOLS || (uintptr_t) x % 16 != 0 || (uintptr_t) g % 16 != 0 ||
+            (uintptr_t) dst->data % 16 != 0 || sx % 4 != 0 || sg % 4 != 0) {
+        return false;
+    }
+    int4 * q8 = ggml_cuda_mmq_few_q8_claim(ctx, q8_type, dst);
+    if (q8 == nullptr) {
+        return false;
+    }
+    const int  ncg = (int) (nrows/MMQ_FEW_NCOLS);
+    const dim3 grid((unsigned) nrows, (unsigned) ((nc/4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE), 1);
+    cudaStream_t stream = ctx.stream();
+    // the layout of mmq_few_ds_layout: the src1 sums for the mins of Q4_K and Q5_K
+    if (q8_type == GGML_TYPE_Q4_K || q8_type == GGML_TYPE_Q5_K) {
+        unary_gated_q8_kernel<op, MMQ_Q8_1_DS_LAYOUT_DS4><<<grid, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(x, g, (float *) dst->data, q8, (int) nc, sx, sg, ncg);
+    } else {
+        unary_gated_q8_kernel<op, MMQ_Q8_1_DS_LAYOUT_D4><<<grid, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(x, g, (float *) dst->data, q8, (int) nc, sx, sg, ncg);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_op_glu_q8(ggml_backend_cuda_context & ctx, ggml_tensor * glu, const ggml_type q8_type) {
+    const ggml_tensor * src0 = glu->src[0];
+    const ggml_tensor * src1 = glu->src[1];
+    if (src0->type != GGML_TYPE_F32 || (src1 && src1->type != GGML_TYPE_F32) || !ggml_is_contiguous_1(src0) || src0->nb[0] != sizeof(float) ||
+            (src1 && (!ggml_is_contiguous_1(src1) || src1->nb[0] != sizeof(float))) || ggml_nrows(src0) != ggml_nrows(glu)) {
+        return false;
+    }
+    const int64_t nc      = glu->ne[0];
+    const int32_t swapped = ((const int32_t *) glu->op_params)[1];
+    const float * x = (const float *) src0->data;
+    const float * g = src1 ? (const float *) src1->data : x;
+    if (!src1) {
+        x += swapped ? nc : 0;
+        g += swapped ? 0 : nc;
+    }
+    const int64_t sx = src0->nb[1]/sizeof(float);
+    const int64_t sg = src1 ? src1->nb[1]/sizeof(float) : sx;
+    switch (ggml_get_glu_op(glu)) {
+        case GGML_GLU_OP_SWIGLU: return unary_gated_q8_impl<op_silu>(ctx, x, g, sx, sg, glu, q8_type);
+        case GGML_GLU_OP_GEGLU:  return unary_gated_q8_impl<op_gelu>(ctx, x, g, sx, sg, glu, q8_type);
+        case GGML_GLU_OP_REGLU:  return unary_gated_q8_impl<op_relu>(ctx, x, g, sx, sg, glu, q8_type);
+        default:                 return false;
+    }
+}
+
+bool ggml_cuda_op_unary_mul_q8(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, const ggml_type q8_type) {
+    const ggml_tensor * unary_src = unary_node->src[0];
+    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+    if (unary_src->type != GGML_TYPE_F32 || other_src->type != GGML_TYPE_F32 || !ggml_are_same_shape(unary_src, other_src) ||
+            !ggml_is_contiguous_1(unary_src) || unary_src->nb[0] != sizeof(float) || !ggml_is_contiguous_1(other_src) || other_src->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const float * x  = (const float *) unary_src->data;
+    const float * g  = (const float *) other_src->data;
+    const int64_t sx = unary_src->nb[1]/sizeof(float);
+    const int64_t sg = other_src->nb[1]/sizeof(float);
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:    return unary_gated_q8_impl<op_silu>   (ctx, x, g, sx, sg, mul_node, q8_type);
+        case GGML_UNARY_OP_SIGMOID: return unary_gated_q8_impl<op_sigmoid>(ctx, x, g, sx, sg, mul_node, q8_type);
+        default:                    return false;
     }
 }
 
