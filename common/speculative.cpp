@@ -1909,6 +1909,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        // injections and blocks alternate on the draft context every step: a graph of each, else both are rebuilt,
+        // reallocated and recaptured every time
+        if (getenv("LLAMA_DFLASH_ONE_GRAPH") == nullptr) {
+            llama_set_graph_per_outputs(this->params.ctx_dft, true);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {

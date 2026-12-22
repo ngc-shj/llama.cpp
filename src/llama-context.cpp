@@ -2411,6 +2411,10 @@ void llama_context::sched_select(bool outputs) {
     sched_cur_outputs = outputs;
 }
 
+bool llama_context::graph_kind_outputs(const llama_ubatch & ubatch) const {
+    return n_outputs > 0 || (cparams.graph_per_outputs && ubatch.token && !ubatch.has_embd() && !ubatch.embd_row);
+}
+
 void llama_context::set_graph_per_outputs(bool value) {
     if (cparams.graph_per_outputs != value) {
         synchronize();
@@ -2780,8 +2784,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     state_wait_hazard();
-    sched_select(n_outputs > 0);
-    auto * res = get_gf_res_prev();
+    const bool kind_outputs = graph_kind_outputs(ubatch);
+    sched_select(kind_outputs);
+    auto * res = gf_res_prev[kind_outputs].get();
     auto * gf  = res->get_gf();
 
     // the new graph parameters

@@ -580,6 +580,9 @@ private:
     bool                   sched_cur_outputs   = false;
 
     void sched_select(bool outputs);
+    // the kind of batch sched_select() and gf_res_prev go by: with cparams.graph_per_outputs a batch of tokens counts as
+    // one with outputs, as a DFlash2 block whose lattice is read from h_nextn has none
+    bool graph_kind_outputs(const llama_ubatch & ubatch) const;
     void gf_res_clear_active() { gf_res_prev_active = nullptr; gf_res_other_active = nullptr; }
 
     // host buffer for the model output (logits and embeddings)
