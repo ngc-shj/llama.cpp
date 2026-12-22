@@ -795,6 +795,8 @@ static __global__ void mul_mat_q_few(
 
     // No bounds check for the units, the gate makes nunits a multiple of nunits_stage.
     // The extra bytes of unaligned data are inside the allocation, which ggml aligns and pads to 128 bytes.
+    // The 256 byte L2 prefetch makes DRAM serve the short row pieces of a stage (144 bytes for Q4_K) in longer bursts:
+    // the 16-row verify of a dense 30B Q4_K model on an RTX 4090 runs 4% faster (128 bytes is as fast).
     auto load_stage = [&](const int stage, const int iu0) {
         const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
 #pragma unroll
@@ -808,10 +810,10 @@ static __global__ void mul_mat_q_few(
                 if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
                     if (16*ic < off + nunits_stage*unit_size) {
-                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
+                        cp_async_cg_16<256>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
                     }
                 } else {
-                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
+                    cp_async_cg_16<256>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
                 }
             }
         }
