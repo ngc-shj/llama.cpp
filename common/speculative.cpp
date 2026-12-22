@@ -1910,6 +1910,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .nextn_masked     = */ false,
         });
 
+        // the walk reads the candidates and their scores at the front of each lattice row
+        llama_set_embeddings_nextn_cols(this->params.ctx_dft, selector_top_k * (selector_top_k + 1));
+
         // injections and blocks alternate on the draft context every step: a graph of each, else both are rebuilt,
         // reallocated and recaptured every time
         if (getenv("LLAMA_DFLASH_ONE_GRAPH") == nullptr) {
