@@ -1623,27 +1623,52 @@ static void launch_mul_mat_q_few_group(ggml_tensor * const * dsts, const std::ve
     launch_mul_mat_q_few<type, ncg, nmt>(dst0->src[0], dst0->src[1], const_cast<ggml_tensor *>(dst0), src1_q, nullptr, nullptr, stream, nullptr, 0, grp);
 }
 
+static bool mmq_few_group_fork_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_MM_GROUP_FORK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 template <ggml_type type>
-static void mul_mat_q_few_group_typed(ggml_tensor * const * dsts, const int n, const int ncg, const int4 * src1_q, cudaStream_t stream) {
+static void mul_mat_q_few_group_typed(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n, const int ncg, const int4 * src1_q) {
     // the members with the same kernel config go into one launch
     std::vector<int> tall, flat;
     for (int m = 0; m < n; ++m) {
         const bool is_tall = ncg == 2 && mmq_few_tall_supported(type) && mmq_few_nmt(type, ncg, dsts[m]->src[0]->ne[1], false) == 2;
         (is_tall ? tall : flat).push_back(m);
     }
+    cudaStream_t stream      = ctx.stream();
+    cudaStream_t flat_stream = stream;
+    // the flat launch (k and v next to q and the gate) fills too few SMs on its own: it runs beside the tall one
+    const bool fork = !tall.empty() && !flat.empty() && ctx.curr_stream_no == 0 && mmq_few_group_fork_enabled();
+    if (fork) {
+        if (ctx.mm_group_stream == nullptr) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.mm_group_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.mm_group_fork, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.mm_group_join, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(ctx.mm_group_fork, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.mm_group_stream, ctx.mm_group_fork, 0));
+        flat_stream = ctx.mm_group_stream;
+    }
+    if (!flat.empty()) {
+        switch (ncg) {
+            case 1: launch_mul_mat_q_few_group<type, 1, 1>(dsts, flat, src1_q, flat_stream); break;
+            case 2: launch_mul_mat_q_few_group<type, 2, 1>(dsts, flat, src1_q, flat_stream); break;
+            case 3: launch_mul_mat_q_few_group<type, 3, 1>(dsts, flat, src1_q, flat_stream); break;
+            default: GGML_ABORT("fatal error");
+        }
+    }
     if constexpr (mmq_few_tall_supported(type)) {
         if (!tall.empty()) {
             launch_mul_mat_q_few_group<type, 2, 2>(dsts, tall, src1_q, stream);
         }
     }
-    if (flat.empty()) {
-        return;
-    }
-    switch (ncg) {
-        case 1: launch_mul_mat_q_few_group<type, 1, 1>(dsts, flat, src1_q, stream); break;
-        case 2: launch_mul_mat_q_few_group<type, 2, 1>(dsts, flat, src1_q, stream); break;
-        case 3: launch_mul_mat_q_few_group<type, 3, 1>(dsts, flat, src1_q, stream); break;
-        default: GGML_ABORT("fatal error");
+    if (fork) {
+        CUDA_CHECK(cudaEventRecord(ctx.mm_group_join, flat_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.mm_group_join, 0));
     }
 }
 
@@ -1676,18 +1701,17 @@ void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
     const int4 * src1_q_d = mmq_few_quantize_src1(ctx, src0->type, src1, src1_q, nunits, ncg, 1);
-    cudaStream_t stream = ctx.stream();
 
     switch (src0->type) {
-        case GGML_TYPE_Q8_0:   mul_mat_q_few_group_typed<GGML_TYPE_Q8_0>  (dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_Q3_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q3_K>  (dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_Q4_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q4_K>  (dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_Q5_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q5_K>  (dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_Q6_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q6_K>  (dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_IQ3_S:  mul_mat_q_few_group_typed<GGML_TYPE_IQ3_S> (dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_IQ4_NL: mul_mat_q_few_group_typed<GGML_TYPE_IQ4_NL>(dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_IQ4_XS: mul_mat_q_few_group_typed<GGML_TYPE_IQ4_XS>(dsts, n, ncg, src1_q_d, stream); break;
-        case GGML_TYPE_MXFP4:  mul_mat_q_few_group_typed<GGML_TYPE_MXFP4> (dsts, n, ncg, src1_q_d, stream); break;
+        case GGML_TYPE_Q8_0:   mul_mat_q_few_group_typed<GGML_TYPE_Q8_0>  (ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_Q3_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q3_K>  (ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_Q4_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q4_K>  (ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_Q5_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q5_K>  (ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_Q6_K:   mul_mat_q_few_group_typed<GGML_TYPE_Q6_K>  (ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_IQ3_S:  mul_mat_q_few_group_typed<GGML_TYPE_IQ3_S> (ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_IQ4_NL: mul_mat_q_few_group_typed<GGML_TYPE_IQ4_NL>(ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_IQ4_XS: mul_mat_q_few_group_typed<GGML_TYPE_IQ4_XS>(ctx, dsts, n, ncg, src1_q_d); break;
+        case GGML_TYPE_MXFP4:  mul_mat_q_few_group_typed<GGML_TYPE_MXFP4> (ctx, dsts, n, ncg, src1_q_d); break;
         default: GGML_ABORT("fatal error");
     }
 }

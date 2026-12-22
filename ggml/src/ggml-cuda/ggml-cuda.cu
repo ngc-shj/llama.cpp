@@ -1054,6 +1054,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaEventDestroy(l2_fork));
         CUDA_CHECK(cudaEventDestroy(l2_join));
     }
+    if (mm_group_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(mm_group_stream));
+        CUDA_CHECK(cudaEventDestroy(mm_group_fork));
+        CUDA_CHECK(cudaEventDestroy(mm_group_join));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr && !(j == 0 && ggml_cuda_shared_stream_enabled())) {

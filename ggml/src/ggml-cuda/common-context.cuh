@@ -344,6 +344,10 @@ struct ggml_backend_cuda_context {
     cudaEvent_t  l2_fork   = nullptr;
     cudaEvent_t  l2_join   = nullptr;
     bool         l2_open   = false;
+    // the side stream of a few-row matmul group whose members need two launches (ggml_cuda_mul_mat_q_few_group)
+    cudaStream_t mm_group_stream = nullptr;
+    cudaEvent_t  mm_group_fork   = nullptr;
+    cudaEvent_t  mm_group_join   = nullptr;
     // set while a graph is evaluated: cuts the CUDA graph into a new chunk if one is due, for a fused path that joins
     // its fork and opens the next one at the same node (else the graph never has a node without an open fork)
     std::function<bool()> graph_cut_point; // true: cut
