@@ -1043,6 +1043,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (mmvq_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmvq_q8_buf));
     }
+    if (mmq_few_q8_buf != nullptr) {
+        CUDA_CHECK(cudaFree(mmq_few_q8_buf));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr && !(j == 0 && ggml_cuda_shared_stream_enabled())) {

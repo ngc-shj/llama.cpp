@@ -323,14 +323,18 @@ struct ggml_backend_cuda_context {
     // incremented by every graph compute; the q8_1 copy that mul_mat_vec_q made of a src1 on the main stream, so that the
     // next product of the same src1 in the same graph skips its quantization (a src1 with consumers left is not overwritten)
     uint64_t graph_epoch = 0;
-    struct {
+    struct q8_cached {
         const ggml_tensor * src1  = nullptr;
         const void        * data  = nullptr;
         int64_t             ne[GGML_MAX_DIMS] = {};
         size_t              nb[GGML_MAX_DIMS] = {};
         uint64_t            epoch = 0;
+        int                 layout = 0; // the q8_1 layout, for a product that has more than one
     } mmvq_q8;
     void * mmvq_q8_buf = nullptr;
+    // the same for the q8_1 copy of mul_mat_q_few, whose layout is its own: q, k, v and the gate of a layer read one src1
+    q8_cached mmq_few_q8;
+    void * mmq_few_q8_buf = nullptr;
     // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
     const ggml_tensor * mmvq_node_src1 = nullptr;
     // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile
