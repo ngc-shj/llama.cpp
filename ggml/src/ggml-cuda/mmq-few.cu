@@ -1583,6 +1583,28 @@ static int4 * mmq_few_quantize_src1(ggml_backend_cuda_context & ctx, const ggml_
     return src1_q_d;
 }
 
+int4 * ggml_cuda_mmq_few_q8_claim(ggml_backend_cuda_context & ctx, const ggml_type type, const ggml_tensor * src1) {
+    if (ctx.curr_stream_no != 0 || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_F8_E4M3 || mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
+        return nullptr;
+    }
+    const int64_t q_size = ggml_nrows(src1)/src1->ne[1]*(src1->ne[0]/QK_K)*mmq_few_ncg(src1->ne[1])*MMQ_FEW_Q8_1_INT4*sizeof(int4);
+    constexpr size_t q_buf_size = 4u << 20;
+    if ((size_t) q_size > q_buf_size) {
+        return nullptr;
+    }
+    if (ctx.mmq_few_q8_buf == nullptr) {
+        CUDA_CHECK(cudaMalloc(&ctx.mmq_few_q8_buf, q_buf_size));
+    }
+    auto & cached = ctx.mmq_few_q8;
+    cached.src1   = src1;
+    cached.data   = src1->data;
+    cached.epoch  = ctx.graph_epoch;
+    cached.layout = 2*int(mmq_few_ds_layout(type));
+    std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, cached.ne);
+    std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, cached.nb);
+    return (int4 *) ctx.mmq_few_q8_buf;
+}
+
 template <ggml_type type, int ncg, int nmt>
 static void launch_mul_mat_q_few_group(ggml_tensor * const * dsts, const std::vector<int> & members, const int4 * src1_q, cudaStream_t stream) {
     mmq_few_group grp;
@@ -1938,6 +1960,11 @@ bool ggml_cuda_mul_mat_q_few_group_ok(const ggml_tensor * const * dsts, const in
 void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
     GGML_UNUSED_VARS(ctx, dsts, n);
     GGML_ABORT("few-row MMQ is not supported on MUSA");
+}
+
+int4 * ggml_cuda_mmq_few_q8_claim(ggml_backend_cuda_context & ctx, const ggml_type type, const ggml_tensor * src1) {
+    GGML_UNUSED_VARS(ctx, type, src1);
+    return nullptr;
 }
 
 #endif // !defined(GGML_USE_MUSA)

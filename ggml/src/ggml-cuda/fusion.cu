@@ -14,6 +14,7 @@
 #include "moe-tiled.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2075,6 +2076,11 @@ int ggml_cuda_mmid_scale_mul(const ggml_cgraph * cgraph, const int i, const ggml
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// the src of a binary node that is not other
+static const ggml_tensor * ggml_cuda_fusion_other_src(const ggml_tensor * node, const ggml_tensor * other) {
+    return node->src[0] == other ? node->src[1] : node->src[0];
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // the fusions of model-specific subgraphs first, see fusion.cuh
     for (const ggml_cuda_fusion_fn fn : ggml_cuda_fusions()) {
@@ -2642,6 +2648,39 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    // a post-norm with its residual and the pre-norm of the next block, with the q8_1 copy for the products that follow
+    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_mul_mat_group_enabled()) {
+        static constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int outputs[] = { i + 2, i + 4 };
+        // the kernel reads an input value before it writes the outputs at the same place: an output may be an input, not overlap it
+        const auto apart_or_same = [](const ggml_tensor * out, const ggml_tensor * in) {
+            if (out->data == in->data) {
+                return ggml_is_contiguous(out) && ggml_is_contiguous(in) && ggml_nbytes(out) == ggml_nbytes(in);
+            }
+            return !ggml_cuda_tensors_overlap(out, in);
+        };
+        if (ggml_can_fuse_subgraph(cgraph, i, 5, ops, outputs, 2) &&
+                apart_or_same(cgraph->nodes[i + 2], node->src[0]) && apart_or_same(cgraph->nodes[i + 4], node->src[0]) &&
+                apart_or_same(cgraph->nodes[i + 2], ggml_cuda_fusion_other_src(cgraph->nodes[i + 2], cgraph->nodes[i + 1])) &&
+                apart_or_same(cgraph->nodes[i + 4], ggml_cuda_fusion_other_src(cgraph->nodes[i + 2], cgraph->nodes[i + 1])) &&
+                !ggml_cuda_tensors_overlap(cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
+            ggml_tensor * mul1 = cgraph->nodes[i + 4];
+            ggml_type q8_type = GGML_TYPE_COUNT;
+            if (i + 5 < cgraph->n_nodes) {
+                const ggml_tensor * mm = cgraph->nodes[i + 5];
+                if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul1 && mm->src[2] == nullptr &&
+                        ggml_cuda_should_use_mmq_few(mm->src[0], mul1, nullptr, mm, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                    q8_type = mm->src[0]->type;
+                }
+            }
+            // without a few-row product the second norm keeps its own launch, which writes the q8_1 rows for MMVQ
+            if ((q8_type != GGML_TYPE_COUNT || ggml_cuda_convert_scratch(mul1) == nullptr) &&
+                    ggml_cuda_op_rms_norm_add_rms_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], mul1, q8_type)) {
+                return 4;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -2721,6 +2760,22 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+    }
+    // RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL of a few rows in one kernel (ggml_cuda_try_fuse): its blocks write the second
+    // output while others still read the inputs, so the inputs stay out of its memory
+    if (ggml_cuda_mul_mat_group_enabled()) {
+        static constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        for (int i = 0; i + 5 <= cgraph->n_nodes; ++i) {
+            const int outputs[] = { i + 2, i + 4 };
+            if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || ggml_nrows(cgraph->nodes[i]) > 3*MMQ_FEW_NCOLS ||
+                    !ggml_can_fuse_subgraph(cgraph, i, 5, ops, outputs, 2) || cgraph->nodes[i + 3]->src[0] != cgraph->nodes[i + 2]) {
+                continue;
+            }
+            ggml_tensor * add = cgraph->nodes[i + 2];
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 4]);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fusion_other_src(add, cgraph->nodes[i + 1])), cgraph->nodes[i + 4]);
+            i += 4;
+        }
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {

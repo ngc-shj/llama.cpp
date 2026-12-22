@@ -4,6 +4,8 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "norm.cuh"
+#include "mmq-few.cuh"
+#include "quantize.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -1121,6 +1123,191 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                               add_ncols, add_nrows, add_nchannels, add_nsamples,
                               eps, stream);
     });
+}
+
+// RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL over F32 rows (a post-norm with its residual, then the pre-norm of the next block),
+// each part as rms_norm_f32 computes it on the vec path with the same block size and values per thread, so the two outputs
+// have the same bits as two launches of it. do_q8: also the second output as q8_1 in the few-row MMQ src1 layout, as
+// quantize_mmq_few_q8_1 writes it; ncols % 128 == 0, so a warp is either inside the row or past it.
+template <int block_size, int vpt, bool do_q8, mmq_q8_1_ds_layout ds_layout>
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f32(
+        const float * x, const float * mul0, const float * add0, float * dst0, const float * mul1, float * dst1, int4 * q8,
+        const int ncols, const int64_t stride_row_x, const int64_t stride_row_add, const float eps0, const float eps1, const int ncg) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const float4 * x4    = (const float4 *) (x + row*stride_row_x);
+    const float  * addc  = add0 + row*stride_row_add;
+    float        * dst0c = dst0 + int64_t(row)*ncols;
+    float        * dst1c = dst1 + int64_t(row)*ncols;
+    const float4 * mul04 = (const float4 *) mul0;
+    const float4 * mul14 = (const float4 *) mul1;
+    const int ncols4 = ncols / 4;
+
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            xs[k] = x4[i];
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale0 = rsqrtf(tmp / ncols + eps0);
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 r = make_float4(scale0*xs[k].x, scale0*xs[k].y, scale0*xs[k].z, scale0*xs[k].w);
+            const float4 m = mul04[i];
+            r.x *= m.x;
+            r.y *= m.y;
+            r.z *= m.z;
+            r.w *= m.w;
+            const float4 a = rms_norm_load4(addc, i);
+            r.x += a.x;
+            r.y += a.y;
+            r.z += a.z;
+            r.w += a.w;
+            rms_norm_store4(dst0c, i, r);
+            xs[k] = r;
+        }
+    }
+
+    if constexpr (block_size > WARP_SIZE) {
+        __syncthreads(); // s_sum is reused
+    }
+
+    tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale1 = rsqrtf(tmp / ncols + eps1);
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 r = make_float4(scale1*xs[k].x, scale1*xs[k].y, scale1*xs[k].z, scale1*xs[k].w);
+            const float4 m = mul14[i];
+            r.x *= m.x;
+            r.y *= m.y;
+            r.z *= m.z;
+            r.w *= m.w;
+            rms_norm_store4(dst1c, i, r);
+            if constexpr (do_q8) {
+                const int i0 = 4*i;
+                int4 * yg = q8 + (int64_t(i0/QK_K)*ncg + row/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
+                quantize_mmq_few_store<ds_layout, false>(r, yg, i0 % QK_K, row % MMQ_FEW_NCOLS);
+            }
+        }
+    }
+    GGML_UNUSED(ncg);
+}
+
+template <bool do_q8, mmq_q8_1_ds_layout ds_layout>
+static bool rms_norm_add_rms_norm_launch(const int n4, const int nrows, cudaStream_t stream,
+        const float * x, const float * mul0, const float * add0, float * dst0, const float * mul1, float * dst1, int4 * q8,
+        const int ncols, const int64_t stride_row_x, const int64_t stride_row_add, const float eps0, const float eps1, const int ncg) {
+#define RMS_NORM_ADD_RMS_NORM_LAUNCH(BLOCK_SIZE, VPT) \
+    do { \
+        const ggml_cuda_kernel_launch_params launch_params{ dim3(nrows), dim3(BLOCK_SIZE), BLOCK_SIZE > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+        ggml_cuda_kernel_launch(rms_norm_add_rms_norm_f32<BLOCK_SIZE, VPT, do_q8, ds_layout>, launch_params, \
+            x, mul0, add0, dst0, mul1, dst1, q8, ncols, stride_row_x, stride_row_add, eps0, eps1, ncg); \
+    } while (0)
+    // the configs of rms_norm_f32_dispatch for F32 rows on the vec path
+    if (n4 <= 32) {
+        RMS_NORM_ADD_RMS_NORM_LAUNCH(32, 1);
+    } else if (n4 <= 128) {
+        RMS_NORM_ADD_RMS_NORM_LAUNCH(128, 1);
+    } else if (n4 <= 256) {
+        RMS_NORM_ADD_RMS_NORM_LAUNCH(256, 1);
+    } else if (n4 <= 512) {
+        RMS_NORM_ADD_RMS_NORM_LAUNCH(512, 1);
+    } else if (n4 <= 1024) {
+        RMS_NORM_ADD_RMS_NORM_LAUNCH(1024, 1);
+    } else if (n4 <= 4096) {
+        RMS_NORM_ADD_RMS_NORM_LAUNCH(1024, 4);
+    } else {
+        return false;
+    }
+#undef RMS_NORM_ADD_RMS_NORM_LAUNCH
+    return true;
+}
+
+bool ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * norm0, ggml_tensor * mul0, ggml_tensor * add0,
+        ggml_tensor * norm1, ggml_tensor * mul1, const ggml_type q8_type) {
+    const ggml_tensor * x = norm0->src[0];
+    const ggml_tensor * w0  = mul0->src[0] == norm0 ? mul0->src[1] : mul0->src[0];
+    const ggml_tensor * res = add0->src[0] == mul0  ? add0->src[1] : add0->src[0];
+    const ggml_tensor * w1  = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    if (norm1->src[0] != add0 || (mul0->src[0] != norm0 && mul0->src[1] != norm0) || (add0->src[0] != mul0 && add0->src[1] != mul0) ||
+            (mul1->src[0] != norm1 && mul1->src[1] != norm1)) {
+        return false;
+    }
+
+    const int64_t ncols = x->ne[0];
+    const int64_t nrows = ggml_nrows(x);
+    for (const ggml_tensor * t : { x, (const ggml_tensor *) norm0, (const ggml_tensor *) mul0, w0, (const ggml_tensor *) add0, res,
+                                   (const ggml_tensor *) norm1, (const ggml_tensor *) mul1, w1 }) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    // F32 rows of one matrix, the norm weights one row each, all on the vec path
+    if (x->ne[2]*x->ne[3] != 1 || ncols % 4 != 0 || ncols/4 > 4096 || x->nb[0] != sizeof(float) ||
+            !ggml_is_contiguous(add0) || !ggml_is_contiguous(mul1) || !ggml_are_same_shape(add0, x) || !ggml_are_same_shape(mul1, x) ||
+            !ggml_are_same_shape(res, x) || res->nb[0] != sizeof(float) ||
+            ggml_nrows(w0) != 1 || ggml_nrows(w1) != 1 || w0->ne[0] != ncols || w1->ne[0] != ncols ||
+            !ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(res, 16) || !ggml_cuda_is_aligned(w0, 16) || !ggml_cuda_is_aligned(w1, 16) ||
+            (uintptr_t) add0->data % 16 != 0 || (uintptr_t) mul1->data % 16 != 0 || x->nb[1] % 16 != 0 || res->nb[1] % 16 != 0) {
+        return false;
+    }
+
+    float eps0 = 0.0f;
+    float eps1 = 0.0f;
+    memcpy(&eps0, norm0->op_params, sizeof(float));
+    memcpy(&eps1, norm1->op_params, sizeof(float));
+
+    int4 * q8 = nullptr;
+    if (q8_type != GGML_TYPE_COUNT && ncols % QK_K == 0 && nrows % MMQ_FEW_NCOLS == 0 && nrows <= 3*MMQ_FEW_NCOLS) {
+        q8 = ggml_cuda_mmq_few_q8_claim(ctx, q8_type, mul1);
+    }
+
+    const int n4  = (int) (ncols/4);
+    const int ncg = (int) (nrows/MMQ_FEW_NCOLS);
+    const float * args_x   = (const float *) x->data;
+    const float * args_w0  = (const float *) w0->data;
+    const float * args_res = (const float *) res->data;
+    const float * args_w1  = (const float *) w1->data;
+    const int64_t sx = x->nb[1]/sizeof(float);
+    const int64_t sr = res->nb[1]/sizeof(float);
+    cudaStream_t stream = ctx.stream();
+
+    if (q8 == nullptr) {
+        return rms_norm_add_rms_norm_launch<false, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+            (float *) add0->data, args_w1, (float *) mul1->data, nullptr, (int) ncols, sx, sr, eps0, eps1, ncg);
+    }
+    // the layout of mmq_few_ds_layout: the src1 sums for the mins of Q4_K and Q5_K
+    if (q8_type == GGML_TYPE_Q4_K || q8_type == GGML_TYPE_Q5_K) {
+        return rms_norm_add_rms_norm_launch<true, MMQ_Q8_1_DS_LAYOUT_DS4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+            (float *) add0->data, args_w1, (float *) mul1->data, q8, (int) ncols, sx, sr, eps0, eps1, ncg);
+    }
+    return rms_norm_add_rms_norm_launch<true, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+        (float *) add0->data, args_w1, (float *) mul1->data, q8, (int) ncols, sx, sr, eps0, eps1, ncg);
 }
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

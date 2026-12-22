@@ -19,3 +19,7 @@ bool ggml_cuda_mul_mat_q_few_group_ok(const ggml_tensor * const * dsts, int n, i
 
 // the MUL_MAT nodes dsts[0, n) with one quantization of their src1 and a launch per kernel config
 void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n);
+
+// The shared q8_1 copy of src1 for a following few-row MMQ with src0 of type: the buffer, now marked as holding src1 in this
+// graph evaluation for the layout of type; the caller writes it before the product runs. nullptr if src1 does not fit.
+int4 * ggml_cuda_mmq_few_q8_claim(ggml_backend_cuda_context & ctx, ggml_type type, const ggml_tensor * src1);
