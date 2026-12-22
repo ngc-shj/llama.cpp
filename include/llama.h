@@ -1327,8 +1327,8 @@ extern "C" {
     // stale values. For a single sequence whose reader needs the last rows only, e.g. the context state of a draft.
     LLAMA_API void llama_set_embeddings_nextn_tail(struct llama_context * ctx, int32_t n_rows);
 
-    // Copy only the first n_cols values of each h_nextn row to host memory (0: all); the rest of a row keeps stale values.
-    // For a reader of a short result packed into the row, e.g. the selector lattice of a DFlash2 draft.
+    // Copy only the first n_cols values of each h_nextn row to host memory (0: all, < 0: none); the rest of a row keeps stale
+    // values. For a reader of a short result packed into the row, e.g. the selector lattice of a DFlash2 draft.
     LLAMA_API void llama_set_embeddings_nextn_cols(struct llama_context * ctx, int32_t n_cols);
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr

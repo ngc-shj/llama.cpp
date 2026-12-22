@@ -1994,8 +1994,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             !(params.probabilistic && dparams[0].result_q) && n_block[0] - 1 >= params.n_min &&
             llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[0].id_last) ? 0 : -1;
 
+        // a deferred draft leaves the lattice on the device: its host copy would wait for the draft to finish
+        if (defer_seq >= 0) {
+            llama_set_embeddings_nextn_cols(ctx_dft, -1);
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (defer_seq >= 0) {
+            llama_set_embeddings_nextn_cols(ctx_dft, selector_top_k * (selector_top_k + 1));
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;

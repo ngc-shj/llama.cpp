@@ -3696,7 +3696,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 // an injection of 2048 rows is 19 MB over the bus when the reader takes the last few
                 const int64_t skip = !masked && nextn_tail > 0 && n_rows > nextn_tail ? n_rows - nextn_tail : 0;
-                if (nextn_cols > 0 && (uint32_t) nextn_cols < n_embd) {
+                if (nextn_cols < 0) {
+                    // the reader takes the result on the device: a copy into pageable memory would wait for the graph
+                } else if (nextn_cols > 0 && (uint32_t) nextn_cols < n_embd) {
                     ggml_backend_tensor_get_2d_async(backend_h, t_h_nextn, embd_nextn_out + skip*n_embd, skip*n_embd*sizeof(float),
                             nextn_cols*sizeof(float), n_rows - skip, n_embd*sizeof(float), n_embd*sizeof(float));
                 } else {
