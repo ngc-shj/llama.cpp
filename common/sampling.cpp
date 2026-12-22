@@ -378,18 +378,33 @@ struct common_sampler * common_sampler_init(
         // a greedy chain (see below) picks the largest logit: the samplers that only cut the tail or rescale cannot change
         // it, and are replaced by one top-k of 1 (each one is work per token and graph nodes with backend sampling, and the
         // top-k keeps the candidates a backend chain copies to the host to one per row)
-        // on the backend the chain stays as given: its temperature of 0 is an argmax there, and a top-k of 1 put in place
-        // of the cuts adds a radix top-k ahead of it (measured on CUDA: 0.05 ms per verify step of Inkling 2)
+        // on the backend the cuts are dropped instead, when nothing but cuts follows the first of them: the greedy
+        // sampler at the end is an argmax there, a top-k of 1 would add a radix top-k ahead of it (0.05 ms per verify
+        // step of Inkling 2), and the cuts themselves cost ~0.8 ms per 16-row verify over a 200k vocabulary (Muse
+        // Glimmer 1.5 with DFlash)
+        const auto is_cut = [](common_sampler_type t) {
+            return t == COMMON_SAMPLER_TYPE_TOP_K || t == COMMON_SAMPLER_TYPE_TOP_P || t == COMMON_SAMPLER_TYPE_MIN_P ||
+                   t == COMMON_SAMPLER_TYPE_TOP_N_SIGMA || t == COMMON_SAMPLER_TYPE_TYPICAL_P || t == COMMON_SAMPLER_TYPE_TEMPERATURE;
+        };
+        // an XTC that never applies (see llama_sample_xtc_apply) is no sampler between the cuts
+        const bool xtc_off = params.xtc_probability <= 0.0f || params.xtc_threshold > 0.5f;
+        const auto is_cut_or_off = [&](common_sampler_type t) {
+            return is_cut(t) || (t == COMMON_SAMPLER_TYPE_XTC && xtc_off);
+        };
         const bool on_backend = params.backend_sampling && !grmr && !rbudget;
-        const bool greedy_end = !on_backend && params.n_probs == 0 && !params.samplers.empty() &&
+        const bool greedy_end = params.n_probs == 0 && !params.samplers.empty() &&
             ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
              (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1)) &&
             std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end();
+        const auto first_cut = std::find_if(params.samplers.begin(), params.samplers.end(), is_cut);
+        const bool drop_cuts = on_backend && greedy_end && std::all_of(first_cut, params.samplers.end(), is_cut_or_off);
 
         bool greedy_top1 = false;
         for (const auto & cnstr : params.samplers) {
-            if (greedy_end && (cnstr == COMMON_SAMPLER_TYPE_TOP_K || cnstr == COMMON_SAMPLER_TYPE_TOP_P || cnstr == COMMON_SAMPLER_TYPE_MIN_P ||
-                        cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA || cnstr == COMMON_SAMPLER_TYPE_TYPICAL_P || cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE)) {
+            if (drop_cuts && is_cut_or_off(cnstr)) {
+                continue;
+            }
+            if (!on_backend && greedy_end && is_cut(cnstr)) {
                 if (!greedy_top1) {
                     samplers.push_back(llama_sampler_init_top_k(1));
                     greedy_top1 = true;

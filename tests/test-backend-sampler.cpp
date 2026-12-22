@@ -417,6 +417,28 @@ static void test_greedy_filtered_common(const test_params & params) {
         sp.top_k = 8;
         check(sp, false);
     }
+
+    // on the backend a greedy chain drops its cuts when only cuts (or an XTC that never applies) follow the first one
+    auto n_samplers = [&](common_params_sampling s) {
+        common_sampler_ptr sampler(common_sampler_init(params.model.get(), s));
+        return llama_sampler_chain_n(common_sampler_get(sampler.get()));
+    };
+    common_params_sampling dflt;
+    dflt.temp = 0.0f;
+    dflt.backend_sampling = true;
+    check(dflt, true);
+    auto bare = dflt;
+    bare.samplers = {COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_DRY, COMMON_SAMPLER_TYPE_TEMPERATURE};
+    GGML_ASSERT(n_samplers(dflt) == n_samplers(bare));
+    auto xtc = dflt;
+    xtc.xtc_probability = 0.5f;
+    xtc.xtc_threshold   = 0.1f;
+    GGML_ASSERT(n_samplers(xtc) > n_samplers(bare));
+    auto penalty_after = dflt;
+    penalty_after.samplers = {COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TEMPERATURE};
+    auto penalty_only = dflt;
+    penalty_only.samplers = {COMMON_SAMPLER_TYPE_PENALTIES};
+    GGML_ASSERT(n_samplers(penalty_after) > n_samplers(penalty_only) + 1);
 }
 
 static void test_greedy_filtered(const test_params & params) {
