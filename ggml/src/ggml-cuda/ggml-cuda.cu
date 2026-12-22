@@ -3033,6 +3033,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->graph_cut_point = cut_point;
             }
 #endif // USE_CUDA_GRAPH
+            cuda_ctx->fusions_deferred.clear();
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH

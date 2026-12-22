@@ -1936,6 +1936,240 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
 }
 
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
+// The causal conv of a DFlash2 draft block (build_dflash2_conv): per token t at position p of its block and channel c in
+// group g, out = sum over taps k < n_taps of (coeff[g, k, t] + base[c, k]) * (p >= k ? h[t - k, c] : 0), the products added
+// in tap order. The graph builds it from REPEAT, ADD, a MUL per tap, a PAD per tap after the first and an ADD chain.
+static __global__ void k_dflash2_conv(const char * coeff, const int64_t cnb1, const int64_t cnb2, const int64_t cnb3,
+        const char * base, const int64_t bnb0, const int64_t bnb1, const int64_t bnb2, const float * h, const int64_t hs1,
+        float * dst, const int hidden, const int group_size, const int n_taps, const int block_size) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (c >= hidden) {
+        return;
+    }
+    const int g  = c / group_size;
+    const int cg = c % group_size;
+    const int p  = t % block_size;
+    float acc = 0.0f;
+    for (int k = 0; k < n_taps; ++k) {
+        // the ops of the graph are separate kernels: no contraction into an FMA
+        const float w = __fadd_rn(*(const float *) (coeff + g*cnb1 + k*cnb2 + t*cnb3), *(const float *) (base + cg*bnb0 + g*bnb1 + k*bnb2));
+        const float v = p >= k ? h[int64_t(t - k)*hs1 + c] : 0.0f;
+        const float m = __fmul_rn(w, v);
+        acc = k == 0 ? m : __fadd_rn(acc, m);
+    }
+    dst[int64_t(t)*hidden + c] = acc;
+}
+
+static bool ggml_cuda_dflash2_conv_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_DFLASH2_CONV");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// the tensor a chain of RESHAPE nodes starts from
+static const ggml_tensor * ggml_cuda_unreshape(const ggml_tensor * t) {
+    while (t->op == GGML_OP_RESHAPE) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+struct ggml_cuda_dflash2_conv_match {
+    const ggml_tensor *              coeff = nullptr; // [1, n_groups, n_kernel, n_tokens] view of the dynamic weights
+    const ggml_tensor *              base  = nullptr; // [group_size, n_groups, n_kernel, 1]
+    const ggml_tensor *              h     = nullptr; // the input rows
+    const ggml_tensor *              last  = nullptr; // the last ADD: the result
+    int                              i_last     = -1;
+    int                              n_taps     = 0;
+    int                              block_size = 0;
+    std::vector<const ggml_tensor *> skip; // the nodes it computes before the last
+};
+
+// the conv whose REPEAT is node i, by the structure of the graph only (also before allocation)
+static bool ggml_cuda_match_dflash2_conv(const ggml_cgraph * cgraph, const int i, ggml_cuda_dflash2_conv_match & m) {
+    constexpr int window = 48;
+    const ggml_tensor * rep = cgraph->nodes[i];
+    const ggml_tensor * cv  = rep->src[0];
+    if (rep->op != GGML_OP_REPEAT || rep->type != GGML_TYPE_F32 || cv->type != GGML_TYPE_F32 ||
+            cv->ne[0] != 1 || cv->ne[1] != rep->ne[1] || cv->ne[2] != rep->ne[2] || cv->ne[3] != rep->ne[3]) {
+        return false;
+    }
+    const int64_t group_size = rep->ne[0];
+    const int64_t hidden     = rep->ne[0]*rep->ne[1];
+    const int64_t n_kernel   = rep->ne[2];
+    const int64_t n_tokens   = rep->ne[3];
+    const int     end        = std::min(cgraph->n_nodes, i + window);
+
+    // the weights: coeff + base
+    const ggml_tensor * wsum = nullptr;
+    for (int j = i + 1; j < end && !wsum; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_ADD && n->src[0] == rep) {
+            wsum = n;
+        }
+    }
+    if (!wsum || !ggml_are_same_shape(wsum, rep)) {
+        return false;
+    }
+    const ggml_tensor * base = wsum->src[1];
+    if (base->type != GGML_TYPE_F32 || base->ne[0] != group_size || base->ne[1] != rep->ne[1] || base->ne[2] != n_kernel || base->ne[3] != 1) {
+        return false;
+    }
+
+    // a MUL per tap of a weight view and the values, the ADD chain after them
+    const ggml_tensor * muls[8] = {};
+    const ggml_tensor * h       = nullptr;
+    const ggml_tensor * last    = nullptr;
+    int block_size = 0;
+    int n_taps     = 0;
+    std::vector<const ggml_tensor *> skip = { rep, wsum };
+    for (int j = i + 1; j < end && n_taps < 8; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op != GGML_OP_MUL) {
+            continue;
+        }
+        const ggml_tensor * wv = n->src[0];
+        const ggml_tensor * vv = n->src[1];
+        if (wv->op != GGML_OP_VIEW || wv->src[0] != wsum) {
+            std::swap(wv, vv);
+        }
+        if (wv->op != GGML_OP_VIEW || wv->src[0] != wsum || wv->ne[0] != hidden || wv->ne[1] != n_tokens || wv->ne[2] != 1 ||
+                wv->nb[0] != sizeof(float) || wv->nb[1] != wsum->nb[3] || wv->view_offs != n_taps*wsum->nb[2]) {
+            continue;
+        }
+        const ggml_tensor * vals = ggml_cuda_unreshape(vv);
+        if (n_taps == 0) {
+            if (vals->type != GGML_TYPE_F32 || vals->view_src != nullptr || !ggml_is_contiguous(vals) || ggml_nelements(vals) != hidden*n_tokens) {
+                return false;
+            }
+            h = vals;
+        } else {
+            // PAD of a view of the blocks of h: n_taps rows of zeros in front of each block
+            if (vals->op != GGML_OP_PAD) {
+                return false;
+            }
+            const int32_t *     pp = (const int32_t *) vals->op_params;
+            const ggml_tensor * pv = vals->src[0];
+            if (pp[0] != 0 || pp[1] != 0 || pp[2] != n_taps || pp[3] != 0 || pp[4] != 0 || pp[5] != 0 || pp[6] != 0 || pp[7] != 0 || pp[8] != 0 ||
+                    pv->view_src != h || pv->view_offs != 0 || pv->nb[1] != h->nb[1] || pv->ne[0] != hidden || pv->ne[1] + n_taps != vals->ne[1] ||
+                    (block_size > 0 && vals->ne[1] != block_size) || vals->ne[1]*vals->ne[2] != n_tokens || pv->nb[2] != vals->ne[1]*h->nb[1]) {
+                return false;
+            }
+            block_size = (int) vals->ne[1];
+            skip.push_back(vals);
+        }
+        muls[n_taps] = n;
+        skip.push_back(n);
+        if (n_taps > 0) {
+            // the ADD of this tap: result + term
+            const ggml_tensor * prev = n_taps == 1 ? muls[0] : last;
+            const ggml_tensor * add  = nullptr;
+            for (int k = j + 1; k < end && !add; ++k) {
+                const ggml_tensor * a = cgraph->nodes[k];
+                if (a->op == GGML_OP_ADD && a->src[0] == prev && a->src[1] == n) {
+                    add = a;
+                }
+            }
+            if (!add) {
+                return false;
+            }
+            last = add;
+            skip.push_back(add);
+        }
+        n_taps++;
+        if (block_size > 0 && n_taps == std::min<int64_t>(n_kernel, block_size)) {
+            break;
+        }
+    }
+    if (n_taps < 2 || !last || n_taps != std::min<int64_t>(n_kernel, block_size) || last->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(last) || ggml_nelements(last) != hidden*n_tokens) {
+        return false;
+    }
+    skip.pop_back(); // the last ADD runs the kernel
+
+    int i_last = -1;
+    for (int j = i + 1; j < end && i_last < 0; ++j) {
+        if (cgraph->nodes[j] == last) {
+            i_last = j;
+        }
+    }
+    if (i_last < 0) {
+        return false;
+    }
+    // the skipped nodes are not seen outside the conv, nor any view of them
+    const auto in_skip = [&](const ggml_tensor * t) {
+        return std::find(skip.begin(), skip.end(), t) != skip.end();
+    };
+    for (const ggml_tensor * t : skip) {
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+    }
+    for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (in_skip(n) || n == last) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
+            const ggml_tensor * src  = n->src[s];
+            const ggml_tensor * root = src->view_src ? src->view_src : src;
+            // only the weight views and the reshapes of the values, inside the conv
+            if ((in_skip(src) || in_skip(root)) && !((n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE) && j < i_last)) {
+                return false;
+            }
+        }
+    }
+
+    m.coeff      = cv;
+    m.base       = base;
+    m.h          = h;
+    m.last       = last;
+    m.i_last     = i_last;
+    m.n_taps     = n_taps;
+    m.block_size = block_size;
+    m.skip       = std::move(skip);
+    return true;
+}
+
+// the conv at the REPEAT node i: its nodes are skipped and its kernel runs at its last node
+static bool ggml_cuda_try_defer_dflash2_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_dflash2_conv_match m;
+    if (!ggml_cuda_dflash2_conv_enabled() || cuda_ctx->curr_stream_no != 0 || !ggml_cuda_match_dflash2_conv(cgraph, i, m)) {
+        return false;
+    }
+    // the kernel reads h and the coefficients at the last node: nothing between may overwrite them (see the alloc deps),
+    // and it writes the result while it reads earlier tokens
+    const ggml_tensor * coeff_root = m.coeff->view_src ? m.coeff->view_src : m.coeff;
+    for (int j = i + 1; j <= m.i_last; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        // h itself may be computed after the REPEAT (the conv after the attention output and the FFN)
+        if (n != m.h && !ggml_cuda_is_view_or_noop(n) && n->buffer && (ggml_cuda_tensors_overlap(n, m.h) || ggml_cuda_tensors_overlap(n, coeff_root))) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * cv   = m.coeff;
+    const ggml_tensor * base = m.base;
+    const ggml_tensor * h    = m.h;
+    ggml_tensor *       dst  = const_cast<ggml_tensor *>(m.last);
+    const int64_t hidden     = dst->ne[0];
+    const int64_t n_tokens   = ggml_nrows(dst);
+    const int64_t group_size = base->ne[0];
+    const int     n_taps     = m.n_taps;
+    const int     block_size = m.block_size;
+    cuda_ctx->fusions_deferred.push_back({ std::move(m.skip), m.last, [cuda_ctx, cv, base, h, dst, hidden, group_size, n_taps, block_size, n_tokens]() {
+        const dim3 grid((unsigned) ((hidden + 255) / 256), (unsigned) n_tokens, 1);
+        k_dflash2_conv<<<grid, 256, 0, cuda_ctx->stream()>>>((const char *) cv->data, cv->nb[1], cv->nb[2], cv->nb[3],
+            (const char *) base->data, base->nb[0], base->nb[1], base->nb[2], (const float *) h->data, h->nb[1]/sizeof(float),
+            (float *) dst->data, (int) hidden, (int) group_size, n_taps, block_size);
+        CUDA_CHECK(cudaGetLastError());
+    } });
+    return true;
+}
+
 static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
     int idxs[4];
@@ -2082,6 +2316,22 @@ static const ggml_tensor * ggml_cuda_fusion_other_src(const ggml_tensor * node, 
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // a deferred fusion: its nodes are skipped, its last node launches it
+    auto & deferred = cuda_ctx->fusions_deferred;
+    for (auto it = deferred.begin(); it != deferred.end(); ++it) {
+        if (cgraph->nodes[i] == it->last) {
+            it->launch();
+            deferred.erase(it);
+            return GGML_CUDA_FUSED_ONE;
+        }
+        if (std::find(it->skip.begin(), it->skip.end(), cgraph->nodes[i]) != it->skip.end()) {
+            return GGML_CUDA_FUSED_ONE;
+        }
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_REPEAT && ggml_cuda_try_defer_dflash2_conv(cuda_ctx, cgraph, i)) {
+        return GGML_CUDA_FUSED_ONE;
+    }
+
     // the fusions of model-specific subgraphs first, see fusion.cuh
     for (const ggml_cuda_fusion_fn fn : ggml_cuda_fusions()) {
         const int n = fn(cuda_ctx, cgraph, i);
@@ -2788,6 +3038,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+    }
+    // the DFlash2 conv reads its input rows and coefficients at its last node (ggml_cuda_try_defer_dflash2_conv)
+    if (ggml_cuda_dflash2_conv_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_dflash2_conv_match m;
+            if (cgraph->nodes[i]->op != GGML_OP_REPEAT || !ggml_cuda_match_dflash2_conv(cgraph, i, m)) {
+                continue;
+            }
+            ggml_tensor * last = const_cast<ggml_tensor *>(m.last);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(m.h), last);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(m.coeff->view_src ? m.coeff->view_src : m.coeff), last);
+        }
     }
     // RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL of a few rows in one kernel (ggml_cuda_try_fuse): its blocks write the second
     // output while others still read the inputs, so the inputs stay out of its memory

@@ -351,4 +351,12 @@ struct ggml_backend_cuda_context {
     // set while a graph is evaluated: cuts the CUDA graph into a new chunk if one is due, for a fused path that joins
     // its fork and opens the next one at the same node (else the graph never has a node without an open fork)
     std::function<bool()> graph_cut_point; // true: cut
+    // the fusions matched at their first node that launch at their last one, when nodes of other work lie between: the
+    // nodes they compute are skipped until then (see ggml_cuda_try_fuse); cleared at the start of every graph
+    struct deferred_fusion {
+        std::vector<const ggml_tensor *> skip;
+        const ggml_tensor *              last = nullptr;
+        std::function<void()>            launch;
+    };
+    std::vector<deferred_fusion> fusions_deferred;
 };
