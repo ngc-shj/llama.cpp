@@ -284,6 +284,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
 | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
 | `--spec-draft-tree N` | verify a tree of the N best candidates of the draft instead of its argmax chain, at most --spec-draft-n-max deep; greedy draft-dflash2 with one slot only (default: 0, 0 = off)<br/>(env: LLAMA_ARG_SPEC_DRAFT_TREE) |
+| `--spec-draft-tree-temp T` | temperature of the draft's scores when the tree of --spec-draft-tree is chosen: above 1 a wider tree (default: 1.0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_TREE_TEMP) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |

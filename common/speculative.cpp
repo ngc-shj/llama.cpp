@@ -1983,13 +1983,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         const auto expand = [&](float logp, int32_t depth, int32_t pred, int32_t node) {
             const float * scores = lattice + (size_t) depth * n_embd_dec + top_k + (size_t) pred * top_k;
             const float   s_max  = *std::max_element(scores, scores + top_k);
+            const float   temp   = params.tree_temp;
             float sum = 0.0f;
             for (int32_t k = 0; k < top_k; ++k) {
-                sum += std::exp(scores[k] - s_max);
+                sum += std::exp((scores[k] - s_max) / temp);
             }
-            const float lse = s_max + std::log(sum);
+            const float lse = std::log(sum);
             for (int32_t k = 0; k < top_k; ++k) {
-                heap.push({ logp + scores[k] - lse, depth, k, node });
+                heap.push({ logp + (scores[k] - s_max) / temp - lse, depth, k, node });
             }
         };
 

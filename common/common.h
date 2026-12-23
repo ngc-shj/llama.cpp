@@ -359,6 +359,7 @@ struct common_params_speculative_draft {
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
     int32_t tree = 0; // verify a tree of this many of the draft's best candidates instead of its argmax chain (0: off; draft-dflash2, one slot)
+    float   tree_temp = 1.0f; // temperature of the draft's scores when the tree is chosen
 
     common_params_model mparams;
 

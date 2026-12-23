@@ -4517,6 +4517,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE"));
     add_opt(common_arg(
+        {"--spec-draft-tree-temp"}, "T",
+        string_format("temperature of the draft's scores when the tree of --spec-draft-tree is chosen: above 1 a wider tree "
+                      "(default: %.1f)", (double) params.speculative.draft.tree_temp),
+        [](common_params & params, const std::string & value) {
+            const float t = std::stof(value);
+            if (!(t > 0.0f)) {
+                throw std::invalid_argument("invalid value, must be > 0");
+            }
+            params.speculative.draft.tree_temp = t;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE_TEMP"));
+    add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
