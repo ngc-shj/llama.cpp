@@ -2270,12 +2270,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
 
-        // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
-        // so only a growth of the buffers is a reallocation
+        // only a growth of the buffers is a reallocation: a scheduler that shares its buffers plans each new graph in
+        // buffers sized for the graphs of all its users, and a graph whose backend adds scratch and dep nodes by shape
+        // is planned again in the reserved buffers each time its node count changes
         const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
-        if (!shared) {
-            ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
-        }
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
@@ -2283,7 +2281,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
+        const size_t size_prev = ggml_backend_sched_get_buffers_size(sched);
         if (shared && sched->callback_grow != NULL) {
             sched->callback_grow(sched, sched->callback_grow_user_data);
         }
@@ -2293,7 +2291,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             return false;
         }
 
-        if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+        if (ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
