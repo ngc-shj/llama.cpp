@@ -518,7 +518,16 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    // called before a buffer that holds tensors is freed to grow it, see ggml_gallocr_set_free_callback
+    void (*free_callback)(void * user_data);
+    void * free_callback_user_data;
 };
+
+void ggml_gallocr_set_free_callback(ggml_gallocr_t galloc, void (*callback)(void * user_data), void * user_data) {
+    galloc->free_callback           = callback;
+    galloc->free_callback_user_data = user_data;
+}
 
 static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
     struct ggml_gallocr_buf_pool * pool = (struct ggml_gallocr_buf_pool *)calloc(1, sizeof(struct ggml_gallocr_buf_pool));
@@ -1015,6 +1024,9 @@ static bool ggml_gallocr_reserve_n_impl(
                 for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
+            }
+            if (galloc->buffers[i] != NULL && galloc->free_callback != NULL) {
+                galloc->free_callback(galloc->free_callback_user_data);
             }
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;

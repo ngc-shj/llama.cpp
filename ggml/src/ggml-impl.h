@@ -866,6 +866,9 @@ struct ggml_gallocr;
 // true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
+// callback runs before the allocator frees a buffer that holds tensors (to grow it): queued work may still use them
+void ggml_gallocr_set_free_callback(struct ggml_gallocr * galloc, void (*callback)(void * user_data), void * user_data);
+
 #ifdef __cplusplus
 }
 #endif

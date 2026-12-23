@@ -2217,6 +2217,39 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
+// the allocator is about to free a compute buffer to grow it: the queued work of this scheduler, and of the others
+// that share the buffer, may still use it, and the split inputs may move to a different address
+static void ggml_backend_sched_before_free(void * user_data) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+    }
+    if (ggml_gallocr_buf_pool_shared(sched->galloc) && sched->callback_grow != NULL) {
+        sched->callback_grow(sched, sched->callback_grow_user_data);
+    }
+}
+
+// true if every device of the scheduler queues the uploads of the user inputs behind its pending work
+static bool ggml_backend_sched_plans_ahead(ggml_backend_sched_t sched) {
+    if (!sched->deferred_uploads) {
+        return false;
+    }
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[i]);
+        if (dev == NULL) {
+            return false;
+        }
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        if (sched->backends[i]->iface.set_tensor_async == NULL || dev->iface.event_synchronize == NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
     if (sched->callback_realloc != NULL) {
         sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
@@ -2273,18 +2306,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // only a growth of the buffers is a reallocation: a scheduler that shares its buffers plans each new graph in
         // buffers sized for the graphs of all its users, and a graph whose backend adds scratch and dep nodes by shape
         // is planned again in the reserved buffers each time its node count changes
-        const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
-
-        // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        //
+        // a new plan in the same buffers needs no wait when the devices run the new graph and its uploads behind their
+        // queued work: only a buffer that grows is freed, see ggml_backend_sched_before_free(). A device that writes
+        // an input at once would write it under the graph that still runs
+        if (!ggml_backend_sched_plans_ahead(sched)) {
+            ggml_backend_sched_before_free(sched);
         }
-
         const size_t size_prev = ggml_backend_sched_get_buffers_size(sched);
-        if (shared && sched->callback_grow != NULL) {
-            sched->callback_grow(sched, sched->callback_grow_user_data);
-        }
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
@@ -2814,6 +2843,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+    ggml_gallocr_set_free_callback(sched->galloc, ggml_backend_sched_before_free, sched);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);
@@ -2957,6 +2987,7 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
 
     ggml_gallocr_free(sched->galloc);
     sched->galloc = ggml_gallocr_new_child(parent->galloc);
+    ggml_gallocr_set_free_callback(sched->galloc, ggml_backend_sched_before_free, sched);
 
     return sched;
 }
