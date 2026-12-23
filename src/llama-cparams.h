@@ -29,6 +29,10 @@ struct llama_cparams {
     int32_t  mtp_chain          = 0; // see llama_set_mtp_chain()
     bool     mtp_chain_accept   = false; // see llama_set_mtp_chain_accept()
 
+    // a draft that builds its tree on the device (llama_set_tree_build): nodes (0: off) and score temperature
+    int32_t  spec_tree_nodes    = 0;
+    float    spec_tree_temp     = 1.0f;
+
     // pipelined decode (llama_set_decode_pipeline): one-token steps read their token from pipe_ring[parity] and write
     // the argmax of their logits to pipe_ring[1 - parity], so a step can be submitted before the previous one ends
     struct ggml_tensor * pipe_ring   = nullptr;

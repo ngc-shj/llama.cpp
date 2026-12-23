@@ -1727,6 +1727,141 @@ void ggml_compute_forward_prefix_match(
     ((int32_t *) dst->data)[1] = m + 1;
 }
 
+// ggml_compute_forward_spec_tree
+
+void ggml_compute_forward_spec_tree(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * lat = dst->src[0];
+    const int32_t n_nodes = ggml_get_op_params_i32(dst, 0);
+    const int32_t top_k   = ggml_get_op_params_i32(dst, 1);
+    const float   temp    = ggml_get_op_params_f32(dst, 2);
+    const int64_t n_block = lat->ne[1];
+    const int32_t pos0    = ((const int32_t *) dst->src[1]->data)[0];
+
+    const auto row = [&](int64_t d) { return (const float *) ((const char *) lat->data + d*lat->nb[1]); };
+
+    // the frontier: children not taken yet, in the order they were added
+    struct cand { float logp; int32_t depth, k, parent; bool taken; };
+    std::vector<cand> front;
+    front.reserve((size_t) (n_nodes + 1)*top_k);
+
+    const auto expand = [&](float logp, int32_t depth, int32_t pred, int32_t node) {
+        const float * scores = row(depth) + top_k + (size_t) pred*top_k;
+        float s_max = scores[0];
+        for (int32_t k = 1; k < top_k; ++k) {
+            s_max = std::max(s_max, scores[k]);
+        }
+        float sum = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            sum += expf((scores[k] - s_max)/temp);
+        }
+        const float lse = logf(sum);
+        for (int32_t k = 0; k < top_k; ++k) {
+            front.push_back({ logp + (scores[k] - s_max)/temp - lse, depth, k, node, false });
+        }
+    };
+
+    const int64_t n_rows = n_nodes + 1;
+    int32_t * out = (int32_t *) dst->data;
+    for (int64_t i = 0; i < 4*n_rows; ++i) {
+        out[i] = 0;
+    }
+    out[1*n_rows] = -1;
+    out[2*n_rows] = pos0;
+    out[3*n_rows] = 1;
+
+    if (n_block > 1) {
+        expand(0.0f, 1, 0, -1);
+    }
+    int32_t n = 0;
+    while (n < n_nodes) {
+        int64_t best = -1;
+        for (size_t i = 0; i < front.size(); ++i) {
+            if (!front[i].taken && (best < 0 || front[i].logp > front[best].logp)) {
+                best = (int64_t) i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        cand & c = front[best];
+        c.taken = true;
+        const int64_t r  = n + 1;
+        const int32_t pr = c.parent + 1;
+        out[0*n_rows + r] = (int32_t) row(c.depth)[c.k];
+        out[1*n_rows + r] = pr;
+        out[2*n_rows + r] = pos0 + c.depth;
+        out[3*n_rows + r] = out[3*n_rows + pr] | (int32_t) (1u << r);
+        ++n;
+        if (c.depth + 1 < n_block) {
+            const cand cc = c; // expand() may move the frontier
+            expand(cc.logp, cc.depth + 1, cc.k, n - 1);
+        }
+    }
+    // rows no node reached (a lattice too short) stay chained to the anchor's last node
+    for (int64_t r = n + 1; r < n_rows; ++r) {
+        out[1*n_rows + r] = (int32_t) r - 1;
+        out[2*n_rows + r] = out[2*n_rows + r - 1] + 1;
+        out[3*n_rows + r] = out[3*n_rows + r - 1] | (int32_t) (1u << r);
+    }
+}
+
+// ggml_compute_forward_tree_mask
+
+template <typename T>
+static void ggml_compute_forward_tree_mask_impl(ggml_tensor * dst) {
+    const ggml_tensor * mask = dst->src[0];
+    const ggml_tensor * tree = dst->src[1];
+    const int32_t * cols = (const int32_t *) dst->src[2]->data;
+
+    const int64_t n_kv   = mask->ne[0];
+    const int64_t n_rows = mask->ne[1];
+    const int64_t n_tree = tree->ne[0];
+
+    const auto field = [&](int64_t f, int64_t r) { return *(const int32_t *) ((const char *) tree->data + f*tree->nb[1] + r*tree->nb[0]); };
+
+    const T * src = (const T *) mask->data;
+    T * out = (T *) dst->data;
+    const int32_t pos0 = field(2, 0);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        int64_t src_row = r;
+        if (r < n_tree) {
+            src_row = std::min<int64_t>(std::max<int64_t>(field(2, r) - pos0, 0), r);
+        }
+        memcpy(out + r*n_kv, src + src_row*n_kv, n_kv*sizeof(T));
+        if (r < n_tree) {
+            const uint32_t anc = (uint32_t) field(3, r);
+            for (int64_t k = 0; k < n_tree; ++k) {
+                if (cols[k] >= 0 && cols[k] < n_kv) {
+                    if constexpr (std::is_same_v<T, ggml_fp16_t>) {
+                        out[r*n_kv + cols[k]] = GGML_CPU_FP32_TO_FP16((anc >> k) & 1 ? 0.0f : -INFINITY);
+                    } else {
+                        out[r*n_kv + cols[k]] = (anc >> k) & 1 ? 0.0f : -INFINITY;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_tree_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    if (dst->type == GGML_TYPE_F16) {
+        ggml_compute_forward_tree_mask_impl<ggml_fp16_t>(dst);
+    } else {
+        ggml_compute_forward_tree_mask_impl<float>(dst);
+    }
+}
+
 // ggml_compute_forward_count_equal
 
 static void ggml_compute_forward_count_equal_i32(

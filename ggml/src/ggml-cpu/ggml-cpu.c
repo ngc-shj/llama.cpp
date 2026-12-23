@@ -2029,6 +2029,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_prefix_match(params, tensor);
             } break;
+        case GGML_OP_SPEC_TREE:
+            {
+                ggml_compute_forward_spec_tree(params, tensor);
+            } break;
+        case GGML_OP_TREE_MASK:
+            {
+                ggml_compute_forward_tree_mask(params, tensor);
+            } break;
         case GGML_OP_REPEAT:
             {
                 ggml_compute_forward_repeat(params, tensor);
@@ -2487,6 +2495,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ARGMAX:
         case GGML_OP_NGRAM_HASH:
         case GGML_OP_PREFIX_MATCH:
+        case GGML_OP_SPEC_TREE:
+        case GGML_OP_TREE_MASK:
             {
                 n_tasks = 1;
             } break;

@@ -1131,9 +1131,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "NGRAM_HASH",
     "PREFIX_MATCH",
+    "SPEC_TREE",
+    "TREE_MASK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1251,9 +1253,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "ngram_hash(x)",
     "prefix_match(a,b)",
+    "spec_tree(x)",
+    "tree_mask(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2658,6 +2662,51 @@ struct ggml_tensor * ggml_prefix_match(
     result->op     = GGML_OP_PREFIX_MATCH;
     result->src[0] = a;
     result->src[1] = b;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_spec_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * lattice,
+        struct ggml_tensor  * pos,
+        int32_t               n_nodes,
+        int32_t               top_k,
+        float                 temp) {
+    GGML_ASSERT(lattice->type == GGML_TYPE_F32 && pos->type == GGML_TYPE_I32 && ggml_nelements(pos) >= 1);
+    GGML_ASSERT(lattice->ne[0] >= (int64_t) top_k*(top_k + 1) && lattice->nb[0] == sizeof(float) && lattice->ne[2] == 1 && lattice->ne[3] == 1);
+    GGML_ASSERT(n_nodes >= 1 && n_nodes + 1 <= 32 && top_k >= 1 && top_k <= 32 && temp > 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_nodes + 1, 4);
+
+    int32_t params[3] = { n_nodes, top_k, 0 };
+    memcpy(&params[2], &temp, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_SPEC_TREE;
+    result->src[0] = lattice;
+    result->src[1] = pos;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_tree_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * tree,
+        struct ggml_tensor  * cols) {
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(mask) && mask->ne[2] == 1 && mask->ne[3] == 1);
+    GGML_ASSERT(tree->type == GGML_TYPE_I32 && tree->ne[1] >= 4 && tree->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(cols->type == GGML_TYPE_I32 && ggml_is_contiguous(cols) && ggml_nelements(cols) == tree->ne[0]);
+    GGML_ASSERT(tree->ne[0] <= 32 && tree->ne[0] <= mask->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, mask->type, GGML_MAX_DIMS, mask->ne);
+
+    result->op     = GGML_OP_TREE_MASK;
+    result->src[0] = mask;
+    result->src[1] = tree;
+    result->src[2] = cols;
 
     return result;
 }

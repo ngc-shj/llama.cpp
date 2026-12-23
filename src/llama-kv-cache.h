@@ -295,7 +295,8 @@ public:
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
     // tree verification, see llama_set_tree() and llama_tree_keep()
-    void tree_set(const int32_t * parent, int32_t n);
+    void tree_set(const int32_t * parent, int32_t n, bool dev = false);
+    void tree_reshape(const int32_t * parent, int32_t n); // the shape of a tree decoded with dev: its cells move to their depth
     void tree_keep(const int32_t * keep, int32_t n_keep);
     void tree_end(); // after the decode: the mask is done with the parents, the cells are kept for tree_keep()
 
@@ -374,6 +375,7 @@ private:
     // the parent of each token of the next tree ubatch (-1: the root), and the cells apply_ubatch() gave its tokens
     std::vector<int32_t>  tree_parent;
     std::vector<uint32_t> tree_cells;
+    bool                  tree_dev = false; // the graph masks the tree (ggml_tree_mask), the host fills a chain's mask
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

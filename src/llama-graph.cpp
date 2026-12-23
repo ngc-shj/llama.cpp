@@ -277,7 +277,7 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->pos && pos) {
+    if (ubatch->pos && pos && !pos_dev) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
@@ -1667,6 +1667,7 @@ void llm_graph_result::reset() {
     t_h_nextn     = nullptr;
 
     t_toks.clear();
+    t_tree = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1866,6 +1867,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     tok_src          (params.tok_src),
     tok_dev_out      (params.tok_dev_out),
     tok_dev_skip     (params.tok_dev_skip),
+    tree_dev_out     (params.tree_dev_out),
+    tree_pos_out     (params.tree_pos_out),
+    tree_src         (params.tree_src),
+    tree_pos_src     (params.tree_pos_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -3207,8 +3212,14 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
 
     auto & cur = inp->pos;
 
-    cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
-    ggml_set_input(cur);
+    if (tree_pos_src && hparams.n_pos_per_embd() == 1 && tree_pos_src->ne[0] == n_tokens) {
+        // the positions of a tree batch, written by the draft that built it
+        cur = tree_pos_src;
+        inp->pos_dev = true;
+    } else {
+        cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
+        ggml_set_input(cur);
+    }
     cb(cur, "inp_pos", -1);
 
     res->add_input(std::move(inp));
@@ -3711,7 +3722,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const bool is_swa = hparams.is_swa(il);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw : inp->self_attn_mask.raw;
+    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.kq() : inp->self_attn_mask.kq();
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
 
     // [TAG_NO_CACHE_PAD]
@@ -3779,8 +3790,21 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    build_tree_mask(inp->self_attn_mask);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_tree_mask(llm_attn_mask & mask) const {
+    if (!tree_src || tree_src->ne[0] != n_tokens || !mask.raw || mask.rows || mask.block_uniform || mask.raw->ne[2] != 1 || mask.raw->ne[3] != 1) {
+        return;
+    }
+    ggml_tensor * tree = tree_src;
+    mask.tree_cols = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(mask.tree_cols);
+    cb(mask.tree_cols, "tree_cols", -1);
+    mask.tree = ggml_tree_mask(ctx0, mask.raw, tree, mask.tree_cols);
+    cb(mask.tree, "tree_mask", -1);
 }
 
 static void build_attn_scale_kv_inputs(
@@ -4241,7 +4265,7 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
+    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.kq()  : inp->self_attn_mask.kq();
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
 
     return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
@@ -4288,7 +4312,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw : inp->self_attn_mask.raw;
+    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.kq() : inp->self_attn_mask.kq();
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
 
     // MLA-style attention: the cached K is used as V
@@ -4472,6 +4496,9 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
         inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
     }
+
+    build_tree_mask(inp->self_attn_mask);
+    build_tree_mask(inp->self_attn_mask_swa);
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
     inp->self_v_rot = mctx_cur->get_base()->get_v_rot();
@@ -5178,8 +5205,8 @@ void llm_graph_context::build_tokens_dev() const {
         return;
     }
 
-    // with backend samplers, build_sampling() writes the sampled ids
-    if (!tok_dev_out || !samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
+    // with backend samplers, build_sampling() writes the sampled ids; a tree wrote its own (ggml_spec_tree)
+    if (!tok_dev_out || res->t_tree || !samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
         return;
     }
 

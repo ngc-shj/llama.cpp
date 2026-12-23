@@ -2197,7 +2197,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         }
 
         // a tree ubatch: each token sees the cache before the batch and its ancestors, not the other branches
-        if (!tree_parent.empty() && tree_cells.size() == n_tokens && tree_parent.size() == n_tokens) {
+        if (!tree_dev && !tree_parent.empty() && tree_cells.size() == n_tokens && tree_parent.size() == n_tokens) {
             GGML_ASSERT(rows == nullptr && n_stream == 1 && !attn_mask.block_uniform && ggml_is_contiguous(dst));
             if (dst->type == GGML_TYPE_F16) {
                 set_input_attn_mask_tree((ggml_fp16_t *) dst->data, n_kv, tree_parent, tree_cells);
@@ -2210,11 +2210,22 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
     }
+
+    // the cells of the rows of a tree the graph masks
+    if (attn_mask.tree_cols && attn_mask.tree_cols->buffer) {
+        ggml_tensor * dst = attn_mask.tree_cols;
+        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+        int32_t * data = (int32_t *) dst->data;
+        for (int64_t i = 0; i < dst->ne[0]; ++i) {
+            data[i] = i < (int64_t) tree_cells.size() ? (int32_t) tree_cells[i] : -1;
+        }
+    }
 }
 
-void llama_kv_cache::tree_set(const int32_t * parent, int32_t n) {
+void llama_kv_cache::tree_set(const int32_t * parent, int32_t n, bool dev) {
     tree_parent.assign(parent, parent + n);
     tree_cells.clear();
+    tree_dev = dev;
     for (int32_t i = 0; i < n; ++i) {
         GGML_ASSERT(parent[i] < i);
     }
@@ -2222,6 +2233,37 @@ void llama_kv_cache::tree_set(const int32_t * parent, int32_t n) {
 
 void llama_kv_cache::tree_end() {
     tree_parent.clear();
+    tree_dev = false;
+}
+
+void llama_kv_cache::tree_reshape(const int32_t * parent, int32_t n) {
+    if (tree_cells.size() != (size_t) n || n == 0) {
+        return;
+    }
+    auto & cells = v_cells[0];
+    // the batch went in as a chain from the root's position: each cell moves to the position of its depth
+    const llama_pos pos0 = cells.pos_get(tree_cells[0]);
+    std::vector<llama_pos> pos(n, pos0);
+    for (int32_t i = 1; i < n; ++i) {
+        GGML_ASSERT(parent[i] >= 0 && parent[i] < i);
+        pos[i] = pos[parent[i]] + 1;
+    }
+    for (int32_t i = 1; i < n; ++i) {
+        const uint32_t idx = tree_cells[i];
+        if (cells.is_empty(idx) || cells.pos_get(idx) == pos[i]) {
+            continue;
+        }
+        const auto seq = cells.seq_get_all(idx);
+        const auto ext = cells.ext_get(idx);
+        cells.rm(idx);
+        cells.pos_set(idx, pos[i]);
+        cells.ext_set(idx, ext);
+        for (llama_seq_id s = 0; s < (llama_seq_id) seq.size(); ++s) {
+            if (seq.test(s)) {
+                cells.seq_add(idx, s);
+            }
+        }
+    }
 }
 
 void llama_kv_cache::tree_keep(const int32_t * keep, int32_t n_keep) {

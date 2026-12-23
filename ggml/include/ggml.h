@@ -441,6 +441,8 @@ extern "C" {
 
         GGML_OP_NGRAM_HASH,
         GGML_OP_PREFIX_MATCH,
+        GGML_OP_SPEC_TREE,
+        GGML_OP_TREE_MASK,
 
         GGML_OP_COUNT,
     };
@@ -959,6 +961,29 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
+
+    // a best-first tree of n_nodes draft tokens over a lattice of candidates (F32 [>= top_k*(top_k + 1), n_block]): row d
+    // holds the ids of its top_k candidates, then top_k rows of top_k transition scores, one per candidate of row d - 1.
+    // The tree grows from candidate 0 of row 0 by the highest path log-probability (scores divided by temp, then
+    // log-softmax), ties to the earlier child. Result I32 [n_nodes + 1, 4], one column per batch row (row 0 the anchor):
+    // the token id, the row of the parent (-1 for row 0), the position pos[0] + depth, and the bits of the rows of the
+    // ancestors and itself; n_nodes + 1 <= 32
+    GGML_API struct ggml_tensor * ggml_spec_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * lattice,
+            struct ggml_tensor  * pos,
+            int32_t               n_nodes,
+            int32_t               top_k,
+            float                 temp);
+
+    // the KQ mask (F16 or F32 [n_kv, n_rows]) of a tree batch from the one of a chain at the same first position: row r
+    // of the tree (I32 [n_tree, 4] as from ggml_spec_tree) takes the row of its depth, and its columns cols (I32 [n_tree],
+    // the cells of the tree rows) show its ancestors only; rows from n_tree on are copied
+    GGML_API struct ggml_tensor * ggml_tree_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * tree,
+            struct ggml_tensor  * cols);
 
     // the same hash with the n-gram window on the device: the predecessors of row i are rows i-1, i-2, .. of tok, then
     // prev (I32 [n_gram - 1], oldest first, < 0 for none); an eos (or none) in the window reads as eos for it and every

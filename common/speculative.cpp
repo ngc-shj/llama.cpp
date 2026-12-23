@@ -1924,6 +1924,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     llama_seq_id deferred_seq = -1;
     int32_t      deferred_n_block = 0;
     int32_t      deferred_tree    = 0; // nodes of a deferred tree draft, built from the lattice in collect()
+    bool         deferred_tree_dev = false; // the deferred tree was built on the device (llama_set_tree_build)
+    int          tree_dev = -1;             // the draft graph builds a tree of params.tree nodes (-1: not set up yet)
 
     void dev_tokens_init() {
         const char * env = getenv("LLAMA_SPEC_DEV_TOKENS");
@@ -2064,14 +2066,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         const llama_seq_id defer_tree = tree_defer && defer_seq < 0 && i_block_beg[0] == 0 && dparams[0].allow_deferred && dparams[0].tree_parent &&
             !(params.probabilistic && dparams[0].result_q) && params.p_min <= 0.0f && batch.size() == n_block[0] ? 0 : -1;
 
+        // the graph builds the tree too, the verify reads it on the device: a tree of the size the graph builds
+        if (defer_tree >= 0 && tree_dev < 0) {
+            const char * env = getenv("LLAMA_SPEC_TREE_DEV");
+            tree_dev = dev_tokens > 0 && params.tree > 0 && (env == nullptr || atoi(env) != 0) &&
+                llama_set_tree_build(ctx_dft, params.tree, params.tree_temp) ? 1 : 0;
+            LOG_INF("%s: DFlash2 tree of %d nodes built on the %s\n", __func__, params.tree, tree_dev ? "device" : "host");
+        }
+        const int32_t n_nodes_tree = defer_tree >= 0 ? (dparams[0].n_max > 0 ? std::min(dparams[0].n_max, params.tree) : params.tree) : 0;
+        const bool defer_tree_dev = defer_tree >= 0 && tree_dev > 0 && n_nodes_tree == params.tree && n_nodes_tree >= std::max(1, params.n_min) &&
+            llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[0].id_last);
+
         // a deferred draft leaves the lattice on the device: its host copy would wait for the draft to finish
-        if (defer_seq >= 0) {
+        if (defer_seq >= 0 || defer_tree_dev) {
             llama_set_embeddings_nextn_cols(ctx_dft, -1);
         }
 
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        if (defer_seq >= 0) {
+        if (defer_seq >= 0 || defer_tree_dev) {
             llama_set_embeddings_nextn_cols(ctx_dft, selector_top_k * (selector_top_k + 1));
         }
         if (ret != 0) {
@@ -2089,10 +2102,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 for (int32_t i = 0; i < n_nodes; ++i) {
                     (*dp.tree_parent)[i] = i - 1;
                 }
-                dp.deferred      = true;
-                deferred_seq     = defer_tree;
-                deferred_n_block = n_block[defer_tree];
-                deferred_tree    = n_nodes;
+                dp.deferred       = true;
+                dp.tree_dev       = defer_tree_dev;
+                deferred_seq      = defer_tree;
+                deferred_n_block  = n_block[defer_tree];
+                deferred_tree     = n_nodes;
+                deferred_tree_dev = defer_tree_dev;
                 return;
             }
         }
@@ -2213,6 +2228,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         auto & dp     = dparams[seq_id];
         auto & result = *dp.result; // may have been truncated to n_max
+
+        if (deferred_tree > 0 && deferred_tree_dev) {
+            const int32_t n_nodes = deferred_tree;
+            deferred_tree     = 0;
+            deferred_tree_dev = false;
+            // the tree the graph built: token, parent row, position, ancestor bits of each batch row (row 0 the anchor)
+            std::vector<int32_t> tree(4*(n_nodes + 1));
+            GGML_ASSERT(llama_get_tree_dev(params.ctx_dft, tree.data(), n_nodes + 1));
+            result.resize(n_nodes);
+            dp.tree_parent->resize(n_nodes);
+            for (int32_t i = 0; i < n_nodes; ++i) {
+                result[i] = tree[i + 1];
+                (*dp.tree_parent)[i] = tree[(n_nodes + 1) + i + 1] - 1;
+            }
+            dp.deferred = false;
+            dp.tree_dev = false;
+            return;
+        }
 
         if (deferred_tree > 0) {
             const int32_t n_nodes = deferred_tree;

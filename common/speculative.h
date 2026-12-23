@@ -89,6 +89,9 @@ struct common_speculative_draft_params {
     // a tree draft: set it to have a drafter that can make one fill result with the tree's nodes, each after its parent,
     // and this with the parent of each (-1: the token before the draft); left empty by a chain draft
     std::vector<int32_t> * tree_parent = nullptr;
+    // set by the drafter with deferred: the placeholders are a chain of the tree's size and the tree's shape is on the
+    // device too; the verify reads it there (llama_set_tree_dev), the collect gives tree_parent
+    bool tree_dev = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

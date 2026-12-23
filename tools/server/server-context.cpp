@@ -5449,7 +5449,9 @@ private:
                 slot_deferred = &slot;
             }
         }
-        const bool tokens_dev = slot_deferred && slot_deferred->spec_tree_parent.empty() && off == 0 &&
+        // a tree built on the device: its tokens, positions and mask are read there too, its shape comes with the collect
+        const bool tree_dev = slot_deferred && common_speculative_get_draft_params(spec.get(), slot_deferred->id).tree_dev;
+        const bool tokens_dev = slot_deferred && (slot_deferred->spec_tree_parent.empty() || tree_dev) && off == 0 &&
             batch.view.size() == (int32_t) slot_deferred->spec_draft.size() + 1 &&
             !slot_deferred->spec_i_batch.empty() && slot_deferred->spec_i_batch[0] == 0;
         if (slot_deferred && !tokens_dev) {
@@ -5465,15 +5467,23 @@ private:
                 slot_tree = &slot;
             }
         }
-        if (slot_tree) {
+        const auto tree_parent_rows = [&]() {
             const auto & tree_parent = slot_tree->spec_tree_parent;
-            GGML_ASSERT(off == 0 && batch.view.size() == (int32_t) tree_parent.size() + 1 && slot_tree->spec_i_batch[0] == 0);
             std::vector<int32_t> parent(tree_parent.size() + 1, -1);
             for (size_t i = 0; i < tree_parent.size(); ++i) {
                 parent[i + 1] = tree_parent[i] + 1;
             }
-            GGML_ASSERT(llama_set_tree(ctx_tgt, parent.data(), (int32_t) parent.size()));
-            tree_parent_batch = std::move(parent);
+            return parent;
+        };
+        const bool tree_on_dev = slot_tree && tree_dev && tokens_dev && slot_tree == slot_deferred;
+        if (slot_tree) {
+            GGML_ASSERT(off == 0 && batch.view.size() == (int32_t) slot_tree->spec_tree_parent.size() + 1 && slot_tree->spec_i_batch[0] == 0);
+            if (tree_on_dev) {
+                GGML_ASSERT(llama_set_tree_dev(ctx_tgt, batch.view.size()));
+            } else {
+                tree_parent_batch = tree_parent_rows();
+                GGML_ASSERT(llama_set_tree(ctx_tgt, tree_parent_batch.data(), (int32_t) tree_parent_batch.size()));
+            }
         }
 
         // the draft takes the whole tree too, with the same mask, and frees the rejected branches after the walk; a
@@ -5499,6 +5509,11 @@ private:
             if (tokens_dev) {
                 // the injection below reuses the draft context
                 spec_collect(*slot_deferred, off);
+            }
+            if (tree_on_dev && ret == 0) {
+                // the shape is known now: the target's cells go to the positions of their depth
+                tree_parent_batch = tree_parent_rows();
+                llama_tree_reshape(ctx_tgt, tree_parent_batch.data(), (int32_t) tree_parent_batch.size());
             }
             if (ret == 0 && spec && common_speculative_process_on_device(spec.get())) {
                 spec_ok     = spec_process();

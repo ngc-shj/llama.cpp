@@ -1339,6 +1339,19 @@ extern "C" {
     // Ends a tree decode: keeps the cells of the batch tokens listed in keep (a path from the root) and frees the others
     LLAMA_API void llama_tree_keep(struct llama_context * ctx, const int32_t * keep, int32_t n_keep);
 
+    // A tree built on the device. llama_set_tree_build: the decodes of a DFlash2 draft context with a token device
+    // buffer (llama_set_tokens_dev) build a best-first tree of n_nodes (+ the anchor row, <= 32 rows; 0: off) from their
+    // lattice, scores divided by temp, into its token device buffer (rows 1..) and a tree buffer, read back with
+    // llama_get_tree_dev (I32 [4][n_rows]: token, parent row, position, ancestor bits; it waits for the draft).
+    // llama_set_tree_dev: the next decode of the target, which reads its token ids from the draft
+    // (llama_set_tokens_dev_next), is that tree of n rows: it goes in as a chain from its first position, the graph
+    // takes the positions and the mask from the device. Once the shape is known, llama_tree_reshape moves its cells to
+    // the positions of their depth (parent as for llama_set_tree), before llama_tree_keep.
+    LLAMA_API bool llama_set_tree_build(struct llama_context * ctx, int32_t n_nodes, float temp);
+    LLAMA_API bool llama_get_tree_dev  (struct llama_context * ctx, int32_t * data, int32_t n_rows);
+    LLAMA_API bool llama_set_tree_dev  (struct llama_context * ctx, int32_t n);
+    LLAMA_API void llama_tree_reshape  (struct llama_context * ctx, const int32_t * parent, int32_t n);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

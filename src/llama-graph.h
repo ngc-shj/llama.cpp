@@ -200,6 +200,8 @@ public:
 
     ggml_tensor * pos = nullptr; // I32 [n_batch]
 
+    bool pos_dev = false; // pos is a view of another context's tree device buffer, not an input
+
     const uint32_t n_pos_per_embd = 1;
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
@@ -398,6 +400,13 @@ struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
+
+    // a tree batch whose shape is on the device (llama_set_tree_dev): raw is the mask of a chain, tree the one the
+    // attention reads, tree_cols (I32 [n_tokens]) the cells of the batch rows
+    ggml_tensor * tree      = nullptr;
+    ggml_tensor * tree_cols = nullptr;
+
+    ggml_tensor * kq() const { return tree ? tree : raw; }
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
@@ -923,6 +932,10 @@ struct llm_graph_params {
     ggml_tensor * tok_src       = nullptr; // ctx_tokens_src's token device buffer (read), see llama_set_tokens_dev_next()
     ggml_tensor * tok_dev_out   = nullptr; // own token device buffer (write), see llama_set_tokens_dev()
     int32_t       tok_dev_skip  = 0;
+    ggml_tensor * tree_dev_out  = nullptr; // own tree device buffer (write), see llama_set_tree_build()
+    ggml_tensor * tree_pos_out  = nullptr; // and the positions of the tree
+    ggml_tensor * tree_src      = nullptr; // ctx_tokens_src's tree device buffer (read), see llama_set_tree_dev()
+    ggml_tensor * tree_pos_src  = nullptr;
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1020,6 +1033,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.spec_tree_nodes != other.cparams.spec_tree_nodes || cparams.spec_tree_temp != other.cparams.spec_tree_temp) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1033,6 +1050,10 @@ struct llm_graph_params {
             tok_src       == other.tok_src       &&
             tok_dev_out   == other.tok_dev_out   &&
             tok_dev_skip  == other.tok_dev_skip  &&
+            tree_dev_out  == other.tree_dev_out  &&
+            tree_pos_out  == other.tree_pos_out  &&
+            tree_src      == other.tree_src      &&
+            tree_pos_src  == other.tree_pos_src  &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1105,6 +1126,7 @@ public:
     // the greedy pick of each output row (i32, one tensor per row) when the model has it without the logits: the device
     // ids (llama_set_tokens_dev) are taken from these, and a graph that sets them may leave t_logits unset
     std::vector<ggml_tensor *> t_toks;
+    ggml_tensor * t_tree = nullptr; // the tree a draft built into its tree device buffer (ggml_spec_tree)
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1242,6 +1264,10 @@ struct llm_graph_context {
     ggml_tensor * tok_src;
     ggml_tensor * tok_dev_out;
     int32_t       tok_dev_skip;
+    ggml_tensor * tree_dev_out;
+    ggml_tensor * tree_pos_out;
+    ggml_tensor * tree_src;
+    ggml_tensor * tree_pos_src;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1691,6 +1717,9 @@ struct llm_graph_context {
     void build_tokens_dev() const;
     // ids read from another context's token buffer, copied to our own, see llama_context::synchronize()
     void build_tok_src_copy(ggml_tensor * ids) const;
+
+    // the mask a tree batch reads, see llm_attn_mask::tree
+    void build_tree_mask(llm_attn_mask & mask) const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;

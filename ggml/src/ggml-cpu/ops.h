@@ -39,6 +39,8 @@ void ggml_compute_forward_argmax(const struct ggml_compute_params * params, stru
 void ggml_compute_forward_count_equal(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_ngram_hash(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_prefix_match(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_spec_tree(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_tree_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_repeat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_repeat_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_concat(const struct ggml_compute_params * params, struct ggml_tensor * dst);

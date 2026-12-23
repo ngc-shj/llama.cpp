@@ -5,6 +5,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -450,6 +451,117 @@ int main() {
         const auto [next, seen_next] = add({ 5 });
         GGML_ASSERT(seen_next[0][cells[0]] && seen_next[0][cells[2]] && seen_next[0][cells[3]] && seen_next[0][next[0]]);
         // and fills the cell of the rejected branch, so the used range does not grow with the branches
+        GGML_ASSERT(next[0] == cells[1]);
+    }
+
+    // a tree whose shape is on the device (llama_set_tree_dev): it goes in as a chain, ggml_tree_mask turns the chain's
+    // mask into the tree's, and the cells move to the positions of their depth once the shape is known
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size = 16;
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        // the rows of the mask (1 where a token sees a cell) after the graph's ggml_tree_mask, given the tree
+        auto add = [&](const std::vector<llama_pos> & pos_in, const std::vector<int32_t> * tree) {
+            const uint32_t n = (uint32_t) pos_in.size();
+            std::vector<llama_token>    tokens(n, 0);
+            std::vector<llama_pos>      pos = pos_in;
+            std::vector<int32_t>        n_seq_id(n, 1);
+            llama_seq_id                seq0 = 0;
+            std::vector<llama_seq_id *> seq_id(n, &seq0);
+            std::vector<int8_t>         output(n, 1);
+            int32_t                     seq_idx[LLAMA_MAX_SEQ];
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[0] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = tokens.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_id.data();
+            ubatch.seq_id_unq   = &seq0;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = output.data();
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+
+            ggml_context_ptr ctx(ggml_init({ 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+            llm_attn_mask mask;
+            mask.raw = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, kv_size, n, 1, 1);
+            ggml_tensor * t_tree = nullptr;
+            if (tree) {
+                mask.tree_cols = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
+                t_tree = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n, 4);
+                mask.tree = ggml_tree_mask(ctx.get(), mask.raw, t_tree, mask.tree_cols);
+            }
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            kv.set_input_attn_mask(mask, &ubatch, true);
+            if (tree) {
+                ggml_backend_tensor_set(t_tree, tree->data(), 0, tree->size()*sizeof(int32_t));
+                ggml_backend_ptr cpu(ggml_backend_cpu_init());
+                ggml_cgraph * gf = ggml_new_graph(ctx.get());
+                ggml_build_forward_expand(gf, mask.tree);
+                GGML_ASSERT(ggml_backend_graph_compute(cpu.get(), gf) == GGML_STATUS_SUCCESS);
+            }
+
+            std::vector<std::vector<int>> seen(n, std::vector<int>(kv_size));
+            std::vector<ggml_fp16_t> data(kv_size*n);
+            ggml_backend_tensor_get(mask.kq(), data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            for (uint32_t i = 0; i < n; ++i) {
+                for (uint32_t j = 0; j < kv_size; ++j) {
+                    seen[i][j] = ggml_fp16_to_fp32(data[i*kv_size + j]) == 0.0f;
+                }
+            }
+            return std::make_pair(sinfo.idxs[0], seen);
+        };
+
+        const auto prefix = add({ 0, 1 }, nullptr).first;
+
+        // root at 2, two children at 3, a grandchild at 4 under the second: as ggml_spec_tree writes it
+        const std::vector<int32_t> parent = { -1, 0, 0, 2 };
+        const std::vector<int32_t> tree = {
+            0, 0, 0, 0,                            // tokens
+            -1, 0, 0, 2,                           // parent rows
+            2, 3, 3, 4,                            // positions
+            0b0001, 0b0011, 0b0101, 0b1101,        // ancestors and itself
+        };
+        const std::vector<int32_t> chain = { -1, 0, 1, 2 };
+        kv.tree_set(chain.data(), (int32_t) chain.size(), true);
+        const auto   res   = add({ 2, 3, 4, 5 }, &tree);
+        const auto & cells = res.first;
+        const auto & seen  = res.second;
+
+        const auto sees = [&](int32_t i, uint32_t cell) { return seen[i][cell] != 0; };
+        for (int32_t i = 0; i < 4; ++i) {
+            GGML_ASSERT(sees(i, prefix[0]) && sees(i, prefix[1]) && sees(i, cells[0]) && sees(i, cells[i]));
+        }
+        GGML_ASSERT(!sees(1, cells[2]) && !sees(2, cells[1]));
+        GGML_ASSERT(!sees(3, cells[1]) && sees(3, cells[2]));
+        GGML_ASSERT(!sees(0, cells[1]) && !sees(1, cells[3]));
+        kv.tree_end();
+
+        // the chain's positions until the shape is known
+        GGML_ASSERT(kv.seq_pos_max(0) == 5);
+        kv.tree_reshape(parent.data(), (int32_t) parent.size());
+        GGML_ASSERT(kv.seq_pos_max(0) == 4);
+
+        const std::vector<int32_t> keep = { 0, 2, 3 };
+        kv.tree_keep(keep.data(), (int32_t) keep.size());
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 4);
+
+        const auto [next, seen_next] = add({ 5 }, nullptr);
+        GGML_ASSERT(seen_next[0][cells[0]] && seen_next[0][cells[2]] && seen_next[0][cells[3]] && seen_next[0][next[0]]);
         GGML_ASSERT(next[0] == cells[1]);
     }
 

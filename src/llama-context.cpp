@@ -2302,6 +2302,56 @@ bool llama_context::set_tokens_dev_rows(int64_t row0, int64_t n_rows, const llam
     return true;
 }
 
+bool llama_context::set_tree_build(int32_t n_nodes, float temp) {
+    if (n_nodes < 0 || n_nodes + 1 > 32 || !(temp > 0.0f) || (n_nodes > 0 && tok_dev == nullptr)) {
+        return false;
+    }
+    if (cparams.spec_tree_nodes == n_nodes && cparams.spec_tree_temp == temp) {
+        return true;
+    }
+    synchronize();
+    sched_need_reserve = true;
+    cparams.spec_tree_nodes = 0;
+    cparams.spec_tree_temp  = temp;
+    tree_dev     = nullptr;
+    tree_pos_dev = nullptr;
+    buf_tree_dev.reset();
+    ctx_tree_dev.reset();
+    if (n_nodes == 0) {
+        return true;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_tree_dev.reset(ggml_init(params));
+    tree_dev     = ggml_new_tensor_2d(ctx_tree_dev.get(), GGML_TYPE_I32, n_nodes + 1, 4);
+    tree_pos_dev = ggml_new_tensor_1d(ctx_tree_dev.get(), GGML_TYPE_I32, n_nodes + 1);
+    ggml_set_name(tree_dev,     "tree_dev");
+    ggml_set_name(tree_pos_dev, "tree_pos_dev");
+    buf_tree_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tree_dev.get(), ggml_backend_dev_buffer_type(tok_dev_dev)));
+    if (!buf_tree_dev) {
+        tree_dev     = nullptr;
+        tree_pos_dev = nullptr;
+        ctx_tree_dev.reset();
+        return false;
+    }
+    ggml_backend_buffer_clear(buf_tree_dev.get(), 0);
+    cparams.spec_tree_nodes = n_nodes;
+    return true;
+}
+
+bool llama_context::get_tree_dev(int32_t * data, int32_t n_rows) {
+    if (tree_dev == nullptr || n_rows != tree_dev->ne[0]) {
+        return false;
+    }
+    synchronize();
+    ggml_backend_tensor_get(tree_dev, data, 0, 4*n_rows*sizeof(int32_t));
+    return true;
+}
+
 bool llama_context::set_ctx_tokens_src(llama_context * ctx_src) {
     ctx_tokens_src = nullptr;
     if (ctx_src == nullptr) {
@@ -3249,8 +3299,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     const int32_t n_tokens_dev = tokens_dev_next;
+    const bool    tree_dev_cur = tree_dev_next;
     tokens_dev_next = 0;
+    tree_dev_next   = false;
     tok_src_cur     = nullptr;
+    tree_src_cur    = nullptr;
+    tree_pos_src_cur = nullptr;
+    if (tree_dev_cur && (n_tokens_dev == 0 || ctx_tokens_src == nullptr || ctx_tokens_src->tree_dev == nullptr ||
+                n_tokens_dev != ctx_tokens_src->tree_dev->ne[0])) {
+        LLAMA_LOG_ERROR("%s: cannot read a tree of %d rows from the device\n", __func__, n_tokens_dev);
+        return -1;
+    }
     if (n_tokens_dev > 0 && (ctx_tokens_src == nullptr || n_tokens_dev != (int32_t) batch_inp.tokens.size() ||
                 n_tokens_dev > (int32_t) cparams.n_ubatch || n_tokens_dev > ctx_tokens_src->tok_dev->ne[0])) {
         LLAMA_LOG_ERROR("%s: cannot read %d token ids from the device for a batch of %zu\n", __func__, n_tokens_dev, batch_inp.tokens.size());
@@ -3494,6 +3553,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         tokens_backend = backend_from_dev(tokens_src->tok_dev_dev);
         pending_waits.emplace_back(tokens_backend, tokens_src->ev_tok_written.get());
         tok_src_cur = tokens_src->tok_dev;
+        tree_src_cur     = tree_dev_cur ? tokens_src->tree_dev     : nullptr;
+        tree_pos_src_cur = tree_dev_cur ? tokens_src->tree_pos_dev : nullptr;
     }
     // the graph writes the token device buffer: after its reader is done with it
     if (tok_dev && ev_tok_read_recorded) {
@@ -3595,7 +3656,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (layer_inp_dev && ev_layer_inp_written) {
             ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
         }
-        if (tok_dev && !res->t_sampled.empty()) {
+        if (tok_dev && (!res->t_sampled.empty() || res->t_tree)) {
             ggml_backend_event_record(ev_tok_written.get(), tok_backend);
         }
 
@@ -3811,6 +3872,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_record(tokens_src->ev_tok_read.get(), tokens_backend);
         tokens_src->ev_tok_read_recorded = true;
         tok_src_cur = nullptr;
+        tree_src_cur = nullptr;
+        tree_pos_src_cur = nullptr;
     }
     if (inject_src) {
         if (inject_backend) {
@@ -4419,6 +4482,10 @@ llm_graph_params llama_context::graph_params(
         /*.tok_src       =*/ tok_src_cur,
         /*.tok_dev_out   =*/ tok_dev,
         /*.tok_dev_skip  =*/ tok_dev_skip,
+        /*.tree_dev_out  =*/ cparams.spec_tree_nodes > 0 ? tree_dev     : nullptr,
+        /*.tree_pos_out  =*/ cparams.spec_tree_nodes > 0 ? tree_pos_dev : nullptr,
+        /*.tree_src      =*/ tree_src_cur,
+        /*.tree_pos_src  =*/ tree_pos_src_cur,
         /*.w_scales      =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -6298,6 +6365,37 @@ bool llama_set_tree(llama_context * ctx, const int32_t * parent, int32_t n) {
     }
     ctx->set_tree_tokens(kvs.empty() ? 0 : n);
     return !kvs.empty();
+}
+
+bool llama_set_tree_dev(llama_context * ctx, int32_t n) {
+    const auto kvs = tree_kv_caches(llama_get_memory(ctx));
+    if (kvs.empty() || n < 1 || n > 32) {
+        return false;
+    }
+    std::vector<int32_t> chain(n);
+    for (int32_t i = 0; i < n; ++i) {
+        chain[i] = i - 1;
+    }
+    for (auto * kv : kvs) {
+        kv->tree_set(chain.data(), n, true);
+    }
+    ctx->set_tree_tokens(n);
+    ctx->set_tree_dev_next(true);
+    return true;
+}
+
+void llama_tree_reshape(llama_context * ctx, const int32_t * parent, int32_t n) {
+    for (auto * kv : tree_kv_caches(llama_get_memory(ctx))) {
+        kv->tree_reshape(parent, n);
+    }
+}
+
+bool llama_set_tree_build(llama_context * ctx, int32_t n_nodes, float temp) {
+    return ctx->set_tree_build(n_nodes, temp);
+}
+
+bool llama_get_tree_dev(llama_context * ctx, int32_t * data, int32_t n_rows) {
+    return ctx->get_tree_dev(data, n_rows);
 }
 
 void llama_tree_keep(llama_context * ctx, const int32_t * keep, int32_t n_keep) {

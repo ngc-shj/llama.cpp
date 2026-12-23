@@ -781,6 +781,136 @@ struct test_argmax : public test_case {
     }
 };
 
+// GGML_OP_SPEC_TREE
+struct test_spec_tree : public test_case {
+    const int n_block;
+    const int top_k;
+    const int n_nodes;
+    const float temp;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_block, top_k, n_nodes, temp);
+    }
+
+    test_spec_tree(int n_block = 16, int top_k = 16, int n_nodes = 15, float temp = 1.0f)
+        : n_block(n_block), top_k(top_k), n_nodes(n_nodes), temp(temp) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // rows wider than the lattice, as in the DFlash2 draft
+        ggml_tensor * lat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, top_k*(top_k + 1) + 7, n_block);
+        ggml_set_name(lat, "lat");
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_block);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * out = ggml_spec_tree(ctx, lat, pos, n_nodes, top_k, temp);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        std::uniform_real_distribution<float> score(-4.0f, 4.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lat") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    float * row = data.data() + r*t->ne[0];
+                    for (int k = 0; k < top_k; ++k) {
+                        row[k] = (float) (1000*r + 7*k + 3); // distinct candidate ids
+                    }
+                    for (int64_t i = top_k; i < t->ne[0]; ++i) {
+                        row[i] = score(rng);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "pos") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = 4321 + (int32_t) i;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
+// GGML_OP_TREE_MASK
+struct test_tree_mask : public test_case {
+    const ggml_type type;
+    const int64_t n_kv;
+    const int64_t n_rows;
+    const int n_tree;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, n_kv, n_rows, n_tree);
+    }
+
+    test_tree_mask(ggml_type type = GGML_TYPE_F16, int64_t n_kv = 1024, int64_t n_rows = 16, int n_tree = 16)
+        : type(type), n_kv(n_kv), n_rows(n_rows), n_tree(n_tree) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, type, n_kv, n_rows);
+        ggml_set_name(mask, "mask");
+        // the tree as a view of a wider buffer, as the target reads the draft's
+        ggml_tensor * buf  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_tree + 5);
+        ggml_set_name(buf, "tree");
+        ggml_tensor * tree = ggml_view_2d(ctx, buf, n_tree, 4, n_tree*sizeof(int32_t), 0);
+        ggml_tensor * cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tree);
+        ggml_set_name(cols, "cols");
+
+        ggml_tensor * out = ggml_tree_mask(ctx, mask, tree, cols);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(4321);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "mask") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = rng() % 3 == 0 ? -INFINITY : 0.0f;
+                }
+                if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> h(data.size());
+                    ggml_fp32_to_fp16_row(data.data(), h.data(), (int64_t) data.size());
+                    ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                }
+            } else if (strcmp(t->name, "tree") == 0) {
+                // a random tree: parents before their children, depth = parent's + 1
+                std::vector<int32_t> data(ggml_nelements(t), 0);
+                int32_t * par = data.data() + 1*n_tree;
+                int32_t * pos = data.data() + 2*n_tree;
+                int32_t * anc = data.data() + 3*n_tree;
+                par[0] = -1; pos[0] = 777; anc[0] = 1;
+                for (int r = 1; r < n_tree; ++r) {
+                    par[r] = (int32_t) (rng() % r);
+                    pos[r] = pos[par[r]] + 1;
+                    anc[r] = anc[par[r]] | (int32_t) (1u << r);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "cols") == 0) {
+                std::vector<int32_t> all(n_kv);
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    all[i] = (int32_t) i;
+                }
+                std::shuffle(all.begin(), all.end(), rng);
+                ggml_backend_tensor_set(t, all.data(), 0, n_tree*sizeof(int32_t));
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
     const ggml_type type;
@@ -4184,6 +4314,16 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (bool same_src : {false, true}) {
         test_cases.emplace_back(new test_count_equal(GGML_TYPE_F32, {4,  500, 1, 1}, same_src));
         test_cases.emplace_back(new test_count_equal(GGML_TYPE_F32, {4, 5000, 1, 1}, same_src));
+    }
+
+    test_cases.emplace_back(new test_spec_tree(16, 16, 15, 1.0f));
+    test_cases.emplace_back(new test_spec_tree(16, 16, 15, 1.4f));
+    test_cases.emplace_back(new test_spec_tree(16, 16, 31, 1.0f));
+    test_cases.emplace_back(new test_spec_tree(4, 8, 20, 1.0f));
+    test_cases.emplace_back(new test_spec_tree(2, 4, 7, 1.0f)); // more nodes than the lattice holds
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_tree_mask(type, 1024, 16, 16));
+        test_cases.emplace_back(new test_tree_mask(type, 300, 32, 9));
     }
 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));

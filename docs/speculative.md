@@ -106,6 +106,9 @@ With `--spec-draft-tree N` (llama-server, one slot, greedy draft), the target ve
 path: the N nodes of the highest path probability under the selector's transitions, at most `--spec-draft-n-max`
 deep, each token seeing only its ancestors. The target's output is still greedy, but the verify batch differs from the chain's, so the
 tokens can differ where two candidates are close.
+With the draft tokens on the device (`-lm none`, CUDA) the draft graph builds the tree itself (`ggml_spec_tree`) and the
+target reads its tokens, positions and mask there (`ggml_tree_mask`), so the verify is queued behind the draft without
+waiting for the host; the tree and the output are the same as the host's. `LLAMA_SPEC_TREE_DEV=0` builds it on the host.
 
 See:
 

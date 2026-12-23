@@ -200,6 +200,9 @@ struct llama_context {
     void set_embeddings_nextn_tail(int32_t n_rows) { nextn_tail = n_rows; }
     void set_embeddings_nextn_cols(int32_t n_cols) { nextn_cols = n_cols; }
     void set_tree_tokens(int32_t n) { balloc->n_tree = n; }
+    bool set_tree_build(int32_t n_nodes, float temp);
+    void set_tree_dev_next(bool value) { tree_dev_next = value; }
+    bool get_tree_dev(int32_t * data, int32_t n_rows);
     void set_nextn_layer_offset(int32_t offset);
     void set_mtp_chain(int32_t n_chain);
 
@@ -654,6 +657,13 @@ private:
     ggml_backend_event_ptr  ev_tok_read;
     bool ev_tok_read_recorded = false;
 
+    // the tree a draft builds (llama_set_tree_build): I32 [n_rows, 4] as from ggml_spec_tree, and its positions apart,
+    // so the target reads both as whole tensors (a view would be a node between the ops the backend fuses)
+    ggml_context_ptr        ctx_tree_dev;
+    ggml_backend_buffer_ptr buf_tree_dev;
+    ggml_tensor *           tree_dev     = nullptr;
+    ggml_tensor *           tree_pos_dev = nullptr;
+
     // the context whose token device buffer a decode may read, see llama_set_tokens_dev_next()
     llama_context * ctx_tokens_src = nullptr;
     int32_t         tokens_dev_next = 0;
@@ -661,6 +671,9 @@ private:
     int32_t         nextn_tail = 0; // see llama_set_embeddings_nextn_tail()
     int32_t         nextn_cols = 0; // see llama_set_embeddings_nextn_cols()
     ggml_tensor *   tok_src_cur = nullptr; // the buffer the decode in flight reads, for graph_params()
+    bool            tree_dev_next = false;   // the next decode reads its tree from ctx_tokens_src, see llama_set_tree_dev()
+    ggml_tensor *   tree_src_cur  = nullptr;
+    ggml_tensor *   tree_pos_src_cur = nullptr;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

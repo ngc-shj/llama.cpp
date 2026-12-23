@@ -11,6 +11,7 @@
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
+#include "ggml-cuda/spec-tree.cuh"
 #include "ggml-cuda/argsort.cuh"
 #include "ggml-cuda/batch-copy.cuh"
 #include "ggml-cuda/fusion.cuh"
@@ -1997,6 +1998,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
+            break;
+        case GGML_OP_SPEC_TREE:
+            ggml_cuda_spec_tree(ctx, dst);
+            break;
+        case GGML_OP_TREE_MASK:
+            ggml_cuda_tree_mask(ctx, dst);
             break;
         case GGML_OP_COUNT_EQUAL:
             ggml_cuda_count_equal(ctx, dst);
@@ -4176,6 +4183,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return true;
         case GGML_OP_ARGMAX:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT32_MAX - 1024;
+        case GGML_OP_SPEC_TREE:
+            return (int64_t) (ggml_get_op_params_i32(op, 0) + 1)*ggml_get_op_params_i32(op, 1) <= 1024;
+        case GGML_OP_TREE_MASK:
+            return true;
         case GGML_OP_COUNT_EQUAL:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_REPEAT:

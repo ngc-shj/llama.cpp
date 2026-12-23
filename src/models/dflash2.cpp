@@ -113,7 +113,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * inp_pos) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -207,9 +207,21 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
 
-    // with a token device buffer (llama_set_tokens_dev) the greedy walk of the host runs here too, on the same lattice
-    // rows: the verify reads the draft tokens on the device, queued right behind this block
-    if (g.tok_dev_out && n_blocks == 1 && tokens_per_block == block_size) {
+    // a tree (llama_set_tree_build): built here from the lattice, its tokens go to the token device buffer after the
+    // anchor and the whole tree to the tree buffer, where the verify reads its positions and mask
+    if (g.tok_dev_out && g.tree_dev_out && g.tree_pos_out && n_blocks == 1 && tokens_per_block == block_size && g.cparams.spec_tree_nodes > 0) {
+        const int32_t n_nodes = g.cparams.spec_tree_nodes;
+        ggml_tensor * pos  = ggml_view_1d(ctx0, inp_pos, 1, 0);
+        ggml_tensor * tree = ggml_spec_tree(ctx0, packed, pos, n_nodes, top_k, g.cparams.spec_tree_temp);
+        g.cb(tree, "dflash2_tree", -1);
+        ggml_build_forward_expand(g.gf, ggml_cpy(ctx0, tree, g.tree_dev_out));
+        ggml_build_forward_expand(g.gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, tree, n_nodes + 1, 2*tree->nb[1]), g.tree_pos_out));
+        ggml_build_forward_expand(g.gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, tree, n_nodes, ggml_element_size(tree)),
+                ggml_view_1d(ctx0, g.tok_dev_out, n_nodes, g.tok_dev_skip*ggml_element_size(g.tok_dev_out))));
+        res->t_tree = tree;
+    } else if (g.tok_dev_out && n_blocks == 1 && tokens_per_block == block_size) {
+        // with a token device buffer (llama_set_tokens_dev) the greedy walk of the host runs here too, on the same
+        // lattice rows: the verify reads the draft tokens on the device, queued right behind this block
         const size_t  es   = ggml_element_size(packed);
         ggml_tensor * pred = nullptr; // the host starts from candidate 0 at position 1, where every predecessor row is the same
         for (int64_t i = 1; i < block_size; ++i) {
@@ -236,5 +248,5 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     build_logits(cur);
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    build_dflash2_selector(*this, model, inp_tokens, inp_pos);
 }
