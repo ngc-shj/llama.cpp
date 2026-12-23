@@ -2232,11 +2232,16 @@ void llama_kv_cache::tree_keep(const int32_t * keep, int32_t n_keep) {
             kept[keep[j]] = true;
         }
         auto & cells = v_cells[0];
+        uint32_t head_free = v_heads[0];
         for (size_t k = 0; k < tree_cells.size(); ++k) {
             if (!kept[k] && !cells.is_empty(tree_cells[k])) {
                 cells.rm(tree_cells[k]);
+                head_free = std::min(head_free, tree_cells[k]);
             }
         }
+        // the next ubatch fills the freed cells first, else every tree leaves holes behind the head and the used range
+        // (n_kv) grows with the rejected branches
+        v_heads[0] = head_free;
     }
     tree_parent.clear();
     tree_cells.clear();

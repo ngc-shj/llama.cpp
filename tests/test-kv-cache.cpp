@@ -446,10 +446,11 @@ int main() {
         kv.tree_keep(keep.data(), (int32_t) keep.size());
         GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 4);
 
-        // the next token sees the prefix and the kept path only
+        // the next token sees the prefix and the kept path
         const auto [next, seen_next] = add({ 5 });
         GGML_ASSERT(seen_next[0][cells[0]] && seen_next[0][cells[2]] && seen_next[0][cells[3]] && seen_next[0][next[0]]);
-        GGML_ASSERT(cells[1] == next[0] || !seen_next[0][cells[1]]);
+        // and fills the cell of the rejected branch, so the used range does not grow with the branches
+        GGML_ASSERT(next[0] == cells[1]);
     }
 
     llama_backend_free();

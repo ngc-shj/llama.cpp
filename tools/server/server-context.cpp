@@ -351,6 +351,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     // a tree draft: the parent of each token of spec_draft (-1: the sampled token before it), empty for a chain
     std::vector<int32_t> spec_tree_parent;
+    bool spec_tree_injected = false; // the draft context holds the whole tree, see decode()
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -5448,6 +5449,7 @@ private:
         // a tree draft is the whole batch: each token sees its ancestors only, and the draft is given the rows of the
         // accepted path once it is known, see the verify
         server_slot * slot_tree = nullptr;
+        std::vector<int32_t> tree_parent_batch;
         for (auto & slot : slots) {
             if (!slot.spec_tree_parent.empty() && !slot.spec_i_batch.empty()) {
                 slot_tree = &slot;
@@ -5461,7 +5463,21 @@ private:
                 parent[i + 1] = tree_parent[i] + 1;
             }
             GGML_ASSERT(llama_set_tree(ctx_tgt, parent.data(), (int32_t) parent.size()));
+            tree_parent_batch = std::move(parent);
         }
+
+        // the draft takes the whole tree too, with the same mask, and frees the rejected branches after the walk; a
+        // draft context that cannot is given the rows of the accepted path after the walk instead
+        const auto spec_process = [&]() {
+            if (slot_tree) {
+                slot_tree->spec_tree_injected = ctx_dft &&
+                    llama_set_tree(ctx_dft, tree_parent_batch.data(), (int32_t) tree_parent_batch.size());
+                if (!slot_tree->spec_tree_injected) {
+                    return true;
+                }
+            }
+            return common_speculative_process(spec.get(), batch.view);
+        };
 
         queue_tasks.yield_to_queue([&]() {
             if (tokens_dev) {
@@ -5474,8 +5490,8 @@ private:
                 // the injection below reuses the draft context
                 spec_collect(*slot_deferred, off);
             }
-            if (ret == 0 && spec && !slot_tree && common_speculative_process_on_device(spec.get())) {
-                spec_ok     = common_speculative_process(spec.get(), batch.view);
+            if (ret == 0 && spec && common_speculative_process_on_device(spec.get())) {
+                spec_ok     = spec_process();
                 spec_queued = true;
             }
             if (ret == 0 && slot_dev) {
@@ -5565,9 +5581,9 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = spec_ok;
-            if (!spec_queued && !slot_tree) {
+            if (!spec_queued) {
                 queue_tasks.yield_to_queue([&]() {
-                    ok = common_speculative_process(spec.get(), batch.view);
+                    ok = spec_process();
                 });
             }
             spec_mark(2);
@@ -5734,6 +5750,9 @@ private:
             if (!slot.spec_tree_parent.empty() && !slot.spec_i_batch.empty() && slot.state != SLOT_STATE_GENERATING) {
                 const int32_t root = slot.spec_i_batch[0];
                 llama_tree_keep(slot.ctx_tgt, &root, 1);
+                if (slot.spec_tree_injected) {
+                    llama_tree_keep(slot.ctx_dft, &root, 1);
+                }
                 slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - slot.spec_draft.size());
                 slot.spec_draft.clear();
                 slot.spec_i_batch.clear();
@@ -5893,7 +5912,9 @@ private:
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
-            if (tree) {
+            if (tree && slot.spec_tree_injected) {
+                llama_tree_keep(slot.ctx_dft, tree_rows.data(), (int32_t) tree_rows.size());
+            } else if (tree) {
                 const llama_pos pos_root = slot.prompt.tokens.pos_next() - (llama_pos) ids.size();
                 if (!common_speculative_process_rows(spec.get(), slot.id, pos_root, tree_rows)) {
                     throw std::runtime_error("failed to process the accepted path of a tree draft");
