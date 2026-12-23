@@ -2429,7 +2429,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // a CPU split has finished computing when its compute call returns, so its outputs are as ready as user inputs
     const bool from_cpu = input_backend && ggml_backend_get_device(input_backend) &&
         ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-    if (((input->flags & GGML_TENSOR_FLAG_INPUT) || from_cpu) && split_backend->iface.set_tensor_async != NULL &&
+    // a host weight goes to the copy callback first (e.g. only the experts a MoE batch selects), not up whole
+    const bool to_callback = sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input);
+    if (((input->flags & GGML_TENSOR_FLAG_INPUT) || (from_cpu && !to_callback)) && split_backend->iface.set_tensor_async != NULL &&
             input->buffer && ggml_backend_buffer_is_host(input->buffer) && ggml_is_contiguous(input) &&
             input_cpy->buffer && !ggml_backend_buffer_is_host(input_cpy->buffer)) {
         // queue the copy on the split backend: one wait for the backend before the first such input of the split,
@@ -2457,7 +2459,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
     // with async inputs, host data computed or set before this graph is never overwritten while it is in flight
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->async_inputs && input_buf && ggml_backend_buffer_is_host(input_buf) &&
+    if (sched->async_inputs && !to_callback && input_buf && ggml_backend_buffer_is_host(input_buf) &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         // a host-visible destination is written right here (unified memory): no command per input
         if (ggml_nbytes(input) > 0) {
