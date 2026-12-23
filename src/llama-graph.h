@@ -406,6 +406,11 @@ struct llm_attn_mask {
     ggml_tensor * tree      = nullptr;
     ggml_tensor * tree_cols = nullptr;
 
+    // a prompt batch of one sequence: raw is computed on the device from the positions of the cells and the tokens
+    // (ggml_kq_mask_pos), which pos_win (the attention window, 0 for none) ends
+    ggml_tensor * pos     = nullptr;
+    int32_t       pos_win = 0;
+
     ggml_tensor * kq() const { return tree ? tree : raw; }
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
@@ -1554,7 +1559,8 @@ struct llm_graph_context {
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
 
-    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
+    // allow_mask_pos: the device may make the KQ masks of a prompt batch from the positions (ggml_kq_mask_pos)
+    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa(bool allow_mask_pos = false) const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
 

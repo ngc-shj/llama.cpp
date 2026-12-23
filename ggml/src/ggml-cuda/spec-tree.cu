@@ -175,3 +175,35 @@ void ggml_cuda_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 (const char *) tree->data, tree->nb[1], (const int32_t *) cols->data, n_tree);
     }
 }
+
+// one block row per token, see ggml_kq_mask_pos
+template <typename T>
+static __global__ void k_kq_mask_pos(const int32_t * __restrict__ pos, T * __restrict__ dst, const int64_t n_kv, const int64_t n_q) {
+    const int64_t j = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n_kv) {
+        return;
+    }
+    const int i = blockIdx.y;
+    const int32_t p0  = pos[j];
+    const int32_t p1  = pos[n_kv + i];
+    const int32_t win = pos[n_kv + n_q];
+    dst[i*n_kv + j] = ggml_cuda_cast<T>(p0 != INT32_MAX && p0 <= p1 && (win == 0 || p1 - p0 < win) ? 0.0f : -INFINITY);
+}
+
+void ggml_cuda_kq_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * pos = dst->src[0];
+
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_q      = dst->ne[1];
+    const int64_t n_stream = dst->ne[3];
+
+    const dim3 grid((n_kv + 255)/256, n_q);
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const int32_t * row = (const int32_t *) pos->data + s*pos->ne[0];
+        if (dst->type == GGML_TYPE_F16) {
+            k_kq_mask_pos<half><<<grid, 256, 0, ctx.stream()>>>(row, (half *) dst->data + s*n_kv*n_q, n_kv, n_q);
+        } else {
+            k_kq_mask_pos<float><<<grid, 256, 0, ctx.stream()>>>(row, (float *) dst->data + s*n_kv*n_q, n_kv, n_q);
+        }
+    }
+}

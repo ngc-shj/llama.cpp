@@ -1133,9 +1133,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "PREFIX_MATCH",
     "SPEC_TREE",
     "TREE_MASK",
+    "KQ_MASK_POS",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1255,9 +1256,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "prefix_match(a,b)",
     "spec_tree(x)",
     "tree_mask(x)",
+    "kq_mask_pos(x)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2707,6 +2709,23 @@ struct ggml_tensor * ggml_tree_mask(
     result->src[0] = mask;
     result->src[1] = tree;
     result->src[2] = cols;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kq_mask_pos(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * pos,
+        enum ggml_type        type,
+        int64_t               n_kv) {
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) && pos->ne[2] == 1 && pos->ne[3] == 1);
+    GGML_ASSERT(n_kv >= 0 && pos->ne[0] > n_kv + 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_kv, pos->ne[0] - n_kv - 1, 1, pos->ne[1]);
+
+    result->op     = GGML_OP_KQ_MASK_POS;
+    result->src[0] = pos;
 
     return result;
 }

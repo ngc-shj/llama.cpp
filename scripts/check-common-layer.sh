@@ -18,7 +18,7 @@ set -euo pipefail
 
 upstream=${1:-$(git merge-base origin/master "${2:-common}")}
 common=${2:-common}
-MODEL_NAMES=${MODEL_NAMES:-'inkling|dspark|qwen4'}
+MODEL_NAMES=${MODEL_NAMES:-'inkling|dspark|qwen4|glimmer'}
 ALLOW=(':!scripts/check-common-layer.sh' ':!FORK.md' ':!TUNING.md')  # the docs of the fork cite its models as examples
 
 fail=0

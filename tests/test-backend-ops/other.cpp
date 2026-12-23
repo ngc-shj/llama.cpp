@@ -840,6 +840,58 @@ struct test_spec_tree : public test_case {
     }
 };
 
+// GGML_OP_KQ_MASK_POS
+struct test_kq_mask_pos : public test_case {
+    const ggml_type type;
+    const int64_t n_kv;
+    const int64_t n_q;
+    const int64_t n_stream;
+    const int32_t win;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n_kv, n_q, n_stream, win);
+    }
+
+    test_kq_mask_pos(ggml_type type = GGML_TYPE_F16, int64_t n_kv = 1024, int64_t n_q = 64, int64_t n_stream = 1, int32_t win = 0)
+        : type(type), n_kv(n_kv), n_q(n_q), n_stream(n_stream), win(win) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv + n_q + 1, n_stream);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * out = ggml_kq_mask_pos(ctx, pos, type, n_kv);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(4321);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pos") == 0) {
+                // cells in a shuffled order with gaps, tokens among and after them
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    int32_t * row = data.data() + s*(n_kv + n_q + 1);
+                    for (int64_t j = 0; j < n_kv; ++j) {
+                        row[j] = rng() % 5 == 0 ? INT32_MAX : (int32_t) (rng() % (n_kv + n_q));
+                    }
+                    for (int64_t i = 0; i < n_q; ++i) {
+                        row[n_kv + i] = (int32_t) (n_kv/2 + i);
+                    }
+                    row[n_kv + n_q] = win;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
 // GGML_OP_TREE_MASK
 struct test_tree_mask : public test_case {
     const ggml_type type;
@@ -4328,6 +4380,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_tree_mask(type, 1024, 16, 16));
         test_cases.emplace_back(new test_tree_mask(type, 300, 32, 9));
+    }
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_kq_mask_pos(type, 1024, 64, 1, 0));
+        test_cases.emplace_back(new test_kq_mask_pos(type, 700, 512, 1, 256));
+        test_cases.emplace_back(new test_kq_mask_pos(type, 300, 33, 2, 100));
     }
 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));

@@ -1862,6 +1862,52 @@ void ggml_compute_forward_tree_mask(
     }
 }
 
+// ggml_compute_forward_kq_mask_pos
+
+template <typename T>
+static void ggml_compute_forward_kq_mask_pos_impl(ggml_tensor * dst) {
+    const ggml_tensor * pos = dst->src[0];
+
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_q      = dst->ne[1];
+    const int64_t n_stream = dst->ne[3];
+
+    T keep, drop;
+    if constexpr (std::is_same_v<T, ggml_fp16_t>) {
+        keep = GGML_CPU_FP32_TO_FP16(0.0f);
+        drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+    } else {
+        keep = 0.0f;
+        drop = -INFINITY;
+    }
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const int32_t * row = (const int32_t *) pos->data + s*pos->ne[0];
+        const int32_t   win = row[n_kv + n_q];
+        T * out = (T *) dst->data + s*n_kv*n_q;
+        for (int64_t i = 0; i < n_q; ++i) {
+            const int32_t p1 = row[n_kv + i];
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int32_t p0 = row[j];
+                out[i*n_kv + j] = p0 != INT32_MAX && p0 <= p1 && (win == 0 || p1 - p0 < win) ? keep : drop;
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_kq_mask_pos(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    if (dst->type == GGML_TYPE_F16) {
+        ggml_compute_forward_kq_mask_pos_impl<ggml_fp16_t>(dst);
+    } else {
+        ggml_compute_forward_kq_mask_pos_impl<float>(dst);
+    }
+}
+
 // ggml_compute_forward_count_equal
 
 static void ggml_compute_forward_count_equal_i32(

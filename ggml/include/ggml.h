@@ -443,6 +443,7 @@ extern "C" {
         GGML_OP_PREFIX_MATCH,
         GGML_OP_SPEC_TREE,
         GGML_OP_TREE_MASK,
+        GGML_OP_KQ_MASK_POS,
 
         GGML_OP_COUNT,
     };
@@ -984,6 +985,16 @@ extern "C" {
             struct ggml_tensor  * mask,
             struct ggml_tensor  * tree,
             struct ggml_tensor  * cols);
+
+    // the causal KQ mask (type F16 or F32, [n_kv, n_q, 1, n_stream]) of a batch from positions: pos is I32
+    // [n_kv + n_q + 1, n_stream], per stream the positions of the cells (INT32_MAX for an empty one), those of the n_q
+    // tokens and the attention window (0 for none). A cell is kept (0, else -inf) when it is not after the token and,
+    // with a window, less than the window before it
+    GGML_API struct ggml_tensor * ggml_kq_mask_pos(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pos,
+            enum ggml_type        type,
+            int64_t               n_kv);
 
     // the same hash with the n-gram window on the device: the predecessors of row i are rows i-1, i-2, .. of tok, then
     // prev (I32 [n_gram - 1], oldest first, < 0 for none); an eos (or none) in the window reads as eos for it and every

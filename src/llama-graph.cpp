@@ -109,11 +109,13 @@ static bool can_reuse_attn_mask(
 }
 
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
+// pos_win >= 0: the device computes the mask over the whole cache from the positions, see llm_attn_mask::pos
 static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        int32_t pos_win = -1) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -122,7 +124,17 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
-        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+        if (pos_win >= 0) {
+            attn_mask.pos_win = pos_win;
+            attn_mask.pos     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, attn_mask.n_kv + ubatch.n_tokens + 1, 1);
+            ggml_set_input(attn_mask.pos);
+            ggml_set_name(attn_mask.pos, "attn_inp_kq_pos");
+
+            attn_mask.raw = ggml_kq_mask_pos(ctx, attn_mask.pos, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, attn_mask.n_kv);
+            ggml_set_name(attn_mask.raw, "attn_kq_mask_pos");
+        } else {
+            attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+        }
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -906,7 +918,13 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    if (self_attn_mask.pos) {
+        if (self_attn_mask.pos->buffer) {
+            mctx->get_base()->set_input_relative_kv_pos(self_attn_mask.pos, ubatch, self_attn_mask.pos_win);
+        }
+    } else {
+        mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -916,7 +934,13 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    if (self_attn_mask_swa.pos) {
+        if (self_attn_mask_swa.pos->buffer) {
+            mctx->get_swa()->set_input_relative_kv_pos(self_attn_mask_swa.pos, ubatch, self_attn_mask_swa.pos_win);
+        }
+    } else {
+        mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -944,6 +968,11 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+    }
+
+    // the mask from the positions knows one position per token
+    if (self_attn_mask.pos || self_attn_mask_swa.pos) {
+        res &= !params.ubatch.is_pos_2d();
     }
 
     return res;
@@ -4476,16 +4505,22 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
 // TODO: maybe separate the inner implementation into a separate function
 //       like with the non-sliding window equivalent
 //       once sliding-window hybrid caches are a thing.
-llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const {
+llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa(bool allow_mask_pos) const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
+
+    // a prompt batch of the one sequence of the context, causal, a plain window: a cell is kept by its position alone,
+    // and the device makes the masks from the positions instead of taking n_kv x n_tokens values from the host
+    const bool mask_pos = allow_mask_pos && ubatch.n_tokens > 32 && cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 &&
+        cparams.causal_attn && !hparams.use_alibi && !ubatch.is_pos_2d() && tree_src == nullptr &&
+        hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && hparams.n_swa > 0 && hparams.n_swa <= (uint32_t) INT32_MAX;
 
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, mask_pos ? 0 : -1);
     }
 
     {
@@ -4494,7 +4529,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, mask_pos ? (int32_t) hparams.n_swa : -1);
     }
 
     build_tree_mask(inp->self_attn_mask);

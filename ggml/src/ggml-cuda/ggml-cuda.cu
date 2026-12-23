@@ -2002,6 +2002,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SPEC_TREE:
             ggml_cuda_spec_tree(ctx, dst);
             break;
+        case GGML_OP_KQ_MASK_POS:
+            ggml_cuda_kq_mask_pos(ctx, dst);
+            break;
         case GGML_OP_TREE_MASK:
             ggml_cuda_tree_mask(ctx, dst);
             break;
@@ -4187,6 +4190,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (int64_t) (ggml_get_op_params_i32(op, 0) + 1)*ggml_get_op_params_i32(op, 1) <= 1024;
         case GGML_OP_TREE_MASK:
             return true;
+        case GGML_OP_KQ_MASK_POS:
+            // one block row per token
+            return op->ne[1] <= 65535;
         case GGML_OP_COUNT_EQUAL:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_REPEAT:
