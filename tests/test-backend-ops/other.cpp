@@ -829,6 +829,8 @@ struct test_spec_tree : public test_case {
                     data[i] = 4321 + (int32_t) i;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t); // the sentinels, compared after the run
             }
         }
     }
@@ -902,6 +904,8 @@ struct test_tree_mask : public test_case {
                 }
                 std::shuffle(all.begin(), all.end(), rng);
                 ggml_backend_tensor_set(t, all.data(), 0, n_tree*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t); // the sentinels, compared after the run
             }
         }
     }
