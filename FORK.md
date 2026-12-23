@@ -50,6 +50,12 @@ each new arch's names to its `MODEL_NAMES`.
 - The production server also sets `--checkpoint-min-pos 512 --checkpoint-end-gap 1024` (a 172 MB checkpoint over an
   eGPU link).
 
+## Muse Glimmer (arch/glimmer)
+
+- The graph lets the device make the KQ masks of a prompt batch from the positions (`allow_mask_pos` of
+  `build_attn_inp_kv_iswa()`): the base mask and the window mask of a 512-token batch are 5-9 MB of F16 that the host
+  no longer writes and uploads. Same values, about 2% faster prefill at 8,810 tokens on an eGPU link.
+
 ## Switches kept for diagnosis
 
 - `LLAMA_SPEC_DEV_TOKENS=0`: the draft tokens of a DSpark verify go through the host instead of a device buffer.
