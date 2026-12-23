@@ -184,7 +184,7 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
 
 struct ggml_cuda_xfer_batch;
 
-// the main stream of every backend context on a device is one stream (GGML_CUDA_NO_SHARED_STREAM: one each), so work that
+// the main stream of every backend context on a device is one stream per thread (GGML_CUDA_NO_SHARED_STREAM: one each), so work that
 // one context queues behind another (a speculative draft behind its target) needs no cross-stream event wait, ~200 us
 // each under WSL against ~11 us in order on one stream
 bool         ggml_cuda_shared_stream_enabled();

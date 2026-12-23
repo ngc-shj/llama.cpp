@@ -2518,10 +2518,9 @@ bool ggml_cuda_shared_stream_enabled() {
     return enabled;
 }
 
+// one per thread: contexts driven from different threads must not queue on, or capture, the same stream
 cudaStream_t ggml_cuda_shared_stream(int device) {
-    static std::mutex mutex;
-    static cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
-    std::lock_guard<std::mutex> lock(mutex);
+    thread_local cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
     if (streams[device] == nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device], cudaStreamNonBlocking));
@@ -2534,7 +2533,7 @@ cudaStream_t ggml_cuda_shared_stream(int device) {
 // instead of the stream, so the host does not wait for what other contexts queued behind it
 struct ggml_cuda_shared_state {
     std::mutex mutex;
-    ggml_backend_cuda_context * last[GGML_CUDA_MAX_DEVICES] = {};
+    std::unordered_map<cudaStream_t, ggml_backend_cuda_context *> last; // per shared stream
     std::unordered_map<cudaEvent_t, cudaStream_t> event_stream;
 };
 
@@ -2558,7 +2557,7 @@ static void ggml_cuda_shared_switch(ggml_backend_cuda_context & ctx) {
     }
     ggml_cuda_shared_state & st = ggml_cuda_shared();
     std::lock_guard<std::mutex> lock(st.mutex);
-    ggml_backend_cuda_context *& last = st.last[ctx.device];
+    ggml_backend_cuda_context *& last = st.last[ctx.stream(ctx.device, 0)];
     if (last != &ctx) {
         if (last != nullptr) {
             ggml_cuda_xfer_flush(*last);
@@ -2574,8 +2573,9 @@ static void ggml_cuda_shared_forget(ggml_backend_cuda_context & ctx) {
     }
     ggml_cuda_shared_state & st = ggml_cuda_shared();
     std::lock_guard<std::mutex> lock(st.mutex);
-    if (st.last[ctx.device] == &ctx) {
-        st.last[ctx.device] = nullptr;
+    const auto it = st.last.find(ctx.streams[ctx.device][0]);
+    if (it != st.last.end() && it->second == &ctx) {
+        it->second = nullptr;
     }
 }
 
@@ -2589,7 +2589,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
         {
             ggml_cuda_shared_state & st = ggml_cuda_shared();
             std::lock_guard<std::mutex> lock(st.mutex);
-            if (st.last[cuda_ctx->device] == cuda_ctx) {
+            if (st.last[cuda_ctx->stream()] == cuda_ctx) {
                 ggml_cuda_mark_done(*cuda_ctx); // nothing of another context is queued behind this one's work
             }
         }
