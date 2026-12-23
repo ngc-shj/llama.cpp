@@ -102,6 +102,11 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+With `--spec-draft-tree` (llama-server, one slot, greedy draft), the target verifies a tree instead of the argmax
+path: the `--spec-draft-n-max` nodes of the highest path probability under the selector's transitions, each token
+seeing only its ancestors. The target's output is still greedy, but the verify batch differs from the chain's, so the
+tokens can differ where two candidates are close.
+
 See:
 
 - #27816, #30663

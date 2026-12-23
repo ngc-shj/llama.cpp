@@ -205,6 +205,9 @@ public:
 
     const llama_batch & get_batch() const;
 
+    // a batch of n_tree tokens is a tree (llama_set_tree): its positions are depths and can decrease
+    int32_t n_tree = 0;
+
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;

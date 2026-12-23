@@ -612,7 +612,7 @@ bool llama_batch_allocr::init(
                     return false;
                 }
 
-                if (pos < cur_seq_pos[seq_id]) {
+                if (pos < cur_seq_pos[seq_id] && batch.n_tokens != n_tree) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
                     return false;
                 }

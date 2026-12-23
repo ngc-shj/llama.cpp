@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <queue>
 #include <random>
 #include <cinttypes>
 
@@ -209,6 +210,10 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    // the rows of the last target batch to inject, at pos0 on, see common_speculative_process_rows; a drafter that
+    // keeps no state of the target batch ignores them
+    virtual bool process_rows(llama_seq_id /*seq_id*/, llama_pos /*pos0*/, const std::vector<int32_t> & /*rows*/) { return true; }
 
     // false when process() reads the target batch only on the device (ordered by events), so it may be queued before
     // the outputs of that batch are read back
@@ -1210,6 +1215,23 @@ public:
         return !use_dev_features;
     }
 
+    // the target batch row of each row of the batch given to process(), nullptr if they are the same
+    const int32_t * row_map = nullptr;
+
+    bool process_rows(llama_seq_id seq_id, llama_pos pos0, const std::vector<int32_t> & rows) override {
+        if (rows.empty()) {
+            return true;
+        }
+        common_batch batch_rows(params.ctx_tgt);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            batch_rows.add(0, pos0 + (llama_pos) i, seq_id, false);
+        }
+        row_map = rows.data();
+        const bool ok = process(batch_rows);
+        row_map = nullptr;
+        return ok;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1305,7 +1327,7 @@ public:
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        batch_inject.add_embd_row(row_map ? row_map[row] : row, pos_arr, seq_id, false);
                     }
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
@@ -1328,7 +1350,8 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const int32_t row = row_map ? row_map[i_batch_beg[seq_id] + offset + i] : i_batch_beg[seq_id] + offset + i;
+                        const float * src = layer + (size_t) row * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -1942,6 +1965,46 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
     }
 
+    // best first: the n_nodes nodes of the highest path probability under the transitions of the lattice, each after its
+    // parent; the lattice rows of the block from its anchor (row 0) on
+    void build_tree(const float * lattice, int32_t n_block_tokens, int32_t n_nodes, llama_tokens & result, std::vector<int32_t> & parent) const {
+        struct cand {
+            float   logp;
+            int32_t depth; // block row
+            int32_t k;     // candidate of the row
+            int32_t parent;
+        };
+        const auto cmp = [](const cand & a, const cand & b) { return a.logp < b.logp; };
+        std::priority_queue<cand, std::vector<cand>, decltype(cmp)> heap(cmp);
+
+        const int32_t top_k = selector_top_k;
+        // the children of a node, at the next row given its candidate
+        const auto expand = [&](float logp, int32_t depth, int32_t pred, int32_t node) {
+            const float * scores = lattice + (size_t) depth * n_embd_dec + top_k + (size_t) pred * top_k;
+            const float   s_max  = *std::max_element(scores, scores + top_k);
+            float sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                sum += std::exp(scores[k] - s_max);
+            }
+            const float lse = s_max + std::log(sum);
+            for (int32_t k = 0; k < top_k; ++k) {
+                heap.push({ logp + scores[k] - lse, depth, k, node });
+            }
+        };
+
+        // the anchor is candidate 0 of row 0, as in the argmax walk
+        expand(0.0f, 1, 0, -1);
+        while (!heap.empty() && (int32_t) result.size() < n_nodes) {
+            const cand c = heap.top();
+            heap.pop();
+            result.push_back((llama_token) lattice[(size_t) c.depth * n_embd_dec + c.k]);
+            parent.push_back(c.parent);
+            if (c.depth + 1 < n_block_tokens) {
+                expand(c.logp, c.depth + 1, c.k, (int32_t) result.size() - 1);
+            }
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
@@ -1990,7 +2053,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // a lone greedy block at batch row 0 is the verify batch shifted by one: the verify reads it on the device
-        const llama_seq_id defer_seq = dev_tokens > 0 && i_block_beg[0] == 0 && dparams[0].allow_deferred &&
+        const llama_seq_id defer_seq = dev_tokens > 0 && i_block_beg[0] == 0 && dparams[0].allow_deferred && !dparams[0].tree_parent &&
             !(params.probabilistic && dparams[0].result_q) && n_block[0] - 1 >= params.n_min &&
             llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[0].id_last) ? 0 : -1;
 
@@ -2042,6 +2105,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+
+            if (dp.tree_parent && !sample && params.p_min <= 0.0f) {
+                const int32_t n_nodes = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+                build_tree(lattice + (size_t) beg * n_embd_dec, n_block_tokens, n_nodes, result, *dp.tree_parent);
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
+                    dp.tree_parent->clear();
+                }
+                continue;
             }
 
             std::vector<float>   probs;
@@ -4151,6 +4224,19 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
+    }
+
+    return result;
+}
+
+bool common_speculative_process_rows(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0, const std::vector<int32_t> & rows) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return false;
+    }
+
+    bool result = true;
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(seq_id, pos0, rows);
     }
 
     return result;

@@ -1331,6 +1331,14 @@ extern "C" {
     // values. For a reader of a short result packed into the row, e.g. the selector lattice of a DFlash2 draft.
     LLAMA_API void llama_set_embeddings_nextn_cols(struct llama_context * ctx, int32_t n_cols);
 
+    // Tree verification: the next decode is one ubatch of n tokens of one sequence, whose token i attends to the cells
+    // before the batch and to its ancestors in the batch: parent[i] < i, -1 for the root. The tokens keep the positions
+    // of the batch, the depth of each in the tree. Returns false if the memory of the context cannot do it.
+    LLAMA_API bool llama_set_tree(struct llama_context * ctx, const int32_t * parent, int32_t n);
+
+    // Ends a tree decode: keeps the cells of the batch tokens listed in keep (a path from the root) and frees the others
+    LLAMA_API void llama_tree_keep(struct llama_context * ctx, const int32_t * keep, int32_t n_keep);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

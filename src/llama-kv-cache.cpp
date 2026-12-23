@@ -1374,6 +1374,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         }
     }
 
+    if (!tree_parent.empty() && tree_parent.size() == ubatch.n_tokens && sinfo.n_stream() == 1) {
+        tree_cells = sinfo.idxs[0];
+    }
+
     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
@@ -2080,6 +2084,22 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+template<typename T>
+static void set_input_attn_mask_tree(T * data, int64_t n_kv, const std::vector<int32_t> & parent, const std::vector<uint32_t> & cells) {
+    const T keep = llama_cast<T>(0.0f);
+    const T drop = llama_cast<T>(-INFINITY);
+    const int32_t n = (int32_t) parent.size();
+    for (int32_t i = 0; i < n; ++i) {
+        T * row = data + (int64_t) i*n_kv;
+        for (int32_t k = 0; k < n; ++k) {
+            row[cells[k]] = drop;
+        }
+        for (int32_t a = i; a >= 0; a = parent[a]) {
+            row[cells[a]] = keep;
+        }
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -2176,10 +2196,50 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
         }
 
+        // a tree ubatch: each token sees the cache before the batch and its ancestors, not the other branches
+        if (!tree_parent.empty() && tree_cells.size() == n_tokens && tree_parent.size() == n_tokens) {
+            GGML_ASSERT(rows == nullptr && n_stream == 1 && !attn_mask.block_uniform && ggml_is_contiguous(dst));
+            if (dst->type == GGML_TYPE_F16) {
+                set_input_attn_mask_tree((ggml_fp16_t *) dst->data, n_kv, tree_parent, tree_cells);
+            } else {
+                set_input_attn_mask_tree((float *) dst->data, n_kv, tree_parent, tree_cells);
+            }
+        }
+
         //const int64_t t_end = ggml_time_us();
 
         //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
     }
+}
+
+void llama_kv_cache::tree_set(const int32_t * parent, int32_t n) {
+    tree_parent.assign(parent, parent + n);
+    tree_cells.clear();
+    for (int32_t i = 0; i < n; ++i) {
+        GGML_ASSERT(parent[i] < i);
+    }
+}
+
+void llama_kv_cache::tree_end() {
+    tree_parent.clear();
+}
+
+void llama_kv_cache::tree_keep(const int32_t * keep, int32_t n_keep) {
+    if (!tree_cells.empty()) {
+        std::vector<bool> kept(tree_cells.size(), false);
+        for (int32_t j = 0; j < n_keep; ++j) {
+            GGML_ASSERT(keep[j] >= 0 && keep[j] < (int32_t) kept.size());
+            kept[keep[j]] = true;
+        }
+        auto & cells = v_cells[0];
+        for (size_t k = 0; k < tree_cells.size(); ++k) {
+            if (!kept[k] && !cells.is_empty(tree_cells[k])) {
+                cells.rm(tree_cells[k]);
+            }
+        }
+    }
+    tree_parent.clear();
+    tree_cells.clear();
 }
 
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

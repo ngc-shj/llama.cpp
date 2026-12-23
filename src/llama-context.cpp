@@ -1,5 +1,6 @@
 #include "llama-context.h"
 #include "llama-memory-hybrid.h"
+#include "llama-kv-cache-iswa.h"
 
 #include <atomic>
 
@@ -3202,7 +3203,22 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+static std::vector<llama_kv_cache *> tree_kv_caches(llama_memory_t mem);
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // a tree (llama_set_tree) is for this decode only, its cells stay known to llama_tree_keep()
+    struct tree_end {
+        llama_context * ctx;
+        ~tree_end() {
+            if (ctx->balloc->n_tree != 0) {
+                ctx->balloc->n_tree = 0;
+                for (auto * kv : tree_kv_caches(ctx->get_memory())) {
+                    kv->tree_end();
+                }
+            }
+        }
+    } tree_guard { this };
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -6262,6 +6278,32 @@ void llama_set_embeddings_nextn_tail(llama_context * ctx, int32_t n_rows) {
 
 void llama_set_embeddings_nextn_cols(llama_context * ctx, int32_t n_cols) {
     ctx->set_embeddings_nextn_cols(n_cols);
+}
+
+// the KV caches of a memory a tree decode can mask, none if it has another kind
+static std::vector<llama_kv_cache *> tree_kv_caches(llama_memory_t mem) {
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        return { iswa->get_base(), iswa->get_swa() };
+    }
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        return { kv };
+    }
+    return {};
+}
+
+bool llama_set_tree(llama_context * ctx, const int32_t * parent, int32_t n) {
+    const auto kvs = tree_kv_caches(llama_get_memory(ctx));
+    for (auto * kv : kvs) {
+        kv->tree_set(parent, n);
+    }
+    ctx->set_tree_tokens(kvs.empty() ? 0 : n);
+    return !kvs.empty();
+}
+
+void llama_tree_keep(llama_context * ctx, const int32_t * keep, int32_t n_keep) {
+    for (auto * kv : tree_kv_caches(llama_get_memory(ctx))) {
+        kv->tree_keep(keep, n_keep);
+    }
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

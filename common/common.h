@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool tree = false; // verify a tree of the draft's best candidates instead of its argmax chain (draft-dflash2, one slot)
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

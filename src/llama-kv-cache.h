@@ -294,6 +294,11 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    // tree verification, see llama_set_tree() and llama_tree_keep()
+    void tree_set(const int32_t * parent, int32_t n);
+    void tree_keep(const int32_t * keep, int32_t n_keep);
+    void tree_end(); // after the decode: the mask is done with the parents, the cells are kept for tree_keep()
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -365,6 +370,10 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // the parent of each token of the next tree ubatch (-1: the root), and the cells apply_ubatch() gave its tokens
+    std::vector<int32_t>  tree_parent;
+    std::vector<uint32_t> tree_cells;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

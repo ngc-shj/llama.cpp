@@ -1,6 +1,10 @@
 #include "llama-kv-cache.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-graph.h"
+
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -360,6 +364,92 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // a tree ubatch: each token sees the cells before the batch and its ancestors, not a sibling at the same position;
+    // keeping a path frees the other branches
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size = 16;
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto add = [&](const std::vector<llama_pos> & pos_in) {
+            const uint32_t n = (uint32_t) pos_in.size();
+            std::vector<llama_token>    tokens(n, 0);
+            std::vector<llama_pos>      pos = pos_in;
+            std::vector<int32_t>        n_seq_id(n, 1);
+            llama_seq_id                seq0 = 0;
+            std::vector<llama_seq_id *> seq_id(n, &seq0);
+            std::vector<int8_t>         output(n, 1);
+            int32_t                     seq_idx[LLAMA_MAX_SEQ];
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[0] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = tokens.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_id.data();
+            ubatch.seq_id_unq   = &seq0;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = output.data();
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+
+            // the mask of the ubatch: 1 where a token sees a cell
+            ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+            llm_attn_mask mask;
+            mask.raw = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, kv_size, n, 1, 1);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            kv.set_input_attn_mask(mask, &ubatch, true);
+
+            std::vector<std::vector<int>> seen(n, std::vector<int>(kv_size));
+            const ggml_fp16_t * data = (const ggml_fp16_t *) mask.raw->data;
+            for (uint32_t i = 0; i < n; ++i) {
+                for (uint32_t j = 0; j < kv_size; ++j) {
+                    seen[i][j] = ggml_fp16_to_fp32(data[i*kv_size + j]) == 0.0f;
+                }
+            }
+            return std::make_pair(sinfo.idxs[0], seen);
+        };
+
+        const auto prefix = add({ 0, 1 }).first;
+
+        // root at 2, two children at 3, a grandchild at 4 under the second
+        const std::vector<int32_t> parent = { -1, 0, 0, 2 };
+        kv.tree_set(parent.data(), (int32_t) parent.size());
+        const auto   tree  = add({ 2, 3, 3, 4 });
+        const auto & cells = tree.first;
+        const auto & seen  = tree.second;
+
+        const auto sees = [&](int32_t i, uint32_t cell) { return seen[i][cell] != 0; };
+        for (int32_t i = 0; i < 4; ++i) {
+            GGML_ASSERT(sees(i, prefix[0]) && sees(i, prefix[1]) && sees(i, cells[0]) && sees(i, cells[i]));
+        }
+        GGML_ASSERT(!sees(1, cells[2]) && !sees(2, cells[1]));
+        GGML_ASSERT(!sees(3, cells[1]) && sees(3, cells[2]));
+        GGML_ASSERT(!sees(0, cells[1]) && !sees(1, cells[3]));
+
+        // keep the path root -> second child -> grandchild
+        const std::vector<int32_t> keep = { 0, 2, 3 };
+        kv.tree_keep(keep.data(), (int32_t) keep.size());
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 4);
+
+        // the next token sees the prefix and the kept path only
+        const auto [next, seen_next] = add({ 5 });
+        GGML_ASSERT(seen_next[0][cells[0]] && seen_next[0][cells[2]] && seen_next[0][cells[3]] && seen_next[0][next[0]]);
+        GGML_ASSERT(cells[1] == next[0] || !seen_next[0][cells[1]]);
     }
 
     llama_backend_free();

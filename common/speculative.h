@@ -85,6 +85,10 @@ struct common_speculative_draft_params {
     bool allow_deferred = false;
     // set by the drafter: result holds placeholders until common_speculative_draft_collect()
     bool deferred = false;
+
+    // a tree draft: set it to have a drafter that can make one fill result with the tree's nodes, each after its parent,
+    // and this with the parent of each (-1: the token before the draft); left empty by a chain draft
+    std::vector<int32_t> * tree_parent = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -98,6 +102,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // whether common_speculative_process reads the target batch only on the device, so it can be queued right after the
 // target batch, before its outputs are read back
 bool common_speculative_process_on_device(const common_speculative * spec);
+
+// inject the target batch rows of the accepted path of a tree draft, from the last token before the draft at pos0 on, in
+// place of the whole batch (common_speculative_process); false if the drafter cannot
+bool common_speculative_process_rows(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0, const std::vector<int32_t> & rows);
 
 // read back the drafts left as placeholders (common_speculative_draft_params::deferred) into their result
 void common_speculative_draft_collect(common_speculative * spec);

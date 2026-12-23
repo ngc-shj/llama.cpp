@@ -199,6 +199,7 @@ struct llama_context {
     void set_arch_option(const char * key, int64_t value);
     void set_embeddings_nextn_tail(int32_t n_rows) { nextn_tail = n_rows; }
     void set_embeddings_nextn_cols(int32_t n_cols) { nextn_cols = n_cols; }
+    void set_tree_tokens(int32_t n) { balloc->n_tree = n; }
     void set_nextn_layer_offset(int32_t offset);
     void set_mtp_chain(int32_t n_chain);
 
