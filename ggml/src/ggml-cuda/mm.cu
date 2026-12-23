@@ -135,12 +135,17 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
-    if (src0->type == compute_type) {
+    // the batched GEMMs read with 16 byte loads if the first matrix is aligned, also from matrices at other batch strides
+    const auto batch_misaligned = [](const ggml_tensor * t) {
+        return (t->ne[2] > 1 && t->nb[2] % 16 != 0) || (t->ne[3] > 1 && t->nb[3] % 16 != 0);
+    };
+
+    if (src0->type == compute_type && !batch_misaligned(src0)) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
-        if (ggml_is_contiguously_allocated(src0)) {
+        if (ggml_is_contiguously_allocated(src0) && src0->type != compute_type) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
@@ -160,12 +165,12 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = src0_alloc.get();
     }
 
-    if (src1->type == compute_type) {
+    if (src1->type == compute_type && !batch_misaligned(src1)) {
         src1_ptr = (const cuda_t *) src1->data;
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
 
-        if (ggml_is_contiguously_allocated(src1)) {
+        if (ggml_is_contiguously_allocated(src1) && src1->type != compute_type) {
             const auto convert_func = traits::convert(src1->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);

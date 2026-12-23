@@ -731,6 +731,8 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
 
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_F16: // a copy, e.g. into memory with aligned batch strides
+            return convert_unary_cuda<half, half>;
         case GGML_TYPE_F32:
             return convert_unary_cuda<float>;
         case GGML_TYPE_Q1_0:
@@ -762,6 +764,8 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
 
 to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_BF16: // a copy, e.g. into memory with aligned batch strides
+            return convert_unary_cuda<nv_bfloat16, nv_bfloat16>;
         case GGML_TYPE_F32:
             return convert_unary_cuda<float, nv_bfloat16>;
         case GGML_TYPE_Q1_0:
@@ -793,6 +797,8 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
 
 to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_F32: // a copy, e.g. into memory with aligned batch strides
+            return convert_unary_cuda<float, float>;
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, float>;
         case GGML_TYPE_Q1_0:
