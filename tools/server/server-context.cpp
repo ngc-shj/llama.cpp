@@ -91,7 +91,7 @@ static common_speculative_output_limits server_output_limits(const common_params
     }
 
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, std::max(common_speculative_n_max(&params.speculative), params.speculative.draft.tree));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1693,7 +1693,7 @@ private:
             model_dft = nullptr;
         }
 
-        if (spec && params_base.speculative.draft.tree) {
+        if (spec && params_base.speculative.draft.tree > 0) {
             const char * reason = nullptr;
             if (params_base.n_parallel != 1) {
                 reason = "it needs a single slot";

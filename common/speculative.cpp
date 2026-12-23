@@ -2108,7 +2108,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
 
             if (dp.tree_parent && !sample && params.p_min <= 0.0f) {
-                const int32_t n_nodes = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+                const int32_t n_nodes = dp.n_max > 0 ? std::min(dp.n_max, params.tree) : params.tree;
                 build_tree(lattice + (size_t) beg * n_embd_dec, n_block_tokens, n_nodes, result, *dp.tree_parent);
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
