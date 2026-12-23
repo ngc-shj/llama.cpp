@@ -2874,6 +2874,16 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// nodes of the first chunk (0: chunk size): the GPU waits for the launch of the first chunk only, a short one starts it
+// early when the host queues the graph while the GPU is idle
+static int ggml_cuda_graph_chunk_first() {
+    static const int chunk_first = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_FIRST");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return chunk_first;
+}
+
 // the chunk size of a graph captured again before its previous capture was ever replayed (a prefill graph: n_kv grows every
 // ubatch): such a graph is launched once, and the GPU starts on its first chunk while the rest is captured
 static int ggml_cuda_graph_chunk_size_recaptured() {
@@ -2922,7 +2932,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = graph && graph->capture_short ? ggml_cuda_graph_chunk_size_recaptured() : ggml_cuda_graph_chunk_size();
-    int               chunk_end  = chunk_size;
+    int               chunk_end  = ggml_cuda_graph_chunk_first() > 0 && chunk_size > 0 ? std::min(ggml_cuda_graph_chunk_first(), chunk_size) : chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
