@@ -1047,6 +1047,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (mmvq_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmvq_q8_buf));
     }
+    if (mmq_q8_buf != nullptr) {
+        CUDA_CHECK(cudaFree(mmq_q8_buf));
+    }
     if (mmq_few_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmq_few_q8_buf));
     }

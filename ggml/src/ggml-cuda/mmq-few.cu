@@ -1563,8 +1563,7 @@ static int4 * mmq_few_quantize_src1(ggml_backend_cuda_context & ctx, const ggml_
         CUDA_CHECK(cudaMalloc(&ctx.mmq_few_q8_buf, q_buf_size));
     }
     auto & cached = ctx.mmq_few_q8;
-    const bool hit = shared && cached.epoch == ctx.graph_epoch && cached.src1 == src1 && cached.data == src1->data && cached.layout == layout &&
-        std::equal(cached.ne, cached.ne + GGML_MAX_DIMS, src1->ne) && std::equal(cached.nb, cached.nb + GGML_MAX_DIMS, src1->nb);
+    const bool hit = shared && cached.matches(src1, ctx.graph_epoch, layout);
 
     int4 * src1_q_d = shared ? (int4 *) ctx.mmq_few_q8_buf : src1_q.alloc(q_size/sizeof(int4));
     if (!hit) {
@@ -1572,12 +1571,7 @@ static int4 * mmq_few_quantize_src1(ggml_backend_cuda_context & ctx, const ggml_
         quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q_d, ds_layout, nvfp4_order,
             src1->ne[0], src1->nb[1]/ts1, src1->nb[2]/ts1, src1->nb[3]/ts1, src1->ne[1], src1->ne[2], src1->ne[3], ctx.stream());
         if (shared) {
-            cached.src1   = src1;
-            cached.data   = src1->data;
-            cached.epoch  = ctx.graph_epoch;
-            cached.layout = layout;
-            std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, cached.ne);
-            std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, cached.nb);
+            cached.set(src1, ctx.graph_epoch, layout);
         }
     }
     return src1_q_d;
@@ -1596,12 +1590,7 @@ int4 * ggml_cuda_mmq_few_q8_claim(ggml_backend_cuda_context & ctx, const ggml_ty
         CUDA_CHECK(cudaMalloc(&ctx.mmq_few_q8_buf, q_buf_size));
     }
     auto & cached = ctx.mmq_few_q8;
-    cached.src1   = src1;
-    cached.data   = src1->data;
-    cached.epoch  = ctx.graph_epoch;
-    cached.layout = 2*int(mmq_few_ds_layout(type));
-    std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, cached.ne);
-    std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, cached.nb);
+    cached.set(src1, ctx.graph_epoch, 2*int(mmq_few_ds_layout(type)));
     return (int4 *) ctx.mmq_few_q8_buf;
 }
 

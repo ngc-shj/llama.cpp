@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 
+#include <algorithm>
 #include <functional>
 #include <array>
 #include <memory>
@@ -330,11 +331,28 @@ struct ggml_backend_cuda_context {
         size_t              nb[GGML_MAX_DIMS] = {};
         uint64_t            epoch = 0;
         int                 layout = 0; // the q8_1 layout, for a product that has more than one
+
+        bool matches(const ggml_tensor * t, uint64_t graph_epoch, int t_layout = 0) const {
+            return epoch == graph_epoch && src1 == t && data == t->data && layout == t_layout &&
+                std::equal(ne, ne + GGML_MAX_DIMS, t->ne) && std::equal(nb, nb + GGML_MAX_DIMS, t->nb);
+        }
+
+        void set(const ggml_tensor * t, uint64_t graph_epoch, int t_layout = 0) {
+            src1   = t;
+            data   = t->data;
+            epoch  = graph_epoch;
+            layout = t_layout;
+            std::copy(t->ne, t->ne + GGML_MAX_DIMS, ne);
+            std::copy(t->nb, t->nb + GGML_MAX_DIMS, nb);
+        }
     } mmvq_q8;
     void * mmvq_q8_buf = nullptr;
     // the same for the q8_1 copy of mul_mat_q_few, whose layout is its own: q, k, v and the gate of a layer read one src1
     q8_cached mmq_few_q8;
     void * mmq_few_q8_buf = nullptr;
+    // the same for the q8_1 copy of a dense mul_mat_q, in the layout of the type of src0
+    q8_cached mmq_q8;
+    void * mmq_q8_buf = nullptr;
     // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
     const ggml_tensor * mmvq_node_src1 = nullptr;
     // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile

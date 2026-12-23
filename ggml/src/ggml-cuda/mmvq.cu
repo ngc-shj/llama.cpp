@@ -1742,8 +1742,7 @@ void ggml_cuda_mul_mat_vec_q(
             shared = ctx.mmvq_q8_buf != nullptr;
         }
         auto & cached = ctx.mmvq_q8;
-        const bool hit = shared && cached.epoch == ctx.graph_epoch && cached.src1 == src1 && cached.data == src1->data &&
-            std::equal(cached.ne, cached.ne + GGML_MAX_DIMS, src1->ne) && std::equal(cached.nb, cached.nb + GGML_MAX_DIMS, src1->nb);
+        const bool hit = shared && cached.matches(src1, ctx.graph_epoch);
 
         src1_q8_1_d = shared ? ctx.mmvq_q8_buf : src1_q8_1.alloc(q8_size);
         if (!hit) {
@@ -1752,11 +1751,7 @@ void ggml_cuda_mul_mat_vec_q(
             const int64_t s13 = src1->nb[3] / ts_src1;
             quantize_row_q8_1_cuda(src1->data, src1->type, (void *) src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
             if (shared) {
-                cached.src1  = src1;
-                cached.data  = src1->data;
-                cached.epoch = ctx.graph_epoch;
-                std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, cached.ne);
-                std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, cached.nb);
+                cached.set(src1, ctx.graph_epoch);
             }
         }
     }
