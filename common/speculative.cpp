@@ -1923,6 +1923,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     int          dev_tokens = -1;
     llama_seq_id deferred_seq = -1;
     int32_t      deferred_n_block = 0;
+    int32_t      deferred_tree    = 0; // nodes of a deferred tree draft, built from the lattice in collect()
 
     void dev_tokens_init() {
         const char * env = getenv("LLAMA_SPEC_DEV_TOKENS");
@@ -2057,6 +2058,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             !(params.probabilistic && dparams[0].result_q) && n_block[0] - 1 >= params.n_min &&
             llama_set_tokens_dev_rows(ctx_dft, 0, 1, &dparams[0].id_last) ? 0 : -1;
 
+        // a lone tree block: the host builds the tree once the lattice is back, the caller meanwhile prepares the verify
+        static const bool tree_defer = getenv("LLAMA_SPEC_TREE_DEFER") == nullptr || atoi(getenv("LLAMA_SPEC_TREE_DEFER")) != 0;
+        const llama_seq_id defer_tree = tree_defer && defer_seq < 0 && i_block_beg[0] == 0 && dparams[0].allow_deferred && dparams[0].tree_parent &&
+            !(params.probabilistic && dparams[0].result_q) && params.p_min <= 0.0f && batch.size() == n_block[0] ? 0 : -1;
+
         // a deferred draft leaves the lattice on the device: its host copy would wait for the draft to finish
         if (defer_seq >= 0) {
             llama_set_embeddings_nextn_cols(ctx_dft, -1);
@@ -2070,6 +2076,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
+        }
+
+        if (defer_tree >= 0) {
+            auto & dp = dparams[defer_tree];
+            const int32_t n_nodes = dp.n_max > 0 ? std::min(dp.n_max, params.tree) : params.tree;
+            if (n_nodes >= std::max(1, params.n_min)) {
+                // placeholders: a chain of the tree's size
+                dp.result->assign(n_nodes, dp.id_last);
+                dp.tree_parent->resize(n_nodes);
+                for (int32_t i = 0; i < n_nodes; ++i) {
+                    (*dp.tree_parent)[i] = i - 1;
+                }
+                dp.deferred      = true;
+                deferred_seq     = defer_tree;
+                deferred_n_block = n_block[defer_tree];
+                deferred_tree    = n_nodes;
+                return;
+            }
         }
 
         if (defer_seq >= 0) {
@@ -2188,6 +2212,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         auto & dp     = dparams[seq_id];
         auto & result = *dp.result; // may have been truncated to n_max
+
+        if (deferred_tree > 0) {
+            const int32_t n_nodes = deferred_tree;
+            deferred_tree = 0;
+            const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            result.clear();
+            dp.tree_parent->clear();
+            build_tree(lattice, deferred_n_block, n_nodes, result, *dp.tree_parent);
+            dp.deferred = false;
+            return;
+        }
 
         // the ids the verify read: rows 1.. of the token device buffer, written by the walk in the graph
         std::vector<llama_token> ids(deferred_n_block - 1);

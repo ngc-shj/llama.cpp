@@ -4456,12 +4456,10 @@ private:
                         // spec_collect() puts the drafted tokens in with set_token(), which needs a text-only prompt
                         common_speculative_get_draft_params(spec.get(), slot.id).allow_deferred = slot.mctx == nullptr;
 
-                        // a tree is verified as one ubatch of the one slot, its drafter reads it on the host
+                        // a tree is verified as one ubatch of the one slot; a deferred one is built when it is collected
                         slot.spec_tree_parent.clear();
                         if (spec_tree) {
-                            auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
-                            dp.tree_parent    = &slot.spec_tree_parent;
-                            dp.allow_deferred = false;
+                            common_speculative_get_draft_params(spec.get(), slot.id).tree_parent = &slot.spec_tree_parent;
                         }
 
                         drafting.push_back(&slot);
@@ -5340,6 +5338,17 @@ private:
             slot.prompt.tokens.set_token(base + i, slot.spec_draft[i]);
             batch.tokens[slot.spec_i_batch[i + 1]].token = slot.spec_draft[i];
         }
+        // a tree: its shape is known now, each token goes to the position of its depth
+        if (!slot.spec_tree_parent.empty()) {
+            GGML_ASSERT(slot.spec_tree_parent.size() == n);
+            const llama_pos pos0 = batch.tokens[slot.spec_i_batch[0]].pos[0];
+            std::vector<llama_pos> pos(n);
+            for (size_t i = 0; i < n; ++i) {
+                const int32_t p = slot.spec_tree_parent[i];
+                pos[i] = p < 0 ? pos0 + 1 : pos[p] + 1;
+                batch.tokens[slot.spec_i_batch[i + 1]].pos[0] = pos[i];
+            }
+        }
         batch.render(off, batch.view.size());
     }
 
@@ -5440,7 +5449,8 @@ private:
                 slot_deferred = &slot;
             }
         }
-        const bool tokens_dev = slot_deferred && off == 0 && batch.view.size() == (int32_t) slot_deferred->spec_draft.size() + 1 &&
+        const bool tokens_dev = slot_deferred && slot_deferred->spec_tree_parent.empty() && off == 0 &&
+            batch.view.size() == (int32_t) slot_deferred->spec_draft.size() + 1 &&
             !slot_deferred->spec_i_batch.empty() && slot_deferred->spec_i_batch[0] == 0;
         if (slot_deferred && !tokens_dev) {
             spec_collect(*slot_deferred, off);
