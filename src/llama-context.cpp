@@ -294,7 +294,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp_attn = false;
     cparams.embeddings_nextn_dev      = false;
     cparams.embeddings_nextn_dev_self = false;
-    cparams.graph_per_outputs         = false;
+    cparams.graph_per_outputs         = params.graph_per_outputs;
     cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1611,9 +1611,14 @@ void llama_context::sched_reserve() {
         ggml_backend_sched_set_realloc_callback(sched_other.get(), sched_graph_realloc, this);
         sched_select(true);
         const uint32_t n_tok_out = std::max<uint32_t>(n_seqs, std::min(n_tokens, cparams.n_outputs_max_per_seq*n_seqs));
+        const bool inject_has_logits = graph_has_logits;
         if (!graph_reserve(n_tok_out, n_seqs, n_tok_out, mctx.get(), model.no_alloc())) {
             throw std::runtime_error("failed to allocate compute buffers of the graphs with outputs");
         }
+        // the graphs without outputs were reserved as injections, the logits are those of the graphs with outputs
+        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        LLAMA_LOG_INFO("%s: graphs without outputs: %u rows, logits = %d; graphs with outputs: %u rows, logits = %d\n", __func__,
+                n_tokens, inject_has_logits, n_tok_out, graph_has_logits);
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
             if (size > 1) {
@@ -4441,6 +4446,20 @@ ggml_cgraph * llama_context::graph_reserve(
         ubatch.embd  = &reserve_embd_dummy;
     }
 
+    // with a scheduler for the graphs with outputs, this one runs only the batches without tokens, the injections of
+    // a block draft (see graph_kind_outputs()): reserved as a token batch it would hold what the token graph makes
+    // for every row, the logits of n_tokens rows in a DFlash2 or DSpark decoder
+    std::vector<int32_t> reserve_embd_rows;
+    if (cparams.graph_per_outputs && !sched_cur_outputs && ubatch.token) {
+        ubatch.token = nullptr;
+        if (supports_embd_row()) {
+            reserve_embd_rows.assign(n_tokens, 0);
+            ubatch.embd_row = reserve_embd_rows.data();
+        } else {
+            ubatch.embd = &reserve_embd_dummy;
+        }
+    }
+
     auto * res = gf_res_reserve.get();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
@@ -6028,6 +6047,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.graph_per_outputs           =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

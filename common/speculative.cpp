@@ -1002,6 +1002,16 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// whether the draft context of this head keeps a graph for its injections and one for its blocks, see
+// llama_set_graph_per_outputs()
+static bool draft_graph_per_outputs(llama_dflash_variant variant) {
+    switch (variant) {
+        case LLAMA_DFLASH_VARIANT_DSPARK:  return getenv("LLAMA_DSPARK_ONE_GRAPH") == nullptr; // layer-check: allow (DSpark decoder of upstream)
+        case LLAMA_DFLASH_VARIANT_DFLASH2: return getenv("LLAMA_DFLASH_ONE_GRAPH") == nullptr;
+        default:                           return false;
+    }
+}
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1577,9 +1587,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         });
 
         // injections (no outputs) and blocks (outputs) alternate on the draft context every step
-        if (getenv("LLAMA_DSPARK_ONE_GRAPH") == nullptr) { // layer-check: allow (DSpark decoder of upstream)
-            llama_set_graph_per_outputs(this->params.ctx_dft, true);
-        }
+        llama_set_graph_per_outputs(this->params.ctx_dft, draft_graph_per_outputs(llama_model_dflash_variant(llama_get_model(this->params.ctx_dft))));
 
         if (has_markov_context && n_seq == 1 && getenv("LLAMA_DSPARK_HOST_STATE") == nullptr) { // layer-check: allow (DSpark decoder of upstream)
             ctx_dev = llama_set_embeddings_nextn_dev_self(this->params.ctx_dft, true);
@@ -1963,9 +1971,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         // injections and blocks alternate on the draft context every step: a graph of each, else both are rebuilt,
         // reallocated and recaptured every time
-        if (getenv("LLAMA_DFLASH_ONE_GRAPH") == nullptr) {
-            llama_set_graph_per_outputs(this->params.ctx_dft, true);
-        }
+        llama_set_graph_per_outputs(this->params.ctx_dft, draft_graph_per_outputs(llama_model_dflash_variant(llama_get_model(this->params.ctx_dft))));
     }
 
     // best first: the n_nodes nodes of the highest path probability under the transitions of the lattice, each after its
@@ -3982,6 +3988,9 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+
+        // known before the context exists: its first reserve grows the compute buffers it shares with the target
+        cparams.graph_per_outputs = draft_graph_per_outputs(llama_model_dflash_variant(model_dft));
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
