@@ -286,6 +286,8 @@ extern "C" {
         GGML_HINT_SRC0_IS_HADAMARD = 1,
         // the sum that reads this product may be accumulated in any order: faster, not bitwise reproducible
         GGML_HINT_SUM_ANY_ORDER    = 2,
+        // the product may be computed beside the nodes after it, up to the first node that reads it: same values
+        GGML_HINT_CONCURRENT       = 3,
     };
 
     // model file types

@@ -357,6 +357,16 @@ struct ggml_backend_cuda_context {
     void * mmq_q8_buf_next = nullptr; // a fused gate/up product writes the copy for its reader here while it reads mmq_q8_buf
     // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
     const ggml_tensor * mmvq_node_src1 = nullptr;
+
+    // a dense mul_mat_q that runs on a side stream next to the nodes after it, until the node that reads its result
+    // (see ggml_cuda_mmq_side_reader); it reads the weights and mmq_q8_buf only
+    struct {
+        cudaStream_t        stream = nullptr;
+        cudaEvent_t         event  = nullptr;
+        const ggml_tensor * reader = nullptr; // open while set
+        float             * fixup  = nullptr; // of its stream-k blocks: the pool would hand it on before the join
+    } mmq_side;
+    const ggml_tensor * mmq_side_reader = nullptr; // of the node being computed, nullptr: it stays on the main stream
     // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile
     int graph_forks_open = 0;
     // the L2 prefetch of the next weights on a side stream (see ggml_cuda_l2_prefetch), joined at the end of a graph or chunk

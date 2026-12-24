@@ -1278,8 +1278,21 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
+    float * tmp_fixup_d = nullptr;
     if (fixup_needed) {
-        tmp_fixup.alloc(block_nums_stream_k.x * config.J*config.I);
+        const size_t nfixup = (size_t) block_nums_stream_k.x * config.J*config.I;
+        auto & side = ctx.mmq_side;
+        if (side.stream != nullptr && stream == side.stream) {
+            const size_t nfixup_max = (size_t) std::max(stream_k_blocks, 2*nsm) * 128*128;
+            GGML_ASSERT(nfixup <= nfixup_max);
+            if (side.fixup == nullptr) {
+                CUDA_CHECK(cudaMalloc(&side.fixup, nfixup_max*sizeof(float)));
+            }
+            tmp_fixup_d = side.fixup;
+        } else {
+            tmp_fixup.alloc(nfixup);
+            tmp_fixup_d = tmp_fixup.ptr;
+        }
     }
 
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
@@ -1303,7 +1316,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     kernel<<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-        (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+        (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup_d,
          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, args.fusion.glu_param, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -1318,12 +1331,12 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     switch (args.type_dst) {
         case GGML_TYPE_F32:
             mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_F32><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
-                (args.ids_dst, args.tile_spec, (float *) args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
+                (args.ids_dst, args.tile_spec, (float *) args.dst, tmp_fixup_d, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
                  args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst, ntj_fd, ntizw_fd);
             break;
         case GGML_TYPE_BF16:
             mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_BF16><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
-                (args.ids_dst, args.tile_spec, (nv_bfloat16 *) args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
+                (args.ids_dst, args.tile_spec, (nv_bfloat16 *) args.dst, tmp_fixup_d, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
                  args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst, ntj_fd, ntizw_fd);
             break;
         default:

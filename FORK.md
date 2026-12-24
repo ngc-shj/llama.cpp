@@ -54,6 +54,8 @@ each new arch's names to its `MODEL_NAMES`.
 
 - `LLAMA_SPEC_DEV_TOKENS=0`: the draft tokens of a DSpark verify go through the host instead of a device buffer.
 - `GGML_CUDA_NO_HOST_WEIGHT_READ`: GET_ROWS of weights in pinned host memory copies them first instead of reading in place.
+- `GGML_CUDA_MMQ_SIDE`: `0` keeps the dense products with `GGML_HINT_CONCURRENT` on the main stream; `n` sends the n-th of
+  consecutive products of one src1 to the side stream without the hint (`9`: any of them), to try it on another graph.
 
 ## Tests
 

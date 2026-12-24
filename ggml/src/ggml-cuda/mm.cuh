@@ -66,6 +66,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 bool ggml_cuda_mmq_q8_wanted(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 block_q8_1_mmq * ggml_cuda_mmq_q8_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, mmq_q8_1_ds_layout * ds_layout);
 
+// The node that reads the result of the product at node i, if the product (GGML_HINT_CONCURRENT) may run on a side stream
+// until then: the first node that takes the result, which has no other source (it is then not a later node of a fused
+// group). nullptr otherwise.
+const ggml_tensor * ggml_cuda_mmq_side_reader(const ggml_cgraph * cgraph, int i);
+// before node is computed (nullptr: before anything that the side product reads or the main stream must not pass):
+// the main stream waits for the side product that node reads
+void ggml_cuda_mmq_side_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
 // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
 ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);

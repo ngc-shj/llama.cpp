@@ -1050,6 +1050,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (mmq_q8_buf_next != nullptr) {
         CUDA_CHECK(cudaFree(mmq_q8_buf_next));
     }
+    if (mmq_side.stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(mmq_side.stream));
+        CUDA_CHECK(cudaEventDestroy(mmq_side.event));
+        CUDA_CHECK(cudaFree(mmq_side.fixup));
+    }
     if (mmq_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmq_q8_buf));
     }
@@ -2962,6 +2967,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             cudaStream_t main_stream = cuda_ctx->stream();  // this should be stream 0
             GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
+            ggml_cuda_mmq_side_join(*cuda_ctx, nullptr); // its reader may be a node of another stream
             CUDA_CHECK(cudaEventRecord(concurrent_event->fork_event, main_stream));
 
             for (int i = 1; i <= concurrent_event->n_streams; ++i) {
@@ -3045,7 +3051,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // a concurrent region must join before its capture can end
             const auto cut_point = [&]() {
                 if (use_cuda_graph && chunk_size > 0 && cut_i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx) &&
-                        cuda_ctx->graph_forks_open == 0) {
+                        cuda_ctx->graph_forks_open == 0 && cuda_ctx->mmq_side.reader == nullptr) {
                     ggml_cuda_l2_join(*cuda_ctx);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
@@ -3107,6 +3113,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+                ggml_cuda_mmq_side_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 if (nodes_to_skip == GGML_CUDA_FUSED_ONE) {
@@ -3116,6 +3123,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                    GGML_ASSERT(cgraph->nodes[j] != cuda_ctx->mmq_side.reader);
                 }
 
                 if (nodes_to_skip != 0) {
@@ -3148,9 +3156,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                cuda_ctx->mmvq_node_src1 = node->op == GGML_OP_MUL_MAT ? node->src[1] : nullptr;
+                cuda_ctx->mmvq_node_src1  = node->op == GGML_OP_MUL_MAT ? node->src[1] : nullptr;
+                cuda_ctx->mmq_side_reader = is_concurrent_event_active ? nullptr : ggml_cuda_mmq_side_reader(cgraph, i);
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
-                cuda_ctx->mmvq_node_src1 = nullptr;
+                cuda_ctx->mmvq_node_src1  = nullptr;
+                cuda_ctx->mmq_side_reader = nullptr;
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3163,6 +3173,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            ggml_cuda_mmq_side_join(*cuda_ctx, nullptr);
             ggml_cuda_l2_join(*cuda_ctx);
         }
 

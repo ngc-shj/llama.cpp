@@ -181,6 +181,57 @@ static int ggml_cuda_mmq_get_J_best(
 // the q8_1 copy that the main stream keeps for the next product of the same src1, see ggml_backend_cuda_context::mmq_q8
 static constexpr size_t mmq_q8_buf_size = 16u << 20;
 
+const ggml_tensor * ggml_cuda_mmq_side_reader(const ggml_cgraph * cgraph, const int i) {
+    // GGML_CUDA_MMQ_SIDE, for diagnosis: 0 off, n the n-th of consecutive products of one src1, 9 any of them
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_SIDE");
+        return env != nullptr ? atoi(env) : -1;
+    }();
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (mode == 0 || node->op != GGML_OP_MUL_MAT || node->src[2] != nullptr) {
+        return nullptr;
+    }
+    if (mode < 0) {
+        if (ggml_get_op_params_i32(node, 1) != GGML_HINT_CONCURRENT) {
+            return nullptr;
+        }
+    } else {
+        int pos = 0;
+        while (i - pos > 0 && cgraph->nodes[i - pos - 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i - pos - 1]->src[1] == node->src[1]) {
+            ++pos;
+        }
+        if (mode != 9 && pos != mode - 1) {
+            return nullptr;
+        }
+    }
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 48; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        int  n_src = 0;
+        bool reads = false;
+        for (int k = 0; k < GGML_MAX_SRC && t->src[k] != nullptr; ++k) {
+            ++n_src;
+            for (const ggml_tensor * s = t->src[k]; s != nullptr; s = ggml_cuda_is_view_or_noop(s) ? s->src[0] : nullptr) {
+                reads = reads || s == node;
+            }
+        }
+        if (!reads || ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        return n_src == 1 && j > i + 1 ? t : nullptr;
+    }
+    return nullptr;
+}
+
+void ggml_cuda_mmq_side_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    auto & side = ctx.mmq_side;
+    if (side.reader == nullptr || (node != nullptr && node != side.reader)) {
+        return;
+    }
+    CUDA_CHECK(cudaEventRecord(side.event, side.stream));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(ctx.device, 0), side.event, 0));
+    side.reader = nullptr;
+}
+
 bool ggml_cuda_mmq_q8_wanted(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
     if (mm == nullptr || mm->op != GGML_OP_MUL_MAT || mm->src[2] != nullptr || ctx.curr_stream_no != 0) {
         return false;
@@ -210,6 +261,7 @@ block_q8_1_mmq * ggml_cuda_mmq_q8_claim(ggml_backend_cuda_context & ctx, const g
     if (ctx.mmq_q8_buf == nullptr) {
         CUDA_CHECK(cudaMalloc(&ctx.mmq_q8_buf, mmq_q8_buf_size));
     }
+    ggml_cuda_mmq_side_join(ctx, nullptr); // it reads the buffer
     ctx.mmq_q8.set(mm->src[1], ctx.graph_epoch, (int) mm->src[0]->type);
     *ds_layout = mmq_get_q8_1_ds_layout(mm->src[0]->type, ggml_cuda_info().devices[ctx.device].cc);
     return (block_q8_1_mmq *) ctx.mmq_q8_buf;
@@ -347,6 +399,9 @@ void ggml_cuda_mul_mat_q(
         char * src1_q8_1_d = shared ? (char *) ctx.mmq_q8_buf : src1_q8_1.alloc(nbytes_src1_q8_1);
         GGML_ASSERT(hit || src1 != ctx.mmq_q8_only); // only the copy was written
         ctx.mmq_q8_only = nullptr;
+        if (shared && !hit) {
+            ggml_cuda_mmq_side_join(ctx, nullptr); // it reads the buffer
+        }
         if (!hit) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
@@ -381,6 +436,7 @@ void ggml_cuda_mul_mat_q(
                 if (q8_dst == nullptr) {
                     CUDA_CHECK(cudaMalloc(&q8_dst, mmq_q8_buf_size));
                 }
+                ggml_cuda_mmq_side_join(ctx, nullptr); // it may read the buffer from an earlier product
                 fusion_device.q8 = q8_dst;
                 fused_q8         = true;
                 if (fusion->q8_only) {
@@ -402,7 +458,21 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
-        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        cudaStream_t launch_stream = stream;
+        auto & side = ctx.mmq_side;
+        // the product reads the weights and the kept q8_1 copy, and writes a result that no node takes before the reader
+        if (shared && fusion == nullptr && ctx.mmq_side_reader != nullptr && side.reader == nullptr && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            if (side.stream == nullptr) {
+                CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
+                CUDA_CHECK(cudaEventCreateWithFlags(&side.event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(side.event, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.event, 0));
+            side.reader   = ctx.mmq_side_reader;
+            launch_stream = side.stream;
+        }
+        ggml_cuda_mul_mat_q_switch_type(ctx, args, launch_stream, prec_src1);
         if (fused_q8) {
             if (shared) {
                 std::swap(ctx.mmq_q8_buf, ctx.mmq_q8_buf_next);
