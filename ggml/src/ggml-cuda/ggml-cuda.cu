@@ -1047,6 +1047,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (mmvq_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmvq_q8_buf));
     }
+    if (mmq_q8_buf_next != nullptr) {
+        CUDA_CHECK(cudaFree(mmq_q8_buf_next));
+    }
     if (mmq_q8_buf != nullptr) {
         CUDA_CHECK(cudaFree(mmq_q8_buf));
     }
@@ -3224,6 +3227,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_xfer_flush(*cuda_ctx);
     cuda_ctx->graph_epoch++;
+    cuda_ctx->mmq_q8_only = nullptr;
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

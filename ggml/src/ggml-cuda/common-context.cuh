@@ -353,6 +353,8 @@ struct ggml_backend_cuda_context {
     // the same for the q8_1 copy of a dense mul_mat_q, in the layout of the type of src0
     q8_cached mmq_q8;
     void * mmq_q8_buf = nullptr;
+    const ggml_tensor * mmq_q8_only = nullptr; // its values exist as the q8_1 copy only, see ggml_cuda_mm_fusion_args_host
+    void * mmq_q8_buf_next = nullptr; // a fused gate/up product writes the copy for its reader here while it reads mmq_q8_buf
     // the src1 of the graph node being computed: a fused path passing a tensor of its own never matches it
     const ggml_tensor * mmvq_node_src1 = nullptr;
     // side-stream work forked by a fused path and not yet joined: the CUDA graph is not cut into a new chunk meanwhile

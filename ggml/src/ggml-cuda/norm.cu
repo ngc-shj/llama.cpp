@@ -4,9 +4,11 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "norm.cuh"
+#include "mm.cuh"
 #include "mmq-few.cuh"
 #include "quantize.cuh"
 #include "convert.cuh"
+#include <climits>
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -1127,11 +1129,14 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 
 // RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL over F32 rows (a post-norm with its residual, then the pre-norm of the next block),
 // each part as rms_norm_f32 computes it on the vec path with the same block size and values per thread, so the two outputs
-// have the same bits as two launches of it. do_q8: also the second output as q8_1 in the few-row MMQ src1 layout, as
-// quantize_mmq_few_q8_1 writes it; ncols % 128 == 0, so a warp is either inside the row or past it.
-template <int block_size, int vpt, bool do_q8, mmq_q8_1_ds_layout ds_layout>
+// have the same bits as two launches of it. q8_mode: also the second output as q8_1, in the few-row MMQ src1 layout as
+// quantize_mmq_few_q8_1 writes it (ncg groups of rows), or in the MMQ layout as quantize_mmq_q8_1 does (ncg rows);
+// ncols % 128 == 0, so a warp is either inside the row or past it.
+enum rms_norm_q8_mode { RMS_NORM_Q8_NONE, RMS_NORM_Q8_MMQ_FEW, RMS_NORM_Q8_MMQ };
+
+template <int block_size, int vpt, rms_norm_q8_mode q8_mode, mmq_q8_1_ds_layout ds_layout>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f32(
-        const float * x, const float * mul0, const float * add0, float * dst0, const float * mul1, float * dst1, int4 * q8,
+        const float * x, const float * mul0, const float * add0, float * dst0, const float * mul1, float * dst1, void * q8,
         const int ncols, const int64_t stride_row_x, const int64_t stride_row_add, const float eps0, const float eps1, const int ncg) {
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
@@ -1208,24 +1213,26 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f3
             r.z *= m.z;
             r.w *= m.w;
             rms_norm_store4(dst1c, i, r);
-            if constexpr (do_q8) {
+            if constexpr (q8_mode == RMS_NORM_Q8_MMQ_FEW) {
                 const int i0 = 4*i;
-                int4 * yg = q8 + (int64_t(i0/QK_K)*ncg + row/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
+                int4 * yg = (int4 *) q8 + (int64_t(i0/QK_K)*ncg + row/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
                 quantize_mmq_few_store<ds_layout, false>(r, yg, i0 % QK_K, row % MMQ_FEW_NCOLS);
+            } else if constexpr (q8_mode == RMS_NORM_Q8_MMQ) {
+                quantize_mmq_store<ds_layout>(r, (block_q8_1_mmq *) q8, 4*i, ncg, row);
             }
         }
     }
     GGML_UNUSED(ncg);
 }
 
-template <bool do_q8, mmq_q8_1_ds_layout ds_layout>
+template <rms_norm_q8_mode q8_mode, mmq_q8_1_ds_layout ds_layout>
 static bool rms_norm_add_rms_norm_launch(const int n4, const int nrows, cudaStream_t stream,
-        const float * x, const float * mul0, const float * add0, float * dst0, const float * mul1, float * dst1, int4 * q8,
+        const float * x, const float * mul0, const float * add0, float * dst0, const float * mul1, float * dst1, void * q8,
         const int ncols, const int64_t stride_row_x, const int64_t stride_row_add, const float eps0, const float eps1, const int ncg) {
 #define RMS_NORM_ADD_RMS_NORM_LAUNCH(BLOCK_SIZE, VPT) \
     do { \
         const ggml_cuda_kernel_launch_params launch_params{ dim3(nrows), dim3(BLOCK_SIZE), BLOCK_SIZE > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
-        ggml_cuda_kernel_launch(rms_norm_add_rms_norm_f32<BLOCK_SIZE, VPT, do_q8, ds_layout>, launch_params, \
+        ggml_cuda_kernel_launch(rms_norm_add_rms_norm_f32<BLOCK_SIZE, VPT, q8_mode, ds_layout>, launch_params, \
             x, mul0, add0, dst0, mul1, dst1, q8, ncols, stride_row_x, stride_row_add, eps0, eps1, ncg); \
     } while (0)
     // the configs of rms_norm_f32_dispatch for F32 rows on the vec path
@@ -1249,7 +1256,7 @@ static bool rms_norm_add_rms_norm_launch(const int n4, const int nrows, cudaStre
 }
 
 bool ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * norm0, ggml_tensor * mul0, ggml_tensor * add0,
-        ggml_tensor * norm1, ggml_tensor * mul1, const ggml_type q8_type) {
+        ggml_tensor * norm1, ggml_tensor * mul1, const ggml_type q8_type, const ggml_tensor * mm) {
     const ggml_tensor * x = norm0->src[0];
     const ggml_tensor * w0  = mul0->src[0] == norm0 ? mul0->src[1] : mul0->src[0];
     const ggml_tensor * res = add0->src[0] == mul0  ? add0->src[1] : add0->src[0];
@@ -1298,15 +1305,26 @@ bool ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_te
     cudaStream_t stream = ctx.stream();
 
     if (q8 == nullptr) {
-        return rms_norm_add_rms_norm_launch<false, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
-            (float *) add0->data, args_w1, (float *) mul1->data, nullptr, (int) ncols, sx, sr, eps0, eps1, ncg);
+        // the rows for a dense mul_mat_q of the product mm
+        mmq_q8_1_ds_layout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+        block_q8_1_mmq * q8_mmq = nrows <= INT_MAX ? ggml_cuda_mmq_q8_claim(ctx, mm, &ds_layout) : nullptr;
+        if (q8_mmq == nullptr) {
+            return rms_norm_add_rms_norm_launch<RMS_NORM_Q8_NONE, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+                (float *) add0->data, args_w1, (float *) mul1->data, nullptr, (int) ncols, sx, sr, eps0, eps1, ncg);
+        }
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            return rms_norm_add_rms_norm_launch<RMS_NORM_Q8_MMQ, MMQ_Q8_1_DS_LAYOUT_DS4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+                (float *) add0->data, args_w1, (float *) mul1->data, q8_mmq, (int) ncols, sx, sr, eps0, eps1, (int) nrows);
+        }
+        return rms_norm_add_rms_norm_launch<RMS_NORM_Q8_MMQ, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+            (float *) add0->data, args_w1, (float *) mul1->data, q8_mmq, (int) ncols, sx, sr, eps0, eps1, (int) nrows);
     }
     // the layout of mmq_few_ds_layout: the src1 sums for the mins of Q4_K and Q5_K
     if (q8_type == GGML_TYPE_Q4_K || q8_type == GGML_TYPE_Q5_K) {
-        return rms_norm_add_rms_norm_launch<true, MMQ_Q8_1_DS_LAYOUT_DS4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+        return rms_norm_add_rms_norm_launch<RMS_NORM_Q8_MMQ_FEW, MMQ_Q8_1_DS_LAYOUT_DS4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
             (float *) add0->data, args_w1, (float *) mul1->data, q8, (int) ncols, sx, sr, eps0, eps1, ncg);
     }
-    return rms_norm_add_rms_norm_launch<true, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
+    return rms_norm_add_rms_norm_launch<RMS_NORM_Q8_MMQ_FEW, MMQ_Q8_1_DS_LAYOUT_D4>(n4, (int) nrows, stream, args_x, args_w0, args_res,
         (float *) add0->data, args_w1, (float *) mul1->data, q8, (int) ncols, sx, sr, eps0, eps1, ncg);
 }
 

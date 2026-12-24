@@ -2764,8 +2764,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
+                if (ids == nullptr && i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT &&
+                        cgraph->nodes[i + 3]->src[1] == glu && ggml_cuda_mul_mat_group_enabled()) {
+                    fusion_data.q8_reader = cgraph->nodes[i + 3];
+                    fusion_data.q8_only   = cgraph->nodes[i + 2] == glu && ggml_node_get_use_count(cgraph, i + 2) == 1 &&
+                        (glu->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+                }
 
+                // the q8_1 copy of src1 that its producer wrote, see ggml_cuda_mmq_q8_claim
+                cuda_ctx->mmvq_node_src1 = ids == nullptr ? src1 : nullptr;
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                cuda_ctx->mmvq_node_src1 = nullptr;
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -2915,17 +2924,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 apart_or_same(cgraph->nodes[i + 4], ggml_cuda_fusion_other_src(cgraph->nodes[i + 2], cgraph->nodes[i + 1])) &&
                 !ggml_cuda_tensors_overlap(cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
             ggml_tensor * mul1 = cgraph->nodes[i + 4];
-            ggml_type q8_type = GGML_TYPE_COUNT;
+            ggml_type           q8_type  = GGML_TYPE_COUNT;
+            const ggml_tensor * mm_dense = nullptr;
             if (i + 5 < cgraph->n_nodes) {
                 const ggml_tensor * mm = cgraph->nodes[i + 5];
-                if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul1 && mm->src[2] == nullptr &&
-                        ggml_cuda_should_use_mmq_few(mm->src[0], mul1, nullptr, mm, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
-                    q8_type = mm->src[0]->type;
+                if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == mul1 && mm->src[2] == nullptr) {
+                    if (ggml_cuda_should_use_mmq_few(mm->src[0], mul1, nullptr, mm, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                        q8_type = mm->src[0]->type;
+                    } else if (ggml_cuda_mmq_q8_wanted(*cuda_ctx, mm)) {
+                        mm_dense = mm;
+                    }
                 }
             }
-            // without a few-row product the second norm keeps its own launch, which writes the q8_1 rows for MMVQ
-            if ((q8_type != GGML_TYPE_COUNT || ggml_cuda_convert_scratch(mul1) == nullptr) &&
-                    ggml_cuda_op_rms_norm_add_rms_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], mul1, q8_type)) {
+            // without a few-row or dense MMQ product the second norm keeps its own launch, which writes the q8_1 rows for MMVQ
+            if ((q8_type != GGML_TYPE_COUNT || mm_dense != nullptr || ggml_cuda_convert_scratch(mul1) == nullptr) &&
+                    ggml_cuda_op_rms_norm_add_rms_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], mul1,
+                        q8_type, mm_dense)) {
                 return 4;
             }
         }
@@ -2973,9 +2987,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return mm->src[0]->type;
     };
 
+    // the product at node k if a dense mul_mat_q of it reads the q8_1 copy of the result of node k - 1, else nullptr
+    const auto dense_q8_reader = [&](const int k) -> const ggml_tensor * {
+        if (k >= cgraph->n_nodes || cgraph->nodes[k]->src[1] != cgraph->nodes[k - 1] || !ggml_cuda_mul_mat_group_enabled() ||
+                !ggml_cuda_mmq_q8_wanted(*cuda_ctx, cgraph->nodes[k])) {
+            return nullptr;
+        }
+        return cgraph->nodes[k];
+    };
+
     if (node->op == GGML_OP_GLU) {
         const ggml_type q8_type = few_row_q8_type(i + 1);
-        if (q8_type != GGML_TYPE_COUNT && ggml_cuda_op_glu_q8(*cuda_ctx, node, q8_type)) {
+        const ggml_tensor * mm_dense = q8_type == GGML_TYPE_COUNT ? dense_q8_reader(i + 1) : nullptr;
+        if ((q8_type != GGML_TYPE_COUNT || mm_dense != nullptr) && ggml_cuda_op_glu_q8(*cuda_ctx, node, q8_type, mm_dense)) {
             return GGML_CUDA_FUSED_ONE;
         }
     }
@@ -2984,7 +3008,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
         const ggml_type q8_type = few_row_q8_type(i + 2);
-        if (q8_type != GGML_TYPE_COUNT && ggml_cuda_op_unary_mul_q8(*cuda_ctx, node, cgraph->nodes[i + 1], q8_type)) {
+        const ggml_tensor * mm_dense = q8_type == GGML_TYPE_COUNT ? dense_q8_reader(i + 2) : nullptr;
+        if ((q8_type != GGML_TYPE_COUNT || mm_dense != nullptr) &&
+                ggml_cuda_op_unary_mul_q8(*cuda_ctx, node, cgraph->nodes[i + 1], q8_type, mm_dense)) {
             return 1;
         }
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);

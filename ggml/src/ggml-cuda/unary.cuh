@@ -94,8 +94,9 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
 // a gated op of a few rows that also writes the q8_1 copy for the few-row product of type q8_type on its result; false if not supported
-bool ggml_cuda_op_glu_q8(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggml_type q8_type);
-bool ggml_cuda_op_unary_mul_q8(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, ggml_type q8_type);
+bool ggml_cuda_op_glu_q8(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggml_type q8_type, const ggml_tensor * mm);
+bool ggml_cuda_op_unary_mul_q8(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, ggml_type q8_type,
+        const ggml_tensor * mm);
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 

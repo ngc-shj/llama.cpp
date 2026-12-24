@@ -143,6 +143,70 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
 struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(mmq_i8x4) == 4);
 
+// the q8_1 layout that quantize_mmq_q8_1_cuda writes for the weight type type_x
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x, int cc);
+
+// Quantizes the 4 values xi of a thread to q, with the scale d and the sum of a block_q8_1_mmq of the layout ds_layout.
+// The values of a scale and of a sum are held by consecutive threads of a warp, 4 each.
+template <mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ void quantize_mmq_values(const float4 xi, mmq_i8x4 & q, float & d, float & sum) {
+    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+
+    // Exchange max. abs. value between vals_per_scale/4 threads.
+#pragma unroll
+    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
+    }
+
+    const float d_inv = 127.0f / amax;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    d = 1.0f / d_inv;
+
+    sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+
+        // Calculate sums across vals_per_sum/4 threads.
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
+        }
+
+        sum = d * float(sum_q);
+    }
+}
+
+// Stores the 4 values xi of a thread, values [i0, i0 + 4) of column col out of ncols, as quantize_mmq_q8_1 does.
+template <mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ void quantize_mmq_store(const float4 xi, block_q8_1_mmq * y, const int64_t i0, const int64_t ncols, const int64_t col) {
+    static_assert(ds_layout != MMQ_Q8_1_DS_LAYOUT_D2S6, "a scale per 32 values only");
+
+    mmq_i8x4 q;
+    float    d;
+    float    sum;
+    quantize_mmq_values<ds_layout>(xi, q, d, sum);
+
+    const int64_t ib  = (i0 / QK8_1_MMQ)*ncols + col;
+    const int     iqs = i0 % QK8_1_MMQ;
+    ggml_cuda_memcpy_1<4>(y[ib].qs + iqs, &q);
+    if (iqs % 32 == 0) {
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            y[ib].ds4[iqs/32] = make_half2(d, sum);
+        } else {
+            y[ib].d4[iqs/32]  = d;
+        }
+    }
+}
+
 // Stores the 4 values xi of a thread, values [iu, iu + 4) of column g in a unit of 256 values, in the column group yg of the unit, see quantize.cuh for the layouts.
 template <mmq_q8_1_ds_layout ds_layout, bool wmma>
 static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {

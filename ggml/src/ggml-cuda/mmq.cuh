@@ -141,6 +141,116 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
     GGML_UNUSED_VARS(y_scale_used, glu_op, glu_limit, glu_param, x_scale, gate_scale, scale_up, scale_gate);
 }
 
+// The write-back of a fused tile (see ggml_cuda_mmq_write_back_mma) that also stores the GLU values as q8_1 in the layout DS4, with
+// the bits that quantize_mmq_q8_1 gives for dst: a block of 256 threads holds 64 rows of J columns, the 32 values of a scale
+// are 16 rows of each of the warps w and w ^ 2. smem: the tile memory, free after the products. dst is contiguous, no ids.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+static __device__ __forceinline__ void ggml_cuda_mmq_write_back_fused_q8(
+        const float * __restrict__ sum, float * __restrict__ dst, block_q8_1_mmq * __restrict__ y8, int * __restrict__ smem,
+        const int stride, const int j_sup, const int ncols_y, const int64_t row0, const int64_t col0,
+        const ggml_glu_op glu_op, const float glu_limit, const float glu_param) {
+#if defined(TURING_MMA_AVAILABLE)
+    typedef tile<16, 8, int> tile_C;
+    constexpr int nthreads = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
+    constexpr int ns       = J/16; // column steps: a thread holds 2 columns x 2 rows of each
+    static_assert(nthreads == 256 && J % 16 == 0 && ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1) == 2*tile_C::I &&
+        ggml_cuda_mmq_get_I(type, J, fallback, prec_src1) == 128, "unsupported tile");
+
+    const int lane = threadIdx.x;
+    const int w    = threadIdx.y;
+    const int jw   = (w % 2)*tile_C::J + (lane % 4)*2; // first column of the thread in a step
+    const int iw   = (w / 2)*16 + lane/4;              // row of the thread in the first minitile, the second is 8 rows below
+
+    float  * s_amax = (float *) smem;          // [warp][J/2]
+    int    * s_sum  = smem + 4*J;              // [warp][J/2]
+    int8_t * s_qs   = (int8_t *) (smem + 8*J); // [column][64 rows]
+
+    float v[ns][2][2];
+    float amax[ns][2];
+#pragma unroll
+    for (int s = 0; s < ns; ++s) {
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int j = 16*s + jw + l;
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const int   sum_index = (2*s + n)*tile_C::ne + l;
+                const float up        = sum[sum_index];
+                const float gate      = sum[sum_index + tile_C::ne/2];
+                v[s][n][l] = ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit, glu_param);
+                if (dst != nullptr && j < j_sup) {
+                    dst[j*stride + iw + n*8] = v[s][n][l];
+                }
+            }
+            float a = fmaxf(fabsf(v[s][0][l]), fabsf(v[s][1][l]));
+#pragma unroll
+            for (int offset = 16; offset >= 4; offset >>= 1) {
+                a = fmaxf(a, ggml_cuda_shfl_xor(a, offset, WARP_SIZE));
+            }
+            amax[s][l] = a;
+            if (lane < 4) {
+                s_amax[w*(J/2) + 8*s + lane*2 + l] = a;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t ib0  = (row0 / QK8_1_MMQ)*ncols_y + col0;
+    const int     iqs0 = row0 % QK8_1_MMQ;
+
+    float d_inv[ns][2];
+    int   sum_q[ns][2];
+#pragma unroll
+    for (int s = 0; s < ns; ++s) {
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int   j = 16*s + jw + l;
+            const float a = fmaxf(amax[s][l], s_amax[(w ^ 2)*(J/2) + 8*s + (lane % 4)*2 + l]);
+            d_inv[s][l] = 127.0f / a;
+            const int8_t q0 = roundf(v[s][0][l]*d_inv[s][l]);
+            const int8_t q1 = roundf(v[s][1][l]*d_inv[s][l]);
+            s_qs[j*64 + iw]     = q0;
+            s_qs[j*64 + iw + 8] = q1;
+            int sq = int(q0) + int(q1);
+#pragma unroll
+            for (int offset = 16; offset >= 4; offset >>= 1) {
+                sq += ggml_cuda_shfl_xor(sq, offset, WARP_SIZE);
+            }
+            sum_q[s][l] = sq;
+            if (lane < 4) {
+                s_sum[w*(J/2) + 8*s + lane*2 + l] = sq;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (lane < 4 && (w & 2) == 0) {
+#pragma unroll
+        for (int s = 0; s < ns; ++s) {
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int j = 16*s + jw + l;
+                if (j < j_sup) {
+                    const float d  = 1.0f / d_inv[s][l];
+                    const int   sq = sum_q[s][l] + s_sum[(w ^ 2)*(J/2) + 8*s + lane*2 + l];
+                    y8[ib0 + j].ds4[iqs0/32 + w/4] = make_half2(d, d * float(sq));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = w*WARP_SIZE + lane; k < J*16; k += nthreads) {
+        const int j = k / 16;
+        if (j < j_sup) {
+            ggml_cuda_memcpy_1<4>(y8[ib0 + j].qs + iqs0 + 4*(k % 16), s_qs + 4*k);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(sum, dst, y8, smem, stride, j_sup, ncols_y, row0, col0, glu_op, glu_limit, glu_param);
+    NO_DEVICE_CODE;
+#endif // defined(TURING_MMA_AVAILABLE)
+}
+
 // -------------------------------------------------------------------------------------------------------------------------------------
 
 // TODO remove this struct and use ggml_cuda_mmq_sram_layout instead.
@@ -558,6 +668,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
             sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, glu_param, x_scale, gate_scale);
         return;
+    }
+
+    // the fused kernel gets the q8_1 copy of an F32 result in place of the fixup, see ggml_cuda_mul_mat_q
+    if constexpr (has_fusion && type != GGML_TYPE_NVFP4 && nwarps*warp_size == 256 && I == 128 && J >= 48 && J % 16 == 0 &&
+            ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma_data_layout()) {
+#if defined(TURING_MMA_AVAILABLE)
+        if (tmp_fixup != nullptr) {
+            ggml_cuda_mmq_write_back_fused_q8<type, J, fallback, prec_src1>(
+                sum, dst != nullptr ? (float *) dst + offset_dst : nullptr, (block_q8_1_mmq *) tmp_fixup, tile_y, stride_col_dst, tile_y_j_sup, ncols_y,
+                offset_dst % stride_col_dst, offset_dst / stride_col_dst, glu_op, glu_limit, glu_param);
+            return;
+        }
+#endif // defined(TURING_MMA_AVAILABLE)
     }
 
     // The type of dst is a runtime value: as a template parameter it would double the number of compiled MMQ kernels.
@@ -1089,8 +1212,9 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     if (has_fusion || !config.stream_k) {
         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
+        // the fused kernel has no fixup: it takes the q8_1 copy of its result there
         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, has_fusion ? (float *) args.fusion.q8 : nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, args.fusion.glu_param, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,

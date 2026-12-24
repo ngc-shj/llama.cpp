@@ -3,7 +3,10 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmq-few.cuh"
+#include "mmvq.cuh"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 
@@ -175,6 +178,43 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// the q8_1 copy that the main stream keeps for the next product of the same src1, see ggml_backend_cuda_context::mmq_q8
+static constexpr size_t mmq_q8_buf_size = 16u << 20;
+
+bool ggml_cuda_mmq_q8_wanted(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    if (mm == nullptr || mm->op != GGML_OP_MUL_MAT || mm->src[2] != nullptr || ctx.curr_stream_no != 0) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int     cc   = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t ne11 = src1->ne[1];
+    // the way of ggml_cuda_mul_mat to a dense mul_mat_q with a q8_1 src1; a product that takes another way leaves the copy unread
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src != nullptr;
+    if (bad_padding_clear || !ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || src1->ne[2]*src1->ne[3] != 1 ||
+            src1->ne[0] % MATRIX_ROW_PADDING != 0 || ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(mm, 1), cc) != GGML_PREC_Q8 ||
+            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, ne11) ||
+            !ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        return false;
+    }
+    // at most the padding of the widest tile
+    const size_t nbytes = ne11*src1->ne[0] * sizeof(block_q8_1_mmq)/QK8_1_MMQ + 256*sizeof(block_q8_1_mmq);
+    return mmq_get_q8_1_ds_layout(src0->type, cc) != MMQ_Q8_1_DS_LAYOUT_D2S6 && nbytes <= mmq_q8_buf_size;
+}
+
+block_q8_1_mmq * ggml_cuda_mmq_q8_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, mmq_q8_1_ds_layout * ds_layout) {
+    if (!ggml_cuda_mmq_q8_wanted(ctx, mm)) {
+        return nullptr;
+    }
+    if (ctx.mmq_q8_buf == nullptr) {
+        CUDA_CHECK(cudaMalloc(&ctx.mmq_q8_buf, mmq_q8_buf_size));
+    }
+    ctx.mmq_q8.set(mm->src[1], ctx.graph_epoch, (int) mm->src[0]->type);
+    *ds_layout = mmq_get_q8_1_ds_layout(mm->src[0]->type, ggml_cuda_info().devices[ctx.device].cc);
+    return (block_q8_1_mmq *) ctx.mmq_q8_buf;
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -296,16 +336,17 @@ void ggml_cuda_mul_mat_q(
 
         // as in mul_mat_vec_q: the main stream keeps its q8_1 copy for the next product of the same src1 (q, k, v and
         // the gate of an attention)
-        constexpr size_t q8_buf_size = 8u << 20;
-        const bool shared = !use_native_fp4 && ctx.curr_stream_no == 0 && nbytes_src1_q8_1 <= q8_buf_size && src1 == ctx.mmvq_node_src1;
+        const bool shared = !use_native_fp4 && ctx.curr_stream_no == 0 && nbytes_src1_q8_1 <= mmq_q8_buf_size && src1 == ctx.mmvq_node_src1;
         if (shared && ctx.mmq_q8_buf == nullptr) {
             // a prompt batch is captured too, and a relaxed capture lets cudaMalloc through
-            CUDA_CHECK(cudaMalloc(&ctx.mmq_q8_buf, q8_buf_size));
+            CUDA_CHECK(cudaMalloc(&ctx.mmq_q8_buf, mmq_q8_buf_size));
         }
         auto & cached = ctx.mmq_q8;
         const bool hit = shared && cached.matches(src1, ctx.graph_epoch, (int) src0->type);
 
         char * src1_q8_1_d = shared ? (char *) ctx.mmq_q8_buf : src1_q8_1.alloc(nbytes_src1_q8_1);
+        GGML_ASSERT(hit || src1 != ctx.mmq_q8_only); // only the copy was written
+        ctx.mmq_q8_only = nullptr;
         if (!hit) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
@@ -327,6 +368,27 @@ void ggml_cuda_mul_mat_q(
             }
         }
 
+        // the fused kernel also writes its result as q8_1 for the dense mul_mat_q of the product that reads it
+        bool fused_q8 = false;
+        if (fusion != nullptr && fusion->q8_reader != nullptr && gate != nullptr && !use_native_fp4 && dst->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(dst) && ne12*ne13 == 1 && fusion->q8_reader->src[1] == dst && src0->type != GGML_TYPE_NVFP4) {
+            const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1);
+            const ggml_tensor * reader = fusion->q8_reader;
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && config.use_mma_data_layout(cc) && config.nthreads == 256 &&
+                    config.I == 128 && J_best >= 48 && J_best % 16 == 0 && !fallback && ggml_cuda_mmq_q8_wanted(ctx, reader) &&
+                    mmq_get_q8_1_ds_layout(reader->src[0]->type, cc) == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                void *& q8_dst = shared ? ctx.mmq_q8_buf_next : ctx.mmq_q8_buf;
+                if (q8_dst == nullptr) {
+                    CUDA_CHECK(cudaMalloc(&q8_dst, mmq_q8_buf_size));
+                }
+                fusion_device.q8 = q8_dst;
+                fused_q8         = true;
+                if (fusion->q8_only) {
+                    dst_d = nullptr;
+                }
+            }
+        }
+
         // Stride depends on quantization format
         const int64_t s12 = use_native_fp4 ?
                                 ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
@@ -341,6 +403,13 @@ void ggml_cuda_mul_mat_q(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        if (fused_q8) {
+            if (shared) {
+                std::swap(ctx.mmq_q8_buf, ctx.mmq_q8_buf_next);
+            }
+            ctx.mmq_q8.set(dst, ctx.graph_epoch, (int) fusion->q8_reader->src[0]->type);
+            ctx.mmq_q8_only = fusion->q8_only ? dst : nullptr;
+        }
         return;
     }
 

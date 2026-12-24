@@ -19,9 +19,10 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               add_tensor);
 
 // RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL over F32 rows in one launch, bit for bit as the two launches; with q8_type (not
-// GGML_TYPE_COUNT) also the q8_1 copy of mul1 for a following few-row MMQ with src0 of that type. false: nothing launched.
+// GGML_TYPE_COUNT) also the q8_1 copy of mul1 for a following few-row MMQ with src0 of that type, with mm (not nullptr) the
+// one for a dense mul_mat_q of that product, see ggml_cuda_mmq_q8_claim. false: nothing launched.
 bool ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * norm0, ggml_tensor * mul0, ggml_tensor * add0,
-        ggml_tensor * norm1, ggml_tensor * mul1, ggml_type q8_type);
+        ggml_tensor * norm1, ggml_tensor * mul1, ggml_type q8_type, const ggml_tensor * mm);
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
