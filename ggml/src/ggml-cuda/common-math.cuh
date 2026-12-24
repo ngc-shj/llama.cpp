@@ -160,3 +160,9 @@ static __device__ __forceinline__ float get_alibi_slope(
 
     return powf(base, exph);
 }
+
+// The mask of ggml_kq_mask_pos for the key at position p0 and the query at p1: kept unless the cell is empty, after the
+// query, or a window (0 for none) or more before it.
+static __device__ __forceinline__ bool ggml_cuda_kq_mask_pos_keep(const int32_t p0, const int32_t p1, const int32_t win) {
+    return p0 != INT32_MAX && p0 <= p1 && (win == 0 || p1 - p0 < win);
+}

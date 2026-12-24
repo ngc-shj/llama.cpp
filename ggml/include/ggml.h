@@ -2454,6 +2454,18 @@ extern "C" {
             struct ggml_tensor * table,
             struct ggml_tensor * positions);
 
+    // The mask comes from positions instead of the mask tensor: positions is I32 [n_kv + n_queries + 1], as for
+    // ggml_kq_mask_pos, and a key is masked by the same rule. The mask of the node is replaced by a view that keeps its
+    // shape and is not read, so that a mask computed by ggml_kq_mask_pos for this node alone is never allocated.
+    // One stream, no K/V rows, no bias. A backend that does not read the positions does not support the node.
+    // Returns the view; nodes with the same positions can share it (shape, NULL to make one), which keeps it out of
+    // the node sequences of all but the first.
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_set_mask_positions(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * positions,
+            struct ggml_tensor  * shape);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

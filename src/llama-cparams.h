@@ -68,6 +68,7 @@ struct llama_cparams {
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool fa_pos_bias;        // the devices of the attention layers gather a positional bias in flash attention (prefill)
+    bool fa_mask_pos;        // the devices of the attention layers make the mask of flash attention from positions (ggml_flash_attn_ext_set_mask_positions)
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;

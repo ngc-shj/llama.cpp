@@ -207,6 +207,35 @@ static bool llama_fa_pos_bias_supported(const llama_model & model, bool offload_
     return true;
 }
 
+// the same question for a mask made from positions inside flash attention: without it the device computes the dense mask
+static bool llama_fa_mask_pos_supported(const llama_model & model, bool offload_kqv, ggml_type type_k, ggml_type type_v) {
+    const auto & hparams = model.hparams;
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const int64_t n_kv = 256, n_tokens = 64;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const int64_t n_head = hparams.n_head(il), n_head_kv = hparams.n_head_kv(il);
+        if (n_head == 0 || n_head_kv == 0) {
+            continue;
+        }
+        ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_head_k(il), n_tokens, n_head, 1);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx.get(), type_k, hparams.n_embd_head_k(il), n_kv, n_head_kv, 1);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx.get(), type_v, hparams.n_embd_head_v(il), n_kv, n_head_kv, 1);
+        ggml_tensor * pos  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv + n_tokens + 1, 1);
+        ggml_tensor * mask = ggml_kq_mask_pos(ctx.get(), pos, GGML_TYPE_F16, n_kv);
+        ggml_tensor * fa   = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_mask_positions(ctx.get(), fa, pos, nullptr);
+        ggml_backend_dev_t dev = offload_kqv ? model.dev_layer(il) : dev_cpu;
+        if (!dev || !ggml_backend_dev_supports_op(dev, fa)) {
+            LLAMA_LOG_DEBUG("%s: layer %u on %s: no flash attention with a mask from positions, the mask is materialized\n",
+                    __func__, il, dev ? ggml_backend_dev_name(dev) : "none");
+            return false;
+        }
+    }
+    return true;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -617,6 +646,7 @@ llama_context::llama_context(
     }
 
     cparams.fa_pos_bias = !hparams.vocab_only && llama_fa_pos_bias_supported(model, cparams.offload_kqv, params.type_k, params.type_v);
+    cparams.fa_mask_pos = !hparams.vocab_only && llama_fa_mask_pos_supported(model, cparams.offload_kqv, params.type_k, params.type_v);
 
     // init the memory module
     if (!hparams.vocab_only) {
@@ -730,6 +760,7 @@ llama_context::llama_context(
     // registered last, so that a constructor that throws leaves no dangling child in the parent
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
+        ctx_parent->sched_shared = true;
     }
 }
 
@@ -1026,7 +1057,7 @@ llama_context::~llama_context() {
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
-            } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
+            } else if ((sched_child || sched_shared) && size_act > size_exp) {
                 // shared compute buffers also fit the graphs of the parent or child contexts
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the parent or child contexts, expectation %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));

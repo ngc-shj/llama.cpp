@@ -5932,6 +5932,42 @@ void ggml_flash_attn_ext_add_positional_bias(
     ggml_set_op_params_i32(a, 6, positions->ne[0] == mask->ne[0] + q->ne[1] + 1);
 }
 
+struct ggml_tensor * ggml_flash_attn_ext_set_mask_positions(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * positions,
+        struct ggml_tensor  * shape) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const struct ggml_tensor * q    = a->src[0];
+    const struct ggml_tensor * mask = a->src[3];
+    GGML_ASSERT(a->src[5] == NULL && a->src[6] == NULL && a->src[7] == NULL);
+    GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && mask->ne[0] == a->src[1]->ne[1] && mask->ne[1] == q->ne[1]);
+    GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == 1 && q->ne[3] == 1);
+    GGML_ASSERT(positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && ggml_is_vector(positions));
+    GGML_ASSERT(positions->ne[0] == mask->ne[0] + q->ne[1] + 1);
+
+    // the shape of the mask selects the kernel, its values are not read: one row without strides, over K so that it
+    // is on the device of the node and is not copied to it
+    if (shape == NULL) {
+        shape = ggml_view_1d(ctx, a->src[1], mask->ne[0], 0);
+        shape->type  = GGML_TYPE_F16;
+        shape->nb[0] = sizeof(ggml_fp16_t);
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            shape->ne[d] = mask->ne[d];
+            shape->nb[d] = 0;
+        }
+    }
+    GGML_ASSERT(shape->type == GGML_TYPE_F16 && shape->ne[0] == mask->ne[0] && shape->ne[1] == mask->ne[1]);
+
+    // in the place of a bias that is not indexed, which the backends refuse
+    a->src[3] = shape;
+    a->src[6] = positions;
+    ggml_set_op_params_i32(a, 5, 3);
+
+    return shape;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

@@ -1202,6 +1202,9 @@ struct llm_graph_context {
     mutable ggml_tensor * s_slot_rev    = nullptr; // the rollback slot order {K-1, ..., 0}, once per graph
     mutable ggml_tensor * fa_bias_idx   = nullptr;
     mutable bool          fa_bias_by_pos = false;
+    // the shape-only masks of the flash attention nodes that read positions (ggml_flash_attn_ext_set_mask_positions),
+    // by the mask they replace
+    mutable std::map<const ggml_tensor *, ggml_tensor *> fa_mask_pos_shape;
     // builds fa_bias_table in steps right before the flash attention node, after its q, k and v, so that the graph
     // keeps the order it has with a table made in one op
     mutable std::function<void()> fa_bias_build;
@@ -1559,7 +1562,8 @@ struct llm_graph_context {
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
 
-    // allow_mask_pos: the device may make the KQ masks of a prompt batch from the positions (ggml_kq_mask_pos)
+    // allow_mask_pos: the device may make the KQ masks of a prompt batch from the positions (ggml_kq_mask_pos, or in flash
+    // attention itself where cparams.fa_mask_pos)
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa(bool allow_mask_pos = false) const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;

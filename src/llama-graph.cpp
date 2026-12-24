@@ -956,7 +956,8 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    // a mask that flash attention makes from the positions has no buffer, its shape still follows the cache
+    if (self_attn_mask.raw && (self_attn_mask.raw->buffer || (self_attn_mask.pos && self_attn_mask.pos->buffer))) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
 
@@ -966,7 +967,7 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
       //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
+    if (self_attn_mask_swa.raw && (self_attn_mask_swa.raw->buffer || (self_attn_mask_swa.pos && self_attn_mask_swa.pos->buffer))) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
     }
 
@@ -3595,6 +3596,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+
+        // a mask the device would compute from positions (ggml_kq_mask_pos, n_kv x n_tokens values): flash
+        // attention reads the positions instead, and the mask is not part of the graph
+        if (cparams.fa_mask_pos && kq_mask->op == GGML_OP_KQ_MASK_POS && kq_mask->type == GGML_TYPE_F16 && kq_mask->ne[3] == 1 &&
+                !kv_rows && !bias && !fa_bias_table && n_kv_max == 0) {
+            ggml_tensor *& shape = fa_mask_pos_shape[kq_mask];
+            shape = ggml_flash_attn_ext_set_mask_positions(ctx0, cur, kq_mask->src[0], shape);
+        }
         ggml_prec_set_acc(cur, fa_prec_acc);
 
         if (v_mla) {

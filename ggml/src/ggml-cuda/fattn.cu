@@ -12,9 +12,12 @@
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
-    const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
-    int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33,
+        const int32_t * pos_ptr, const int n_q) {
+    const half2   * GGML_CUDA_RESTRICT mask   = mask_ptr;
+    int           * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+    const int32_t * GGML_CUDA_RESTRICT pos    = pos_ptr; // not null: the mask is not read, see ggml_cuda_kq_mask_pos_keep
+    const int n_kv = ne30 * FATTN_KQ_STRIDE;
 
     const int ne31     = gridDim.x;
     const int tid      = threadIdx.x;
@@ -36,6 +39,12 @@ static __global__ void flash_attn_mask_to_KV_max(
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
+            if (pos) {
+                const int32_t p1  = pos[n_kv + jt*ncols1 + j];
+                const int32_t win = pos[n_kv + n_q];
+                all_inf = all_inf && !ggml_cuda_kq_mask_pos_keep(pos[KV_max_sj + 2*tid], p1, win) && !ggml_cuda_kq_mask_pos_keep(pos[KV_max_sj + 2*tid + 1], p1, win);
+                continue;
+            }
             const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
             all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
         }
@@ -67,12 +76,13 @@ static __global__ void flash_attn_mask_to_KV_max(
 }
 
 template <int ncols1>
-void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33) {
-    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33);
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33,
+        const int32_t * pos, int n_q) {
+    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33, pos, n_q);
 }
 
 #define DECL_FATTN_MASK(ncols1) \
-    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t)
+    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t, const int32_t *, int)
 
 DECL_FATTN_MASK(1);
 DECL_FATTN_MASK(2);
@@ -917,7 +927,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
-    if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+    if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst) && !ggml_flash_attn_ext_mask_is_positional(dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -1223,7 +1233,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    GGML_ASSERT(!ggml_flash_attn_ext_mask_is_positional(dst) || kernel == BEST_FATTN_KERNEL_MMA_F16);
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
@@ -1239,5 +1251,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
-    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+    if (ggml_flash_attn_ext_mask_is_positional(dst)) {
+        // only the dense MMA kernel on NVIDIA makes its mask tiles from positions (no sparse gather: no n_kv_max)
+        const int cc = ggml_cuda_info().devices[device].cc;
+        return kernel == BEST_FATTN_KERNEL_MMA_F16 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
+            ggml_get_op_params_i32(dst, 4) == 0;
+    }
+    return kernel != BEST_FATTN_KERNEL_NONE;
 }

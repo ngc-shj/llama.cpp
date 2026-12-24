@@ -1,4 +1,5 @@
 #include "spec-tree.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 
 // the frontier of a tree of at most 31 nodes over at most 32 candidates per row
@@ -187,7 +188,7 @@ static __global__ void k_kq_mask_pos(const int32_t * __restrict__ pos, T * __res
     const int32_t p0  = pos[j];
     const int32_t p1  = pos[n_kv + i];
     const int32_t win = pos[n_kv + n_q];
-    dst[i*n_kv + j] = ggml_cuda_cast<T>(p0 != INT32_MAX && p0 <= p1 && (win == 0 || p1 - p0 < win) ? 0.0f : -INFINITY);
+    dst[i*n_kv + j] = ggml_cuda_cast<T>(ggml_cuda_kq_mask_pos_keep(p0, p1, win) ? 0.0f : -INFINITY);
 }
 
 void ggml_cuda_kq_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

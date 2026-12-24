@@ -528,6 +528,9 @@ private:
     // the contexts whose scheduler is a child of the scheduler of this context
     std::vector<llama_context *> ctx_children;
 
+    // a child has allocated its graphs in the compute buffers of this context, they may have grown past its own need
+    bool sched_shared = false;
+
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;

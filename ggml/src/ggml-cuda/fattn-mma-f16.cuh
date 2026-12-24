@@ -422,8 +422,22 @@ template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_chec
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
-        const int32_t * const __restrict__ indices) {
+        const int32_t * const __restrict__ indices, const int32_t * const __restrict__ mask_pos, const int n_kv) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if (mask_pos) {
+        // the same tile from the positions of its keys and queries (ggml_flash_attn_ext_set_mask_positions),
+        // one key per thread; as below, keys from i_sup on are not masked
+        const int32_t win = mask_pos[n_kv + ne01.z];
+        for (int i = threadIdx.y*warp_size + threadIdx.x; i < nbatch_fa; i += nwarps*warp_size) {
+            const int32_t p0 = i < i_sup ? mask_pos[k_VKQ_0 + i] : 0;
+#pragma unroll
+            for (int j = 0; j < ncols1; ++j) {
+                const int32_t p1 = mask_pos[n_kv + fastmodulo(j0 + j, ne01)];
+                tile_mask[j*(nbatch_fa + 8) + i] = i >= i_sup || ggml_cuda_kq_mask_pos_keep(p0, p1, win) ? half(0.0f) : half(-INFINITY);
+            }
+        }
+        return;
+    }
     if constexpr (use_cp_async) {
         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
         static_assert(!oob_check, "OOB check incompatible with cp_async");
@@ -636,7 +650,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
+                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, bias_indexed ? nullptr : bias.bias_idxs, int(bias.n_keys));
         }
     }
 
@@ -999,7 +1013,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if (!last_iter) {
             if (ncols2 > 1 || mask_h) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                    (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+                    (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, bias_indexed ? nullptr : bias.bias_idxs, int(bias.n_keys));
             }
             if constexpr (bias_indexed) {
                 flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
@@ -1436,7 +1450,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #endif // TURING_MMA_AVAILABLE
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, bias_indexed ? nullptr : bias.bias_idxs, int(bias.n_keys));
         }
         if constexpr (bias_indexed) {
             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);

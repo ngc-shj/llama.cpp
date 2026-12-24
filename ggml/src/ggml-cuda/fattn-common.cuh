@@ -741,7 +741,8 @@ static __global__ void flash_attn_stream_k_fixup_general(
 }
 
 template <int ncols1>
-void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33,
+        const int32_t * pos, int n_q);
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
@@ -768,6 +769,11 @@ void launch_fattn(
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
+
+    // ggml_flash_attn_ext_set_mask_positions: the kernel makes the mask values from the positions, without a bias they
+    // take the place of the bias indices in its arguments; only the shape of the mask tensor is used
+    const int32_t * mask_pos = ggml_flash_attn_ext_mask_is_positional(dst) ? (const int32_t *) dst->src[6]->data : nullptr;
+    GGML_ASSERT(!mask_pos || (!use_sparse && !kv_rows && Q->ne[3] == 1));
 
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -935,7 +941,7 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         launch_fattn_mask_to_KV_max<ncols1>(launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33, mask_pos, Q->ne[1]);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1081,9 +1087,9 @@ void launch_fattn(
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
-                           bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                           bias_indexed ? (const int32_t *) bias_idxs->data : mask_pos,
                            bias_indexed ? bias->ne[0] : 0,
-                           bias_indexed ? bias_idxs->ne[0] : 0,
+                           bias_indexed ? bias_idxs->ne[0] : mask_pos ? mask->ne[0] : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
                            bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
     );
