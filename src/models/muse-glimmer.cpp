@@ -120,6 +120,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
             ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            if (gate->op == GGML_OP_MUL_MAT) {
+                // nothing reads the gate before the product with attn_out
+                ggml_mul_mat_set_hint(gate, GGML_HINT_CONCURRENT);
+            }
             cb(gate, "attn_gate_proj", il);
 
             gate = ggml_sigmoid(ctx0, gate);

@@ -55,6 +55,8 @@ each new arch's names to its `MODEL_NAMES`.
 - The graph lets the device make the KQ masks of a prompt batch from the positions (`allow_mask_pos` of
   `build_attn_inp_kv_iswa()`): the base mask and the window mask of a 512-token batch are 5-9 MB of F16 that the host
   no longer writes and uploads. Same values, about 2% faster prefill at 8,810 tokens on an eGPU link.
+- The attention gate carries `GGML_HINT_CONCURRENT`: on CUDA the dense product of a prompt batch runs on a side stream
+  beside RoPE, up to the gated product. Same values, about 0.5% faster prefill. `GGML_CUDA_MMQ_SIDE=0` turns it off.
 
 ## Switches kept for diagnosis
 
